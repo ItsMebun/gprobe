@@ -1,0 +1,28 @@
+{
+  "results": [
+    {
+      "command": "/home/.cache/opencode/bin/ripgrep/16.0.0-f27e3e91d65cb9c3/rg -l -F computeBackoffWindow /tmp/bench-fixture-30k > /dev/null",
+      "mean": 8.4393641177,
+      "stddev": 0.1799854770072447,
+      "median": 8.3523924097,
+      "user": 0.9059085399999999,
+      "system": 3.34916906,
+      "min": 8.3180161797,
+      "max": 8.7483961797,
+      "times": [
+        8.7483961797,
+        8.4469621027,
+        8.3180161797,
+        8.331053716700001,
+        8.3523924097
+      ],
+      "exit_codes": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    }
+  ]
+}
