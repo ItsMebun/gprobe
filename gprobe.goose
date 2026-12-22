@@ -4,7 +4,7 @@
 //
 //   gprobe index <root> [--cache <file>]
 //   gprobe query <root> --query <file> [--cache <file>] [--top N]
-//                    [--min-shape 0.70] [--refresh] [--trust]
+//                    [--min-shape 0.65] [--refresh] [--trust]
 //   gprobe version
 
 import std;

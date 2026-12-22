@@ -1,9 +1,9 @@
 // OpenCode V2 server plugin exposing the compiled Goose binary `gprobe`
 // as a first-class typed tool (`gprobe_search`).
 //
-// Discovery: copy this directory to ~/.config/opencode/plugins/gprobe/
-// (or a project's .opencode/plugins/gprobe/).  OpenCode loads index.ts
-// automatically; no config entry is required.
+// Discovery: copy this file to ~/.config/opencode/plugins/gprobe.ts
+// (or a project's .opencode/plugins/gprobe.ts).  OpenCode loads the plugin
+// file automatically; no config entry is required.  Tested with OpenCode v2.6.6.
 
 import { Plugin } from "@opencode/plugin"
 import { execFile } from "node:child_process"

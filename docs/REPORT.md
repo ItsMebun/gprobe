@@ -2,7 +2,7 @@
 
 **Deliverable:** native Goose tool + persistent index + OpenCode V2 typed tool
 **Date:** 2026-12-22
-**Source tree:** `the repository root/`
+**Source tree:** repository root (this report is `docs/REPORT.md`)
 **Installed artifacts:** `~/.local/bin/gprobe`, `~/.config/opencode/plugins/gprobe.ts`
 **Verdict:** **SHIP** — correctness gate 14/14, performance gate passed on the defined clone-search workload.
 
@@ -28,10 +28,11 @@ a ripgrep search that is *given both identifier names ahead of time*):
 - `grep -r -l -F -f <oracle names>` (25/25): **22,730.4 ms median / 25,721.6 ms p95**
 - `grep -r -l -F computeBackoffWindow` (8/25): **50,187.6 ms median / 67,801.3 ms p95**
 
-`gprobe` therefore beats the closest matching tools by **~12.5×** (validated)
-to **~176×** (trusted snapshot) versus the oracle-name ripgrep, while producing
-a result class those tools cannot compute from the query alone (renamed clones
-with no shared identifier names).
+`gprobe` therefore has a **~12.5× lower median** (validated) and **~176× lower
+median** (trusted snapshot) than the oracle-name ripgrep, while producing a
+result class those tools cannot compute from the query alone (renamed clones
+with no shared identifier names). These ratios are medians on this one fixture,
+not a general performance guarantee.
 
 ---
 
@@ -167,12 +168,12 @@ Error codes: `usage`, `root_missing`, `query_read_failed`, `query_binary`,
  "matches":[
    {"path":"pkg008/mod08/unit00819.rs","kind":"exact","score":1,"shape":1,"exact":1,
     "line":34,"matched_tokens":60,"query_tokens":60},
-   {"path":"src/vendor/b.ts","kind":"renamed","score":0.935,"shape":1,"exact":0.7833,
-    "line":2,"matched_tokens":60,"query_tokens":60}
+   {"path":"pkg045/mod11/unit04572.ts","kind":"renamed","score":0.935,"shape":1,"exact":0.7833,
+    "line":24,"matched_tokens":60,"query_tokens":60}
  ],
  "stats":{"root":"/tmp/bench-fixture-30k","index":"loaded","index_bytes":1102026,
    "files":30000,"dirs":601,"candidates":25,"verified":25,"total_matches":25,
-   "returned":20,"elapsed_ms":42.0}}
+   "returned":20,"elapsed_ms":1501.621538}}
 ```
 
 Match fields: `path` (relative, `/` separators), `kind`
@@ -195,17 +196,20 @@ start line of matched raw token run), `matched_tokens`, `query_tokens`.
    non-keyword → `ID (1)`, keywords mapped to distinct codes `100..183`;
    other bytes → `512 + byte`. Raw token bytes and byte offsets are retained
    for query/candidate verification, but are **not** stored in the index.
-3. **Fingerprints.** Every contiguous 5-token normalized k-gram is hashed with
-   FNV-1a over five `u32` codes then splitmix64-mixed. A ring buffer of 10
-   k-gram hashes implements winnowing: the minimum hash in each 10-gram window
-   is emitted when it differs from the previous emitted minimum (ascending
-   index tie-break; deduplicated). `MIN_QUERY_TOKENS = 14 = KGRAM + WINNOW - 1`
-   guarantees a query of minimum length contains at least one full window.
-   `MIN_PARTIAL_TOKENS = 14` aligns the partial-match acceptance floor with the
-   same guarantee.
+3. **Fingerprints.** For a token sequence of at least 14 elements, every
+   contiguous 5-token normalized k-gram is hashed with FNV-1a over five `u32`
+   codes then splitmix64-mixed. A ring buffer of 10 k-gram hashes computes the
+   minimum in each 10-gram window; that minimum is emitted whenever it differs
+   from the previously emitted value. The query fingerprint list is not
+   deduplicated; during build, fingerprints are deduplicated per file before
+   document-frequency counting and postings. `MIN_QUERY_TOKENS = 14 = KGRAM +
+   WINNOW - 1` guarantees a query of minimum length contains at least one full
+   window. `MIN_PARTIAL_TOKENS = 14` aligns the partial-match acceptance floor
+   with the same guarantee.
 4. **Build.** For each file, unique per-file fingerprints increment a
-   document-frequency dictionary `df[fp]`. Keys with `df ≤ DF_CAP = 128` are
-   kept. A linear-probing open-address hash table of power-of-two capacity
+   document-frequency dictionary `df[fp]`. The `stored_fingerprints` statistic
+   is the number of per-file fingerprint entries collected before filtering.
+   Keys with `df ≤ DF_CAP = 128` are kept as hash-table keys and postings. A linear-probing open-address hash table of power-of-two capacity
    ≥ `2·kept+1` stores `(key, head)` with `head = -2` empty, `-1` none, else a
    posting index. Postings are parallel `i32` arrays `(fid, next)`; one posting
    per unique `(fingerprint, file)`. Per-file metadata stores directory id,
@@ -261,8 +265,9 @@ start line of matched raw token run), `matched_tokens`, `query_tokens`.
 
 - **No system-wide deliverable changes.** Only `~/.local/bin/gprobe` and
   `~/.config/opencode/plugins/gprobe.ts` are installed; `/usr/bin`, `/bin`,
-  `/etc`, and system configuration are untouched. The source tree lives under
-  `the repository root/`.
+  `/etc`, and system configuration are untouched. The source tree is the
+  repository checkout described in §8. It also exists in the author's local
+  working directory at `~/.local/src/goose-search-tool/`.
 - **No hot-path external search commands.** `ldd gprobe` lists only
   `libm.so.6`, `libc.so.6`, and the loader. The Goose source imports only
   `std`, `dictionary`, `os`, `json`; the only externs are the four POSIX
@@ -343,7 +348,7 @@ start line of matched raw token run), `matched_tokens`, `query_tokens`.
 | 13 | `test_noise_free_corpus_reference` | 12-file corpus of 3 exact + 6 renamed + 3 partial matches independent reference exactly. |
 | 14 | `test_common_fingerprint_fallback` | 140 identical files push all query fingerprints over `df ≤ 128`; full-scan fallback recovers all 140 (`total_matches=140`, `returned=100` cap). |
 
-Final test log: `the test run output` (14 PASS, 0 FAIL).
+Reproduce with `python3 tests/run_tests.py` after building; the final run in the reference environment reported 14 PASS, 0 FAIL.
 
 On the benchmark fixture, both `bench/query.ts` and
 `bench/query_renamed.ts` return 25/25 planted files; sorted paths equal
@@ -361,17 +366,18 @@ renamed; `query_renamed.ts` is 17 exact + 8 renamed.
   `.ts/.py/.go/.rs/.java/.c` files; 8 exact copies of `TARGET_EXACT` and 17
   copies of `TARGET_RENAMED` planted among procedurally generated code.
 - **Query:** `bench/query.ts` (60 tokens, 10 winnowed fingerprints).
-- **Index:** `/tmp/big.idx`, 1,102,026 bytes; 30,000 files, 874,691 stored
-  fingerprints, 9 kept keys, 194 postings. Build measured ~35.8 s.
+- **Index:** `/tmp/big.idx`, 1,102,026 bytes; 30,000 files; 874,691 per-file
+  fingerprint entries collected before filtering (`stored_fingerprints`); 9
+  kept hash-table keys; 194 postings. Build measured ~35.8 s.
 - **Tool:** hyperfine `/bin/hyperfine`, warm cache, stdout to `/dev/null`.
   `gprobe` default/`--trust`, `rg --files`, `find`, and exact `rg -l` used
   10 runs after warmup; the three slow searches (`rg -l` oracle, `grep -r -l`)
   used 5 runs due to multi-second runtime. Median and p95 are computed from
   hyperfine `times`; p95 uses linear interpolation at rank `0.95·(n−1)`.
 - **Environment:** aarch64 Linux in a proot-like sandbox with high syscall
-  overhead; comparisons are within the same fixture/host. Ripgrep is the
-  OpenCode-managed v16.0.0 binary at
-  `/home/.cache/opencode/bin/ripgrep/16.0.0-f27e3e91d65cb9c3/rg`.
+  overhead; comparisons are within the same fixture/host. Ripgrep was the
+  OpenCode-managed v16.0.0 binary; the raw hyperfine exports in
+  `bench/results/` record the exact command strings used.
 - **Oracle caveat:** `bench/oracle_names.txt` contains both planted identifier
   names (`computeBackoffWindow`, `calculateRetryWindow`) so literal `rg`/`grep`
   can retrieve all 25 clones. `gprobe` is given only `bench/query.ts`; the
@@ -390,8 +396,8 @@ renamed; `query_renamed.ts` is 17 exact + 8 renamed.
 | rg --files (listing only, no matching) | 10 | 454.8 | 517.3 | 365.8 | 537.5 |
 | find -type f (listing only, no matching) | 10 | 1518.3 | 2687.7 | 1310.6 | 3168.9 |
 
-Raw exports are in `bench/res-*.json`; `python3 bench/summarize.py` reproduces
-the table.
+Raw exports are in `bench/results/res-*.json`; `python3 bench/summarize.py`
+reproduces the table.
 
 ### 5.3 Gate evaluation
 
@@ -421,7 +427,7 @@ structural clones across the tree, ranked with typed results.
 OpenCode v2.6.6 server plugin (the task brief's `.opencode/tools/` + `tool()` +
 Zod pattern is V1 legacy; V2 uses `Plugin.define` + `ctx.tool.transform`):
 
-- Source: `the repository root/opencode-plugin/index.ts`
+- Source: `opencode-plugin/index.ts`
 - Installed: `~/.config/opencode/plugins/gprobe.ts` (auto-discovered global
   plugin file; no `opencode.jsonc` edit needed).
 - Registers namespace `gprobe` with tool `search` → effective tool name
@@ -443,7 +449,7 @@ Zod pattern is V1 legacy; V2 uses `Plugin.define` + `ctx.tool.transform`):
   for exact/renamed/near-duplicate implementations, explicitly contrasting it
   with native grep/regex search.
 
-Verification in the running OpenCode server:
+Verification in the running OpenCode server (OpenCode v2.6.6, reference environment):
 
 - Server log: `msg="loading plugin" id=~/.config/opencode/plugins/gprobe.ts ... role=server`.
 - Tool catalog gained namespace `gprobe` ("Query-by-example structural clone
@@ -459,30 +465,29 @@ Verification in the running OpenCode server:
 - **Chosen:** global auto-discovered plugin file
   `~/.config/opencode/plugins/gprobe.ts` + binary `~/.local/bin/gprobe`.
 - **Project-scoped:** copy `index.ts` to `<repo>/.opencode/plugins/gprobe.ts`;
-  plugin then loads only in that project. No restart is required when the
-  watcher notices the file; if a running server does not pick it up, restart
-  the OpenCode service.
-- **Local packaged plugin:** make
-  `~/.config/opencode/plugins/gprobe-package/` a directory with `package.json`
-  (`exports` pointing at `index.ts`) and list it in `~/.config/opencode/opencode.jsonc`
+  plugin then loads in that project tree. Not exercised by this test run.
+- **Local packaged plugin:** package a plugin directory with `package.json`
+  pointing at `index.ts` and list it in `~/.config/opencode/opencode.jsonc`
   under `plugins`; options can pass `{ "binary": "/path/to/gprobe" }`.
+  Check OpenCode's current plugin docs for the exact package schema. Not
+  exercised by this test run.
 - **MCP alternative:** a stdio MCP server exposing one `gprobe_search` tool
   with the same JSON schema/result and configured under `mcp` in
   `opencode.jsonc`. Not chosen for the deliverable because it adds a second
-  process/protocol layer, does not give the typed first-class V2 tool/codemode
-  catalog entry directly, and the V2 plugin already embeds the tool cleanly.
-  MCP remains the better path if the tool must be shared with other MCP clients.
+  process/protocol layer and the V2 plugin already embeds the tool directly.
+  MCP remains a better path if the tool must be shared with other MCP clients.
+  Not implemented or tested here.
 
 ### 6.3 Rollback
 
 ```sh
 rm -f ~/.config/opencode/plugins/gprobe.ts ~/.local/bin/gprobe
-rm -rf /home/.cache/gprobe
+rm -rf ~/.cache/gprobe
 ```
 
 Removing the plugin file unloads the `gprobe` namespace/tool; no system-wide
-configuration was changed. The source directory
-`the repository root` may then be removed if desired.
+configuration was changed. The repository checkout may then be removed if
+desired.
 
 ---
 
@@ -502,15 +507,15 @@ configuration was changed. The source directory
 
 ## 8. Artifacts
 
-- `the repository root/gprobe.goose` — implementation (~1,200 lines Goose)
-- `the repository root/sys.c` — POSIX adapter
-- `the repository root/gprobe.build` — build manifest
-- `the repository root/tests/run_tests.py` — 14-test suite
-- `the repository root/tests/ref_impl.py` — independent reference
-- `the repository root/bench/gen_fixture.py`, `query.ts`, `query_renamed.ts`, `oracle_names.txt`, `run_bench.sh`, `summarize.py`, `res-*.json`
-- `the repository root/opencode-plugin/index.ts`
-- `the repository root/README.md`
-- `the repository root/REPORT.md` — this report
+- `gprobe.goose` — implementation (1,222 lines of Goose)
+- `sys.c` — POSIX adapter
+- `gprobe.build` — build manifest
+- `tests/run_tests.py` — 14-test suite
+- `tests/ref_impl.py` — independent reference
+- `bench/gen_fixture.py`, `query.ts`, `query_renamed.ts`, `oracle_names.txt`, `run_bench.sh`, `summarize.py`, `bench/results/res-*.json`
+- `opencode-plugin/index.ts`
+- `README.md`, `LICENSE` (MIT for the original source), `THIRD_PARTY_NOTICES.md`
+- `docs/REPORT.md` — this report
 - Installed: `~/.local/bin/gprobe`, `~/.config/opencode/plugins/gprobe.ts`
 
 ## 9. References consulted
@@ -525,6 +530,5 @@ configuration was changed. The source directory
 - Token clone detection: T. Kamiya et al., CCFinder, IEEE TSE 2002;
   H. Sajnani et al., SourcererCC, ICSE 2016.
 - OpenCode V2 plugins/server/tools docs: https://opencode.ai/docs/build/plugins/server/
-  and local saved copy `/home/.local/share/opencode/tool-output/tool_29d54280e001y7C9eHLrcMAg7R`
-- Goose v2026.6 language docs: `/data/data/com.rk.xededitor/tmp/opencode/goose-src/docs/`
-  (`reference.md`, `stdlib.md`, `tutorial.md`, `command_line.md`).
+- Goose v2026.6 source and language docs (`docs/reference.md`, `docs/stdlib.md`,
+  `docs/tutorial.md`, `docs/command_line.md`): https://github.com/aardappel/goose

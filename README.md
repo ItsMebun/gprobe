@@ -4,12 +4,11 @@
 
 `gprobe` takes a code block and finds files with the same **token structure** — exact copies, renamed copies, and close partial clones — ranked by shape and literal similarity. It is language-agnostic, uses its own persistent fingerprint index, and exposes the result through the first-class OpenCode tool `gprobe_search`.
 
-```text
-$ gprobe query ./repo --query src/retry.ts --top 5
+Example output from the synthetic 30,000-file benchmark fixture (see [Benchmarks](#benchmarks); `elapsed_ms` varies per run):
 
-src/retry.ts        exact     score 1.000   line 12
-src/legacy/backoff.ts  renamed   score 0.935   line 34
-src/util/sleep.ts   partial   score 0.780   line 8
+```sh
+$ gprobe query /tmp/bench-fixture-30k --query bench/query.ts --cache /tmp/big.idx --top 2
+{"schema":"gprobe.result.v1","ok":true,"query":{"path":"bench/query.ts","tokens":60,"fingerprints":10,"min_shape":0.65},"matches":[{"path":"pkg008/mod08/unit00819.rs","kind":"exact","score":1.0,"shape":1.0,"exact":1.0,"line":34,"matched_tokens":60,"query_tokens":60},{"path":"pkg008/mod08/unit00869.c","kind":"exact","score":1.0,"shape":1.0,"exact":1.0,"line":19,"matched_tokens":60,"query_tokens":60}],"stats":{"root":"/tmp/bench-fixture-30k","index":"loaded","index_bytes":1102026,"files":30000,"dirs":601,"candidates":25,"verified":25,"total_matches":25,"returned":2,"elapsed_ms":1172.187693}}
 ```
 
 ---
@@ -31,7 +30,7 @@ src/util/sleep.ts   partial   score 0.780   line 8
 - [Prior art and scope](#prior-art-and-scope)
 - [Project structure](#project-structure)
 - [Uninstall / rollback](#uninstall--rollback)
-- [License](#license)
+- [License and third-party notices](#license-and-third-party-notices)
 
 ---
 
@@ -57,14 +56,14 @@ See [Prior art and scope](#prior-art-and-scope) for an honest discussion of what
 
 - **Query by example** — pass a file or inline code snippet.
 - **Three match classes** — `exact`, `renamed`, and `partial`.
-- **Language-agnostic lexer** — works on TypeScript, Python, Go, Rust, Java, C, and similar C-family/scripting syntax without per-language parsers.
+- **Language-agnostic heuristic lexer** — one tokenizer handles C-like and scripting syntax without per-language parsers. The benchmark fixture exercises `.ts`, `.py`, `.go`, `.rs`, `.java`, and `.c` files; it is a tokenizer, not a grammar-aware parser.
 - **Persistent fingerprint index** — warm queries avoid rescanning every file.
-- **Rare-fingerprint filtering** — only fingerprints appearing in at most 128 files are indexed.
-- **Exact verification** — KMP full containment and longest-common-substring DP over normalized tokens; raw token agreement breaks ties.
+- **Rare-fingerprint filtering** — only fingerprints appearing in at most 128 files are kept as index keys.
+- **Exact verification** — KMP full containment and longest-common-substring DP over normalized tokens; raw-token agreement contributes to score and classification.
 - **Ranked output** — `score = 0.70 * shape + 0.30 * exact`.
 - **Structured JSON** with a stable schema (`gprobe.result.v1`).
 - **Cache validation** — directory manifest detects added, removed, and renamed entries.
-- **No external search subprocess** — the hot path never invokes `rg`, `fd`, `grep`, or `find`. Only a small POSIX adapter for directory traversal/stat is written in C.
+- **No external search process** — the hot path never invokes `rg`, `fd`, `grep`, or `find`. Only a small POSIX adapter for directory traversal/stat is written in C.
 - **OpenCode V2 plugin** — registers the typed tool `gprobe_search` in the `gprobe` namespace.
 
 ---
@@ -169,10 +168,10 @@ The second file matches as **`renamed`** because the shape is identical while so
 
 ### Winnowed fingerprints
 
-- Every contiguous 5-token normalized k-gram is hashed (FNV-1a + splitmix64).
-- A window of 10 k-grams emits its minimum hash whenever it changes.
+- For a normalized sequence of at least 14 tokens, every contiguous 5-token k-gram is hashed (FNV-1a then splitmix64).
+- A sliding window of 10 k-grams computes the minimum hash; that minimum is emitted whenever it differs from the previously emitted value.
 - Any contiguous normalized run of at least `k + w - 1 = 14` tokens contributes at least one fingerprint, which is why the minimum query length is 14 tokens.
-- During indexing, each file's unique fingerprints increment a document-frequency count; only fingerprints with `df <= 128` are kept in the index.
+- During indexing, each file's fingerprint list is deduplicated for counting; only fingerprints appearing in at most 128 indexed files (`df <= 128`) become hash-table keys and postings.
 
 ### Verification and scoring
 
@@ -202,11 +201,11 @@ The index stores each indexed directory's relative path and `mtime`. On a normal
 
 ## Requirements
 
-- **OS:** POSIX/Linux (uses `opendir`, `readdir`, `lstat`, `st_mtim`). Tested on Linux aarch64.
-- **Goose compiler:** v2026.6 or newer on `PATH` (`goose --version`).
+- **OS:** POSIX/Linux (uses `opendir`, `readdir`, `lstat`, `st_mtim`). Developed and tested on Linux aarch64.
+- **Goose compiler:** v2026.6 tested on `PATH` (`goose --version`). Newer releases may work but were not tested here.
 - **C compiler:** `gcc` or `clang` (used by `goose build` for the small `sys.c` adapter).
 - **Python 3:** for the test suite and benchmark helper scripts.
-- **OpenCode:** v2.6+ for the V2 plugin. Optional.
+- **OpenCode:** v2.6.6 tested for the V2 plugin. Optional.
 - **Benchmarking (optional):** `hyperfine`, `ripgrep`.
 
 ---
@@ -215,17 +214,19 @@ The index stores each indexed directory's relative path and `mtime`. On a normal
 
 ### 1. Install Goose
 
-Install a Goose release from the [Goose releases page](https://github.com/aardappel/goose/releases), or build the compiler from source:
+Install a Goose release from the [Goose releases page](https://github.com/aardappel/goose/releases) and put its directory on `PATH`. Or build the standalone compiler from source (the commands below follow Goose's README; a C++20 compiler, CMake 3.27+, and Python 3 are required):
 
 ```sh
 git clone https://github.com/aardappel/goose
 cd goose
-cmake -B build -DCMAKE_BUILD_TYPE=Release -DGOOSE_BUILTIN_LIBS=all
+cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
-cmake --install build --prefix "$HOME/.local"
+cmake --install build --prefix "$HOME/.local" --config Release
 export PATH="$HOME/.local/bin:$PATH"
 goose --version
 ```
+
+`gprobe` only uses Goose's core imports (`std`, `dictionary`, `os`, `json`), so optional graphics/audio/physics packages are not needed.
 
 ### 2. Build gprobe
 
@@ -321,6 +322,8 @@ gprobe query ./repo --query examples/retry.ts --cache /tmp/repo.gpb --trust
 
 ### Query result
 
+Pretty-printed form of a real `--top 2` run on the 30,000-file benchmark fixture (the JSON values are unchanged; `elapsed_ms` varies per run):
+
 ```json
 {
   "schema": "gprobe.result.v1",
@@ -341,6 +344,16 @@ gprobe query ./repo --query examples/retry.ts --cache /tmp/repo.gpb --trust
       "line": 34,
       "matched_tokens": 60,
       "query_tokens": 60
+    },
+    {
+      "path": "pkg008/mod08/unit00869.c",
+      "kind": "exact",
+      "score": 1.0,
+      "shape": 1.0,
+      "exact": 1.0,
+      "line": 19,
+      "matched_tokens": 60,
+      "query_tokens": 60
     }
   ],
   "stats": {
@@ -352,8 +365,8 @@ gprobe query ./repo --query examples/retry.ts --cache /tmp/repo.gpb --trust
     "candidates": 25,
     "verified": 25,
     "total_matches": 25,
-    "returned": 1,
-    "elapsed_ms": 42.0
+    "returned": 2,
+    "elapsed_ms": 1172.187693
   }
 }
 ```
@@ -409,7 +422,9 @@ Registered tool: **`gprobe_search`** in namespace **`gprobe`**.
 | `top` | integer 1–100 | Maximum matches returned (default 20) |
 | `min_shape` | number 0–1 | Minimum shape coverage (default 0.65) |
 
-Provide exactly one of `query_path` or `snippet`. The executor runs the compiled `gprobe` binary with structured arguments (`execFile`, no shell), parses the JSON response into typed structures, validates `schema === "gprobe.result.v1"`, and returns the result. Set `GPROBE_BIN` or plugin option `binary` to override the binary path.
+Provide exactly one of `query_path` or `snippet`. The executor runs the compiled `gprobe` binary with structured arguments (`execFile`, no shell), parses the JSON response, checks the `gprobe.result.v1` schema tag and `matches` array, and returns the result. Set `GPROBE_BIN` or plugin option `binary` to override the binary path.
+
+The single-file global install at `~/.config/opencode/plugins/gprobe.ts` was tested with OpenCode v2.6.6. The project-scoped, packaged-plugin-directory, and MCP options below are documented integration paths and were not exercised by the test suite.
 
 ### When the agent should use it
 
@@ -458,11 +473,11 @@ Precomputed results are in `bench/results/` and summarized by `python3 bench/sum
 
 ### Fixture
 
-- 30,000 synthetic source files (~120 MB) across 601 directories
+- 30,000 synthetic source files (~120 MB) across 601 directories (`.ts`, `.py`, `.go`, `.rs`, `.java`, `.c`)
 - 8 exact copies and 17 renamed copies of a planted target function
 - query: `bench/query.ts` (60 tokens, 10 winnowed fingerprints)
-- index: 1,102,026 bytes; 30,000 files; 874,691 stored fingerprints; 9 kept keys; 194 postings
-- index build: ~35.8 s (one-time)
+- index: 1,102,026 bytes; 30,000 files; 9 kept hash-table keys; 194 postings; the build reported 874,691 per-file fingerprint entries before the `df <= 128` filter (`stored_fingerprints` in `gprobe.index.v1`)
+- index build: ~35.8 s in the benchmark environment (one-time)
 
 ### Results (warm cache, hyperfine)
 
@@ -479,7 +494,7 @@ Precomputed results are in `bench/results/` and summarized by `python3 bench/sum
 
 The oracle baselines are given both planted identifier names ahead of time (`computeBackoffWindow` and `calculateRetryWindow`). `gprobe` is given only the query file and finds all 25 planted clones.
 
-Timings are from a proot-like Linux aarch64 sandbox with high syscall overhead; absolute numbers are environment-specific. Reproduce with:
+Timings are from a proot-like Linux aarch64 sandbox with high syscall overhead; absolute numbers are environment-specific. The raw JSON files under `bench/results/` keep the exact commands from that environment, including its local ripgrep path. Reproduce with:
 
 ```sh
 # Build fixture and index
@@ -532,7 +547,7 @@ The loader bounds-checks every length and offset, validates posting links, and r
 - **Skipped entries** — hidden entries, symlinks, non-regular files, unreadable dirs, invalid-UTF-8 names, files >1 MiB, files >12,000 tokens, files <14 tokens, and binary-like files (NUL in first 8192 bytes).
 - **Verification cost** — candidate files are re-tokenized per query; DP is quadratic in query/candidate token counts for non-exact candidates.
 - **Platform** — POSIX-only adapter with a 4096-byte path buffer; compiled for Linux aarch64 in the reference environment.
-- **Tie ordering** — equal-score matches are ordered by index file id, which follows directory traversal order.
+- **Tie ordering** — matches with equal score and exactness are ordered by index file id, which follows directory traversal order.
 
 ---
 
@@ -544,7 +559,7 @@ Clone detection and code-clone search are established research areas. In particu
 - Classic clone detectors include CCFinder, NiCad, SourcererCC, and Deckard; contemporary duplicate-code tools include PMD CPD, `jscpd`, `dupehound`, and `weavatrix-clone`.
 - Structural search tools include ast-grep, Comby, Semgrep, and Zoekt.
 
-Public searches did not find this exact package — the Goose implementation, `gprobe.result.v1` contract, and OpenCode V2 `gprobe_search` integration — but the broad idea of clone search is not new. The defensible contribution is the **combination and embedding**: a language-agnostic, self-contained Goose binary with a custom compact rare-fingerprint index and a typed OpenCode tool.
+A non-exhaustive public search on 2026-12-22 (GitHub repository search, Sourcegraph global code search, npm, crates.io) did not find this exact package — the Goose implementation, `gprobe.result.v1` contract, and OpenCode V2 `gprobe_search` integration. The general capability has prior art, and the name `gprobe` is used by unrelated projects. The defensible contribution is the **combination and embedding**: a language-agnostic, self-contained Goose binary with a custom compact rare-fingerprint index and a typed OpenCode tool. This is not a claim of being first or unique in the world. Details are in [`docs/REPORT.md`](docs/REPORT.md#21b-public-uniqueness-check-2026-12-22).
 
 ---
 
@@ -555,6 +570,7 @@ Public searches did not find this exact package — the Goose implementation, `g
 ├── README.md
 ├── Makefile
 ├── LICENSE
+├── THIRD_PARTY_NOTICES.md
 ├── .gitignore
 ├── gprobe.goose              # All search/indexing logic in Goose
 ├── sys.c                     # Minimal POSIX directory/stat adapter
@@ -591,6 +607,15 @@ Removing the plugin file unloads the `gprobe` tool from OpenCode.
 
 ---
 
-## License
+## License and third-party notices
 
-MIT — see [LICENSE](LICENSE).
+The original source in this repository — `gprobe.goose`, `sys.c`, `opencode-plugin/index.ts`, tests, benchmark scripts, and documentation — is released under the **MIT License**; see [LICENSE](LICENSE).
+
+- **Goose** (`aardappel/goose`, Apache License 2.0) is a separate project and programming language. It is required to build `gprobe` but is not included in this repository. If you redistribute a compiled `gprobe` binary, review Goose's license and notices for its runtime.
+- **OpenCode** is a separate project; this repository contains a plugin for its V2 plugin API (`@opencode/plugin`) but does not include OpenCode itself.
+- Other tools named in the documentation (`ripgrep`, GNU `grep`, `find`, Zoekt, ast-grep, Comby, Siamese, etc.) are mentioned only for comparison; no code from them is included.
+- This project is independent and is not affiliated with or endorsed by Goose, OpenCode, or the cited tools. Their names are used only to identify them.
+
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the full notice.
+
+`gprobe` runs locally and makes no network requests. Its index stores the root path, relative paths, directory mtimes, token counts, and 64-bit token-shape fingerprints; it does not store file contents or raw tokens.
