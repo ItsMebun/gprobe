@@ -15,6 +15,7 @@ $ gprobe query /tmp/bench-fixture-30k --query bench/query.ts --cache /tmp/big.id
 
 ## Table of contents
 
+- [Name and disambiguation](#name-and-disambiguation)
 - [Why gprobe](#why-gprobe)
 - [Features](#features)
 - [How it works](#how-it-works)
@@ -31,6 +32,27 @@ $ gprobe query /tmp/bench-fixture-30k --query bench/query.ts --cache /tmp/big.id
 - [Project structure](#project-structure)
 - [Uninstall / rollback](#uninstall--rollback)
 - [License and third-party notices](#license-and-third-party-notices)
+
+---
+
+## Name and disambiguation
+
+**`gprobe` = Goose probe.**
+
+- **`g`** stands for **Goose**, the programming language this tool is written in and compiled with.
+- **`probe`** means it probes a codebase using an example code block to find structurally similar code.
+
+This repository is **`ItsMebun/gprobe`** — the Goose-based query-by-example structural clone search tool with the OpenCode V2 plugin `gprobe_search`.
+
+It is **not** any of these unrelated projects that happen to use the same or a similar name:
+
+| Name | What it is | Relation to this project |
+| --- | --- | --- |
+| [`ncbi/gprobe`](https://github.com/ncbi/gprobe) | Client app for the gRPC health-checking protocol | Unrelated; different tool and codebase |
+| [`refcell/gprobe`](https://github.com/refcell/gprobe) / crates.io `gprobe` | A verbose CLI to probe go-ethereum data structures | Unrelated; different tool and codebase |
+| `grep`, `ripgrep`, `fd`, `grep-like tools` | Literal/regex text search and file listing | Different approach; `gprobe` does structural token-shape clone search |
+
+If you are looking for gRPC health checking or go-ethereum data probing, this is not that project. If you are looking for **“find code shaped like this example, including renamed copies, from Goose/OpenCode”**, this is the right repository.
 
 ---
 
