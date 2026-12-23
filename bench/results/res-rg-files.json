@@ -1,7 +1,7 @@
 {
   "results": [
     {
-      "command": "/home/.cache/opencode/bin/ripgrep/16.0.0-f27e3e91d65cb9c3/rg --files /tmp/bench-fixture-30k > /dev/null",
+      "command": "rg --files /tmp/bench-fixture-30k > /dev/null",
       "mean": 0.45216840912,
       "stddev": 0.04883277848702696,
       "median": 0.45484276292000003,

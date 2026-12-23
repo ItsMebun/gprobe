@@ -1,14 +1,14 @@
 # gprobe
 
-**Query-by-example structural clone search, built in Goose and embedded as a typed OpenCode tool.**
+**Query-by-example structural clone search plus a deterministic lexical-semantic mode, built in Goose and embedded as a typed OpenCode tool.**
 
-`gprobe` takes a code block and finds files with the same **token structure** — exact copies, renamed copies, and close partial clones — ranked by shape and literal similarity. It is language-agnostic, uses its own persistent fingerprint index, and exposes the result through the first-class OpenCode tool `gprobe_search`.
+`gprobe` takes a code block and finds files with the same **token structure** — exact copies, renamed copies, and close partial clones — ranked by shape and literal similarity. It also has `--mode semantic`, a deterministic lexical-term cosine similarity search over canonical identifier/keyword terms (**not** neural embeddings). It has a persistent versioned fingerprint index with incremental per-file metadata reuse, a language-aware heuristic lexer, and exposes results through the first-class OpenCode tool `gprobe_search`.
 
-Example output from the synthetic 30,000-file benchmark fixture (see [Benchmarks](#benchmarks); `elapsed_ms` varies per run):
+Example output from a small temporary demo tree with relative paths (current build, `elapsed_ms` varies per run; see [CLI usage](#cli-usage) for the full schema):
 
 ```sh
-$ gprobe query /tmp/bench-fixture-30k --query bench/query.ts --cache /tmp/big.idx --top 2
-{"schema":"gprobe.result.v1","ok":true,"query":{"path":"bench/query.ts","tokens":60,"fingerprints":10,"min_shape":0.65},"matches":[{"path":"pkg008/mod08/unit00819.rs","kind":"exact","score":1.0,"shape":1.0,"exact":1.0,"line":34,"matched_tokens":60,"query_tokens":60},{"path":"pkg008/mod08/unit00869.c","kind":"exact","score":1.0,"shape":1.0,"exact":1.0,"line":19,"matched_tokens":60,"query_tokens":60}],"stats":{"root":"/tmp/bench-fixture-30k","index":"loaded","index_bytes":1102026,"files":30000,"dirs":601,"candidates":25,"verified":25,"total_matches":25,"returned":2,"elapsed_ms":1172.187693}}
+$ gprobe query tree --query query.ts --cache index.gpb --top 3
+{"schema":"gprobe.result.v1","ok":true,"mode":"structural","query":{"path":"query.ts","mode":"structural","language":"typescript","tokens":60,"fingerprints":10,"min_shape":0.65},"matches":[{"path":"src/exact.ts","mode":"structural","kind":"exact","language":"typescript","score":1.0,"shape":1.0,"exact":1.0,"line":2,"matched_tokens":60,"query_tokens":60},{"path":"src/renamed.ts","mode":"structural","kind":"renamed","language":"typescript","score":0.935,"shape":1.0,"exact":0.7833,"line":1,"matched_tokens":60,"query_tokens":60},{"path":"src/partial.ts","mode":"structural","kind":"partial","language":"typescript","score":0.8133,"shape":0.7333,"exact":1.0,"line":1,"matched_tokens":44,"query_tokens":60}],"stats":{"root":"tree","mode":"structural","index":"loaded","index_bytes":1311,"files":5,"dirs":2,"reused_files":5,"updated_files":0,"added_files":0,"removed_files":0,"renamed_files":0,"candidates":4,"verified":4,"total_matches":3,"returned":3,"elapsed_ms":11.482154}}
 ```
 
 ---
@@ -23,6 +23,8 @@ $ gprobe query /tmp/bench-fixture-30k --query bench/query.ts --cache /tmp/big.id
 - [Build from source](#build-from-source)
 - [Install](#install)
 - [CLI usage](#cli-usage)
+- [Semantic mode](#semantic-mode)
+- [Incremental index updates](#incremental-index-updates)
 - [OpenCode integration](#opencode-integration)
 - [Tests](#tests)
 - [Benchmarks](#benchmarks)
@@ -50,7 +52,7 @@ It is **not** any of these unrelated projects that happen to use the same or a s
 | --- | --- | --- |
 | [`ncbi/gprobe`](https://github.com/ncbi/gprobe) | Client app for the gRPC health-checking protocol | Unrelated; different tool and codebase |
 | [`refcell/gprobe`](https://github.com/refcell/gprobe) / crates.io `gprobe` | A verbose CLI to probe go-ethereum data structures | Unrelated; different tool and codebase |
-| `grep`, `ripgrep`, `fd`, `grep-like tools` | Literal/regex text search and file listing | Different approach; `gprobe` does structural token-shape clone search |
+| `grep`, `ripgrep`, `fd`, `grep-like tools` | Literal/regex text search and file listing | Different approach; `gprobe` does structural token-shape clone search plus deterministic lexical-term similarity |
 
 If you are looking for gRPC health checking or go-ethereum data probing, this is not that project. If you are looking for **“find code shaped like this example, including renamed copies, from Goose/OpenCode”**, this is the right repository.
 
@@ -60,7 +62,7 @@ If you are looking for gRPC health checking or go-ethereum data probing, this is
 
 Normal text search (`grep`, `ripgrep`) finds **literal strings**. If a function is copied and renamed, literal search misses the copy unless you already know the new name.
 
-`gprobe` searches by **shape**. It keeps keywords and punctuation, replaces ordinary identifiers with `ID`, numbers with `NUM`, and strings with `STR`, then indexes winnowed fingerprints of those normalized token sequences.
+`gprobe` searches by **shape** in its default `structural` mode. It keeps keywords and punctuation, replaces ordinary identifiers with `ID`, numbers with `NUM`, and strings with `STR`, then indexes winnowed fingerprints of those normalized token sequences. In `semantic` mode it instead splits identifiers into words, folds a small static synonym list into canonical terms, and ranks files by deterministic TF/cosine similarity over identifiers and keywords.
 
 | Tool | What it does | What it does not do |
 | --- | --- | --- |
@@ -68,7 +70,7 @@ Normal text search (`grep`, `ripgrep`) finds **literal strings**. If a function 
 | Zoekt | Indexed substring/regex/symbol search | No token-shape clone ranking |
 | ast-grep, Comby | AST/delimiter template matching | Requires a pattern/template and language grammar; not ranked near-clone search |
 | Siamese | Research code-clone search over normalized Java + Elasticsearch | Not a language-agnostic, self-contained Goose binary or typed OpenCode tool |
-| **gprobe** | Language-agnostic query-by-example structural clone search with persistent index | Not a semantic analyzer; compares token structure, not program meaning |
+| **gprobe** | Language-aware heuristic query-by-example structural clone search with persistent incremental index, plus deterministic lexical-semantic mode | Not a parser/compiler/AST matcher and not a neural embedding or program-semantics analyzer |
 
 See [Prior art and scope](#prior-art-and-scope) for an honest discussion of what is novel here.
 
@@ -76,17 +78,19 @@ See [Prior art and scope](#prior-art-and-scope) for an honest discussion of what
 
 ## Features
 
-- **Query by example** — pass a file or inline code snippet.
-- **Three match classes** — `exact`, `renamed`, and `partial`.
-- **Language-agnostic heuristic lexer** — one tokenizer handles C-like and scripting syntax without per-language parsers. The benchmark fixture exercises `.ts`, `.py`, `.go`, `.rs`, `.java`, and `.c` files; it is a tokenizer, not a grammar-aware parser.
-- **Persistent fingerprint index** — warm queries avoid rescanning every file.
-- **Rare-fingerprint filtering** — only fingerprints appearing in at most 128 files are kept as index keys.
-- **Exact verification** — KMP full containment and longest-common-substring DP over normalized tokens; raw-token agreement contributes to score and classification.
-- **Ranked output** — `score = 0.70 * shape + 0.30 * exact`.
-- **Structured JSON** with a stable schema (`gprobe.result.v1`).
-- **Cache validation** — directory manifest detects added, removed, and renamed entries.
+- **Query by example** — pass a file or inline code snippet; queries need at least **4 tokens** (short snippets are supported).
+- **Three structural match classes** — `exact`, `renamed`, and `partial`; semantic mode returns `kind: "semantic"`.
+- **Language-aware heuristic lexer** — extension and shebang detection select comment/string rules for Python, C, C++, Java, TypeScript, JavaScript, Rust, Go, shell, YAML, TOML, Ruby, and an unknown-language fallback. It is still a tokenizer, not a grammar-aware parser.
+- **Persistent fingerprint index (v2)** — `GPIDX002`, storing per-file metadata (size, mtime in ns, language, token count, fingerprint range) and per-file fingerprints so unchanged files can be reused without re-tokenization.
+- **Incremental updates** — `gprobe index` defaults to a metadata diff; queries detect directory changes and update incrementally, while `--incremental` forces a per-file metadata diff even without directory mtime changes. `--full`/`--refresh` force full rebuilds.
+- **Rare-fingerprint filtering** — only fingerprints appearing in at most 128 indexed files are kept as index keys/postings.
+- **Exact verification** — KMP full normalized containment, else longest-common-substring DP over normalized tokens; raw-token agreement contributes to score and classification.
+- **Adaptive partial threshold** — `14` tokens for normal queries (`qlen >= 14`); `ceil(0.65 * qlen)` for short queries (`qlen < 14`), at least 3 at the 4-token floor.
+- **Ranked output** — structural `score = 0.70 * shape + 0.30 * exact`; semantic cosine score with `query_coverage` and shared canonical terms.
+- **Structured JSON** with stable schema tags (`gprobe.result.v1`, `gprobe.index.v1`) and structured error codes.
+- **Cache validation** — directory manifest + incremental per-file metadata; `--trust` skips validation for the fastest snapshot query.
 - **No external search process** — the hot path never invokes `rg`, `fd`, `grep`, or `find`. Only a small POSIX adapter for directory traversal/stat is written in C.
-- **OpenCode V2 plugin** — registers the typed tool `gprobe_search` in the `gprobe` namespace.
+- **OpenCode V2 plugin** — registers the typed tool `gprobe_search` in the `gprobe` namespace with mode, incremental, full/refresh, snippet, and score options.
 
 ---
 
@@ -95,60 +99,108 @@ See [Prior art and scope](#prior-art-and-scope) for an honest discussion of what
 ### Pipeline
 
 ```text
-INDEXING (once per tree)
-  walk directories (skip hidden, symlinks, binary, >1 MiB, <14 tokens, ...)
-      │
-      ▼
-  tokenize + normalize to shapes  (ID / NUM / STR / keywords / punctuation)
-      │
-      ▼
-  5-token k-gram hashes + winnowing (window 10)
-      │
-      ▼
-  count document frequency per fingerprint
-      │
-      ▼
-  keep fingerprints with df <= 128
-      │
-      ▼
-  write GPIDX001 binary index atomically
-  (directory manifest + file records + hash table + postings)
+INDEXING / INCREMENTAL UPDATE (once per tree, or metadata diff)
+  walk directories (skip hidden, symlinks, non-regular, invalid UTF-8,
+                     unreadable, binary, >1 MiB, >12,000 tokens, <4 tokens)
+       │
+       ▼
+  detect language from extension (fallback: first-line shebang)
+       │
+       ▼
+  tokenize + normalize to shapes
+  (language-aware //, /* */, # comments; language-aware strings)
+       │
+       ▼
+  5-token k-gram hashes + winnowing (window 10; only for >=14 tokens)
+       │
+       ▼
+  incremental metadata diff (size, mtime_ns, language) reuses unchanged
+  files' stored tokens/fingerprints; re-tokenize changed/new files;
+  rename heuristic pairs vanished/new paths with equal size/mtime/lang
+       │
+       ▼
+  count document frequency per fingerprint (per-file deduplicated)
+       │
+       ▼
+  keep fingerprints with df <= 128 as hash-table keys + postings
+       │
+       ▼
+  write GPIDX002 binary index atomically
+  (root + dir manifest + file metadata + all per-file fingerprints
+   + hash table + postings)
 
 QUERY
-  tokenize + normalize + fingerprint the query
-      │
-      ▼
-  look up query fingerprints in the open-address hash table
-      │
-      ▼
-  collect candidate files from postings
-  (if no query fingerprint is indexed, fall back to scanning all indexed files)
-      │
-      ▼
+  tokenize + normalize + fingerprint the query (min 4 tokens)
+       │
+       ├── mode=semantic ──► extract canonical terms from identifiers
+       │                     (weight 1.0) & keywords (0.15); fold static
+       │                     synonyms; scan every indexed file, compute
+       │                     TF cosine, report matches >= min_score
+       │
+       └── mode=structural
+             │
+             ▼
+  load compatible GPIDX002 cache or rebuild/update
+  (dir-mtime validation; --incremental metadata diff; --trust skips
+   dir validation; --full/--refresh forces full rebuild)
+             │
+             ▼
+  look up query fingerprints in hash table
+  (if zero query fingerprints match the index — short <14-token query
+   or all query fingerprints absent/too common — fall back to scanning
+   all indexed files)
+             │
+             ▼
   verify each candidate:
-      ├─ KMP full normalized containment, else
-      ├─ DP longest common contiguous normalized run (>= 14 tokens)
-      ├─ shape = run / query_tokens, check --min-shape
-      └─ exact = byte-identical raw tokens / run
-      │
-      ▼
+    ├─ KMP full normalized containment, else
+    ├─ DP longest common contiguous normalized run
+    ├─ require run >= partial_floor(qlen):
+    │    14 for qlen >= 14; ceil(0.65 * qlen) for qlen < 14
+    ├─ shape = run / query_tokens, check --min-shape
+    └─ exact = byte-identical raw tokens / run
+             │
+             ▼
   score = 0.70 * shape + 0.30 * exact
   kind  = exact | renamed | partial
-      │
-      ▼
-  sort by score, exactness, file id; emit top N as JSON
+             │
+             ▼
+  sort by score desc, exactness desc, file id asc; emit top N JSON
 ```
+
+### Language detection and lexing
+
+Language is detected from the file extension (case-insensitive); only when the extension is unknown is the first-line shebang (up to 256 bytes) consulted:
+
+| Language (`language` field) | Extensions | Comment style | String notes |
+| --- | --- | --- | --- |
+| `python` | `.py`, `.pyw`, `.pyi` | `#` line comments | Triple-quoted `'''...'''` / `"""..."""` is one `STR` token; other quotes with backslash escapes |
+| `c` | `.c`, `.h` | `//`, `/* */` | `"` / `'` with backslash escapes; `#include`/`#define` are tokenized, not comments |
+| `cpp` | `.cc`, `.cpp`, `.cxx`, `.hpp`, `.hh`, `.hxx` | `//`, `/* */` | same as C |
+| `java` | `.java` | `//`, `/* */` | same as C |
+| `typescript` | `.ts`, `.tsx`, `.mts`, `.cts` | `//`, `/* */` | template literals are scanned as one `STR` token; interpolation is not split |
+| `javascript` | `.js`, `.jsx`, `.mjs`, `.cjs` | `//`, `/* */` | same as TypeScript |
+| `rust` | `.rs` | `//`, `/* */` | same generic quoted strings; no raw-string grammar |
+| `go` | `.go` | `//`, `/* */` | backtick raw strings consume to the next backtick with **no** backslash escapes |
+| `shell` | `.sh`, `.bash`, `.zsh`, `.ksh`, `.fish` | `#` line comments | single-quoted strings have **no** backslash escapes; other quotes do |
+| `yaml` | `.yaml`, `.yml` | `#` line comments | generic quotes |
+| `toml` | `.toml` | `#` line comments | generic quotes |
+| `ruby` | `.rb`, `.rake`, `.gemspec` | `#` line comments | generic quotes |
+| `unknown` | anything else | both `#` and `//`/`/* */` | all three quote characters with backslash escapes |
+
+Shebang rule: if the extension is unknown, a first line starting `#!` is checked as a simple substring test for `python`; shell names (`bash`, `sh`, `zsh`, `dash`, `ksh`); `ruby`; and `node`/`deno`/`bun` (JavaScript). Otherwise the language is `unknown`. In the plugin, an inline `snippet` is written to a temporary `query.txt`, so it is detected as `unknown` unless it begins with a recognized shebang.
+
+This is a **heuristic lexer**, not a parser: no AST, grammar, regex-literal handling, JS template interpolation, Python string prefixes, or language-specific raw-string syntax beyond the cases above.
 
 ### Token-shape normalization
 
-Whitespace and comments (`//`, `/* */`, `#`) are skipped. Every remaining token becomes a numeric shape code:
+Whitespace (space, tab, newline, CR, vertical tab, form feed) and comments according to the detected language are skipped. Every remaining token gets a numeric shape code:
 
 | Source token | Shape code |
 | --- | --- |
-| keyword (`function`, `let`, `for`, `if`, `return`, `def`, `fn`, ...) | distinct keyword code |
-| ordinary identifier | `ID` |
-| number | `NUM` |
-| string (`"..."`, `'...'`, `` `...` ``) | `STR` |
+| keyword (`function`, `let`, `for`, `if`, `return`, `def`, `fn`, ...) | distinct keyword code in `100..183` |
+| ordinary identifier (`[A-Za-z_$][A-Za-z0-9_$]*`) | `ID` (`1`) |
+| number (starts digit; consumes identifier chars and `.`) | `NUM` (`2`) |
+| string (`"..."`, `'...'`, `` `...` `` with language rules above) | `STR` (`3`) |
 | punctuation/operator byte | `512 + byte` |
 
 Example — these two functions normalize to the same shape:
@@ -186,38 +238,55 @@ function ID ( ID , ID , ID ) {
 }
 ```
 
-The second file matches as **`renamed`** because the shape is identical while some raw tokens differ.
+The second file matches as **`renamed`** because the shape is identical while some raw tokens differ. Comments and whitespace outside strings are ignored, so reformatted/comment-only variants still match as `exact` when raw tokens are byte-identical.
 
 ### Winnowed fingerprints
 
-- For a normalized sequence of at least 14 tokens, every contiguous 5-token k-gram is hashed (FNV-1a then splitmix64).
+- For a normalized sequence of at least **14 tokens**, every contiguous 5-token k-gram is hashed (FNV-1a over the five u32 shape codes, then splitmix64).
 - A sliding window of 10 k-grams computes the minimum hash; that minimum is emitted whenever it differs from the previously emitted value.
-- Any contiguous normalized run of at least `k + w - 1 = 14` tokens contributes at least one fingerprint, which is why the minimum query length is 14 tokens.
-- During indexing, each file's fingerprint list is deduplicated for counting; only fingerprints appearing in at most 128 indexed files (`df <= 128`) become hash-table keys and postings.
+- Any contiguous normalized run of at least `k + w - 1 = 14` tokens contributes at least one fingerprint. Queries with fewer than 14 tokens produce **zero** fingerprints and trigger the full-scan candidate fallback.
+- During indexing, per-file fingerprints are deduplicated for document-frequency counting; only fingerprints appearing in at most 128 indexed files (`df <= 128`) become hash-table keys and postings. All per-file winnowed fingerprint lists are still stored in the index to support incremental reuse.
 
 ### Verification and scoring
 
-For each candidate file, `gprobe` re-reads and tokenizes the file (raw tokens are not stored in the index):
+For each structural candidate file, `gprobe` re-reads and tokenizes the file (raw tokens are not stored in the index; only fingerprints and metadata are):
 
 1. **Full containment** is checked with KMP on normalized token sequences.
 2. Otherwise, a row-wise DP computes the longest common contiguous normalized-token run (`O(query_tokens × file_tokens)` time, `O(file_tokens)` memory).
-3. `partial` matches require `run >= 14` tokens and `shape >= --min-shape` (default `0.65`).
+3. `partial` matches require `run >= partial_floor(qlen)`:
+   - `14` when `qlen >= 14` (`MIN_PARTIAL_TOKENS`)
+   - `ceil(0.65 * qlen)` when `qlen < 14`, e.g. `ceil(2.6) = 3` at the 4-token floor and `ceil(0.65 * 12) = 8`
+   - and `shape >= --min-shape` (default `0.65`).
 4. The aligned query and candidate runs are compared byte-for-byte to compute `exact = identical_raw_tokens / run`.
-5. `score = 0.70 * shape + 0.30 * exact`.
+5. `score = 0.70 * shape + 0.30 * exact`, where `shape = run / query_tokens`.
 6. Classification:
    - full containment and all raw tokens equal → `exact`
    - full containment but some raw token differs → `renamed`
    - no full containment → `partial`
 
-Each file yields at most one result. Results are emitted as `gprobe.result.v1` JSON.
+Each file yields at most one result. Ties sort by `score` desc, `exact` desc, then internal file id asc. `line` is the 1-based line of the first candidate raw token in the matched run. JSON scores (`score`, `shape`, `exact`, `query_coverage`) are rounded to 4 decimals.
 
-### Cache validation
+### Query result selection for short/common queries
 
-The index stores each indexed directory's relative path and `mtime`. On a normal query:
+Structural queries need at least **4 tokens** and at most **4000 tokens**. If no query fingerprint is found in the hash table (including every `<14`-token query, which has zero fingerprints, and queries whose fingerprints are all absent or too common with `df > 128`), and the index has at least one file, `gprobe` falls back to verifying **every indexed file** as a candidate. This makes short snippets and common boilerplate work, but also means short queries can produce many weak/shape-only matches and cost a full index scan.
 
-- `gprobe` walks directories and compares the manifest; any added, removed, or renamed entry changes a directory mtime and triggers a full rebuild.
-- In-place edits of existing files do **not** change directory mtimes. Run `gprobe index` or `gprobe query --refresh` after editing files.
-- `--trust` skips validation and uses the cached snapshot immediately (fastest, possibly stale).
+If at least one query fingerprint matches the index, only files in those postings are candidates. A clone sharing only query fingerprints that are all above `df = 128` can therefore be missed when other query fingerprints do match; this is the rare-fingerprint recall bound.
+
+### Deterministic lexical-semantic mode
+
+`--mode semantic` (or plugin `mode: "semantic"`) is **not** neural embeddings, machine learning, an LLM, or a trained model. It is deterministic lexical similarity:
+
+1. Tokenize with the same language-aware lexer; still require at least 4 query tokens.
+2. From identifiers (`ID`, weight `1.0`) and language keywords (codes `100..183`, weight `0.15`) only, split raw token bytes into words:
+   - split on non-ASCII-alpha characters (so `_`, `$`, digits separate words)
+   - split camelCase boundaries (uppercase after lowercase/digit, or uppercase before lowercase)
+   - lowercase ASCII; ignore words shorter than 2 or longer than 64 bytes.
+3. Fold words through a small fixed synonym table with **17 canonical concepts**: `compute` (calculate/evaluate/...), `retry` (attempts/...), `backoff` (delay/wait/timeout/...), `window` (interval/span/duration/...), `get` (fetch/load/read/...), `set` (put/store/write/...), `create` (make/build/init/...), `delete` (remove/erase/drop/...), `size` (length/len/count/capacity/...), `error` (err/failure/exception/...), `check` (validate/verify/test/...), `find` (search/lookup/locate/...), `result` (output/...), `input` (arg/param/...), `list` (array/item/vector/...), `start` (begin/open/...), `end` (finish/stop/close/...).
+4. Sum weights per canonical term (term frequency) and compute cosine similarity between query and file term-weight vectors.
+5. Report matches with `score >= --min-score` (default `0.15`), sorted by score desc, dot product desc, file id asc. Each match includes `query_coverage` (fraction of query term weight shared), sorted canonical `shared_terms`, `shared_count`, and an `explanation` string.
+6. Semantic mode scans **every indexed file on every query** (no semantic vectors or postings are stored) and re-tokenizes each file. `stats.scanned` reports how many files were tokenized. It still uses the cached index to enumerate indexed files, but adds no semantic persistence.
+
+Semantic mode is deterministic and fast on small trees but O(indexed files × file size) on every query. A query made only of literals/numbers/punctuation has zero semantic terms and returns no matches. Common keywords and the fixed synonym table can create false positives; raise `--min-score` and/or lower `--top` for precision. `--min-shape` is ignored in semantic mode; `--min-score` is ignored in structural mode.
 
 ---
 
@@ -248,7 +317,7 @@ export PATH="$HOME/.local/bin:$PATH"
 goose --version
 ```
 
-`gprobe` only uses Goose's core imports (`std`, `dictionary`, `os`, `json`), so optional graphics/audio/physics packages are not needed.
+`gprobe` uses Goose's core imports (`std`, `dictionary`, `os`, `json`, `math`), so optional graphics/audio/physics packages are not needed.
 
 ### 2. Build gprobe
 
@@ -258,6 +327,12 @@ cd gprobe
 goose check gprobe.goose
 goose build gprobe.goose
 ./gprobe version
+```
+
+Current version output:
+
+```text
+gprobe 1.1 (Goose structural clone search + lexical-semantic mode)
 ```
 
 `goose build` reads `gprobe.build`:
@@ -307,106 +382,204 @@ install -m 644 ./opencode-plugin/index.ts ~/.config/opencode/plugins/gprobe.ts
 ## CLI usage
 
 ```text
-gprobe index <root> [--cache <file>]
+gprobe index <root> [--cache <file>] [--incremental] [--full] [--refresh]
 gprobe query <root> --query <file> [--cache <file>] [--top N]
-                              [--min-shape 0.65] [--refresh] [--trust]
+                    [--min-shape 0.65] [--min-score 0.15]
+                    [--mode structural|semantic]
+                    [--refresh] [--full] [--incremental] [--trust]
 gprobe version
 ```
 
+There is no `--help` flag; `gprobe` with no arguments or `gprobe help` returns a structured `usage` error with exit code 2.
+
 | Option | Default | Description |
 | --- | --- | --- |
-| `<root>` | required | Directory to index or search |
-| `--query <file>` | required for `query` | Query code file (non-empty, ≤ 4 MiB, non-binary, 14–4000 tokens) |
-| `--cache <file>` | `$GPROBE_CACHE_DIR` or `$HOME/.cache/gprobe/gprobe-<hash>.gpb` | Index file path |
-| `--top N` | `20` | Maximum matches returned (1–1000) |
-| `--min-shape F` | `0.65` | Minimum `matched_tokens / query_tokens` |
-| `--refresh` | off | Force a full index rebuild |
-| `--trust` | off | Skip directory-mtime validation |
+| `<root>` | required | Directory to index or search. A trailing `/` is trimmed. |
+| `--cache <file>` | default cache path | Index file path. Default is `$GPROBE_CACHE_DIR` if set, else `$HOME/.cache/gprobe/gprobe-<16-hex>.gpb` (fallback `/tmp/gprobe-cache/...` if `HOME` is unavailable); the default directory is created automatically, while a custom `--cache` parent directory must already exist. |
+| `--query <file>` | required for `query` | Query code file: non-empty, ≤ 4 MiB, non-binary (NUL not in first 8192 bytes), 4–4000 tokens. Over 4 MiB / empty / >4000 tokens → `query_too_large`; <4 tokens → `query_too_short`. |
+| `--mode structural\|semantic` | `structural` | `structural` = token-shape clone search; `semantic` = deterministic canonical-term lexical cosine (not neural embeddings). |
+| `--top N` | `20` | Maximum matches returned (1–1000 for CLI; plugin caps 1–100). `stats.returned` reflects the cap; `stats.total_matches` counts all matches before the cap. |
+| `--min-shape F` | `0.65` | Structural mode: minimum `matched_tokens / query_tokens` for a match. Range 0.0–1.0. Ignored in semantic mode. |
+| `--min-score F` | `0.15` | Semantic mode: minimum cosine similarity score. Range 0.0–1.0. Ignored in structural mode. |
+| `--refresh` | off | Force a full index rebuild before searching (`index`: mode `rebuilt`; `query`: `stats.index: "rebuilt"`). Alias of `--full` in effect. |
+| `--full` | off | Force a full index rebuild instead of reusing unchanged files. Same effect as `--refresh`; takes precedence if combined with `--incremental`. |
+| `--incremental` | off | Force a per-file metadata diff (path, size, mtime_ns, language) and reuse unchanged files' tokens/fingerprints even when directory mtimes match. On `gprobe index` this is already the default behavior with a compatible cache; on `query` it detects in-place edits. Conflicts with `--trust`. |
+| `--trust` | off | Query only: skip directory-manifest validation and query the cached snapshot immediately (fastest, possibly stale). Still validates cache structure/root and rebuilds if missing/corrupt/incompatible. Conflicts with `--incremental`. |
 
-### Examples
+Notes on flag scope/precedence:
+
+- `--refresh`/`--full` win over `--incremental` when both are passed (no conflict error).
+- `--incremental` and `--trust` together return a `usage` error with exit code 2.
+- The CLI parses the common option set for both subcommands; query-only options such as `--mode`, `--min-score`, `--min-shape`, `--query`, and `--trust` are parsed but have no effect on `index`. `index` with `--incremental` behaves like plain `index`.
+- `--cache` is not exposed by the OpenCode plugin; plugin calls use the binary's default cache path (including `$GPROBE_CACHE_DIR` if set in the plugin's environment).
+
+### Fresh captured examples
+
+Captured with the current build in a temporary directory using relative paths (`tree/`, `query.ts`, `index.gpb`); `elapsed_ms` and byte counts/stat values will vary with corpus and run.
+
+Build an index (or update it incrementally if a compatible v2 cache exists):
 
 ```sh
-# Build an index
-gprobe index ./repo --cache /tmp/repo.gpb
-
-# Search using an example file
-gprobe query ./repo --query examples/retry.ts --cache /tmp/repo.gpb --top 10
-
-# Allow lower-similarity partial clones
-gprobe query ./repo --query examples/retry.ts --cache /tmp/repo.gpb --min-shape 0.50
-
-# Refresh after in-place edits
-gprobe query ./repo --query examples/retry.ts --cache /tmp/repo.gpb --refresh
-
-# Fast snapshot query (no validation)
-gprobe query ./repo --query examples/retry.ts --cache /tmp/repo.gpb --trust
+$ gprobe index tree --cache index.gpb
+{"schema":"gprobe.index.v1","ok":true,"root":"tree","cache_path":"index.gpb","mode":"rebuilt","dirs":2,"files":5,"tokens":225,"stored_fingerprints":35,"kept_fingerprints":15,"postings":35,"index_bytes":1311,"reused_files":0,"updated_files":0,"added_files":5,"removed_files":0,"renamed_files":0}
 ```
 
-### Query result
+Structural query (exact, renamed, and partial matches):
 
-Pretty-printed form of a real `--top 2` run on the 30,000-file benchmark fixture (the JSON values are unchanged; `elapsed_ms` varies per run):
-
-```json
-{
-  "schema": "gprobe.result.v1",
-  "ok": true,
-  "query": {
-    "path": "bench/query.ts",
-    "tokens": 60,
-    "fingerprints": 10,
-    "min_shape": 0.65
-  },
-  "matches": [
-    {
-      "path": "pkg008/mod08/unit00819.rs",
-      "kind": "exact",
-      "score": 1.0,
-      "shape": 1.0,
-      "exact": 1.0,
-      "line": 34,
-      "matched_tokens": 60,
-      "query_tokens": 60
-    },
-    {
-      "path": "pkg008/mod08/unit00869.c",
-      "kind": "exact",
-      "score": 1.0,
-      "shape": 1.0,
-      "exact": 1.0,
-      "line": 19,
-      "matched_tokens": 60,
-      "query_tokens": 60
-    }
-  ],
-  "stats": {
-    "root": "/tmp/bench-fixture-30k",
-    "index": "loaded",
-    "index_bytes": 1102026,
-    "files": 30000,
-    "dirs": 601,
-    "candidates": 25,
-    "verified": 25,
-    "total_matches": 25,
-    "returned": 2,
-    "elapsed_ms": 1172.187693
-  }
-}
+```sh
+$ gprobe query tree --query query.ts --cache index.gpb --top 3
+{"schema":"gprobe.result.v1","ok":true,"mode":"structural","query":{"path":"query.ts","mode":"structural","language":"typescript","tokens":60,"fingerprints":10,"min_shape":0.65},"matches":[{"path":"src/exact.ts","mode":"structural","kind":"exact","language":"typescript","score":1.0,"shape":1.0,"exact":1.0,"line":2,"matched_tokens":60,"query_tokens":60},{"path":"src/renamed.ts","mode":"structural","kind":"renamed","language":"typescript","score":0.935,"shape":1.0,"exact":0.7833,"line":1,"matched_tokens":60,"query_tokens":60},{"path":"src/partial.ts","mode":"structural","kind":"partial","language":"typescript","score":0.8133,"shape":0.7333,"exact":1.0,"line":1,"matched_tokens":44,"query_tokens":60}],"stats":{"root":"tree","mode":"structural","index":"loaded","index_bytes":1311,"files":5,"dirs":2,"reused_files":5,"updated_files":0,"added_files":0,"removed_files":0,"renamed_files":0,"candidates":4,"verified":4,"total_matches":3,"returned":3,"elapsed_ms":11.482154}}
 ```
 
-Errors exit with code `2` and return:
+After an in-place edit to `tree/src/partial.ts` and adding `tree/src/added.ts`, forcing a metadata diff with `--incremental` detects the changes and reuses unchanged files (4 reused, 1 updated, 1 added):
+
+```sh
+$ gprobe query tree --query query.ts --cache index.gpb --incremental --top 2
+{"schema":"gprobe.result.v1","ok":true,"mode":"structural","query":{"path":"query.ts","mode":"structural","language":"typescript","tokens":60,"fingerprints":10,"min_shape":0.65},"matches":[{"path":"src/exact.ts","mode":"structural","kind":"exact","language":"typescript","score":1.0,"shape":1.0,"exact":1.0,"line":2,"matched_tokens":60,"query_tokens":60},{"path":"src/added.ts","mode":"structural","kind":"exact","language":"typescript","score":1.0,"shape":1.0,"exact":1.0,"line":2,"matched_tokens":60,"query_tokens":60}],"stats":{"root":"tree","mode":"structural","index":"updated","index_bytes":1523,"files":6,"dirs":2,"reused_files":4,"updated_files":1,"added_files":1,"removed_files":0,"renamed_files":0,"candidates":5,"verified":5,"total_matches":4,"returned":2,"elapsed_ms":25.38277}}
+```
+
+Full rebuild (`--full`, same as `--refresh`):
+
+```sh
+$ gprobe index tree --cache index.gpb --full
+{"schema":"gprobe.index.v1","ok":true,"root":"tree","cache_path":"index.gpb","mode":"rebuilt","dirs":2,"files":6,"tokens":285,"stored_fingerprints":45,"kept_fingerprints":15,"postings":45,"index_bytes":1523,"reused_files":0,"updated_files":0,"added_files":6,"removed_files":0,"renamed_files":0}
+```
+
+Index metadata diff with no changes reports `mode: "unchanged"` and reuses all files:
+
+```sh
+$ gprobe index tree --cache index.gpb --incremental
+{"schema":"gprobe.index.v1","ok":true,"root":"tree","cache_path":"index.gpb","mode":"unchanged","dirs":2,"files":6,"tokens":285,"stored_fingerprints":45,"kept_fingerprints":15,"postings":45,"index_bytes":1523,"reused_files":6,"updated_files":0,"added_files":0,"removed_files":0,"renamed_files":0}
+```
+
+Semantic mode (deterministic canonical-term cosine; not embeddings):
+
+```sh
+$ gprobe query tree --query query.ts --cache index.gpb --mode semantic --top 2
+{"schema":"gprobe.result.v1","ok":true,"mode":"semantic","query":{"path":"query.ts","mode":"semantic","language":"typescript","tokens":60,"fingerprints":10,"terms":14,"min_score":0.15},"matches":[{"path":"src/exact.ts","mode":"semantic","kind":"semantic","language":"typescript","score":1.0,"query_coverage":1.0,"shared_terms":["backoff","base","break","compute","for","function","if","let","math","max","min","retry","return","window"],"shared_count":14,"explanation":"cosine similarity over canonical identifier/keyword terms; shared: backoff, base, break, compute, for, function, if, let, math, max, min, retry, return, window"},{"path":"src/partial.ts","mode":"semantic","kind":"semantic","language":"typescript","score":0.9967,"query_coverage":0.987,"shared_terms":["backoff","base","compute","for","function","let","math","max","min","retry","return","window"],"shared_count":12,"explanation":"cosine similarity over canonical identifier/keyword terms; shared: backoff, base, compute, for, function, let, math, max, min, retry, return, window"}],"stats":{"root":"tree","mode":"semantic","index":"loaded","index_bytes":1311,"files":5,"dirs":2,"reused_files":5,"updated_files":0,"added_files":0,"removed_files":0,"renamed_files":0,"scanned":5,"total_matches":4,"returned":2,"elapsed_ms":13.217538}}
+```
+
+Short 4-token query (`wait = baseDelay;`) in a `.txt` file: zero fingerprints, full-scan fallback, language `unknown`, and broad shape-only matches (5 total matches before `--top 2`) — useful for showing why short queries have false positives:
+
+```sh
+$ gprobe query tree --query short.txt --cache index.gpb --top 2
+{"schema":"gprobe.result.v1","ok":true,"mode":"structural","query":{"path":"short.txt","mode":"structural","language":"unknown","tokens":4,"fingerprints":0,"min_shape":0.65},"matches":[{"path":"src/exact.ts","mode":"structural","kind":"exact","language":"typescript","score":1.0,"shape":1.0,"exact":1.0,"line":3,"matched_tokens":4,"query_tokens":4},{"path":"src/partial.ts","mode":"structural","kind":"exact","language":"typescript","score":1.0,"shape":1.0,"exact":1.0,"line":2,"matched_tokens":4,"query_tokens":4}],"stats":{"root":"tree","mode":"structural","index":"loaded","index_bytes":1311,"files":5,"dirs":2,"reused_files":5,"updated_files":0,"added_files":0,"removed_files":0,"renamed_files":0,"candidates":5,"verified":5,"total_matches":5,"returned":2,"elapsed_ms":12.522385}}
+```
+
+3-token query error (exit code 2):
 
 ```json
-{
-  "schema": "gprobe.result.v1",
-  "ok": false,
-  "error": {
-    "code": "query_too_short",
-    "message": "query needs at least 14 tokens"
-  }
-}
+{"schema":"gprobe.result.v1","ok":false,"error":{"code":"query_too_short","message":"query needs at least 4 tokens"}}
+```
+
+### `gprobe query` result (`gprobe.result.v1`)
+
+Top-level fields:
+
+| Field | Description |
+| --- | --- |
+| `schema` | `"gprobe.result.v1"` |
+| `ok` | `true` on success, `false` on error |
+| `mode` | `"structural"` or `"semantic"` (top level) |
+| `query` | Query metadata object |
+| `matches` | Array of ranked matches (empty array on success with none) |
+| `stats` | Index/search statistics |
+| `error` | `{code, message}` only when `ok` is false |
+
+`query` object fields:
+
+| Field | Mode | Description |
+| --- | --- | --- |
+| `path` | both | Query path string as supplied to `--query` |
+| `mode` | both | `"structural"` / `"semantic"` |
+| `language` | both | Detected query language string |
+| `tokens` | both | Normalized query token count (≥ 4) |
+| `fingerprints` | both | Winnowed query fingerprint count (0 for <14 tokens) |
+| `min_shape` | structural | Effective structural threshold |
+| `terms` | semantic | Number of distinct canonical query terms |
+| `min_score` | semantic | Effective semantic threshold |
+
+Structural match fields: `path` (relative, `/` separators, no leading `./`), `mode` (`"structural"`), `kind` (`"exact"` | `"renamed"` | `"partial"`), `language` (indexed file language), `score`, `shape`, `exact`, `line` (1-based line of first matched candidate raw token), `matched_tokens` (run length), `query_tokens`.
+
+Semantic match fields: `path`, `mode` (`"semantic"`), `kind` (`"semantic"`), `language`, `score`, `query_coverage`, `shared_terms` (sorted canonical term names), `shared_count`, `explanation` (human-readable string starting `"cosine similarity over canonical identifier/keyword terms; shared: ..."`).
+
+`stats` fields:
+
+| Field | Modes | Description |
+| --- | --- | --- |
+| `root` | both | Root argument (trailing slash trimmed) |
+| `mode` | both | `"structural"` / `"semantic"` |
+| `index` | both | `"rebuilt"` | `"updated"` | `"loaded"` |
+| `index_bytes` | both | Size of index file read |
+| `files` | both | Indexed file count |
+| `dirs` | both | Directory manifest entry count (includes root) |
+| `reused_files`, `updated_files`, `added_files`, `removed_files`, `renamed_files` | both | File accounting from the index action (full rebuild counts all indexed files as added, reuse 0; loaded reports reused = files) |
+| `candidates` | structural | Candidate files collected from postings or fallback |
+| `verified` | structural | Candidates successfully re-read and tokenized for verification |
+| `scanned` | semantic | Indexed files successfully re-read/tokenized in the semantic scan |
+| `total_matches` | both | Matches found before `--top` cap |
+| `returned` | both | Matches emitted after `--top` cap |
+| `elapsed_ms` | both | Wall-clock processing time in milliseconds |
+
+### `gprobe index` result (`gprobe.index.v1`)
+
+`gprobe index` writes only the index and emits:
+
+```json
+{"schema":"gprobe.index.v1","ok":true,"root":"tree","cache_path":"index.gpb","mode":"rebuilt","dirs":2,"files":5,"tokens":225,"stored_fingerprints":35,"kept_fingerprints":15,"postings":35,"index_bytes":1311,"reused_files":0,"updated_files":0,"added_files":5,"removed_files":0,"renamed_files":0}
+```
+
+Fields: `schema` (`"gprobe.index.v1"`), `ok`, `root`, `cache_path`, `mode` (`"rebuilt"` | `"updated"` | `"unchanged"`), `dirs`, `files`, `tokens` (total normalized tokens in indexed files), `stored_fingerprints` (per-file fingerprint entries collected before DF filtering), `kept_fingerprints` (unique hash-table keys with `df <= 128`), `postings` (unique kept fingerprint/file postings), `index_bytes`, and incremental accounting `reused_files`, `updated_files`, `added_files`, `removed_files`, `renamed_files`.
+
+### Errors
+
+Errors exit with code `2` and emit JSON:
+
+```json
+{"schema":"gprobe.result.v1","ok":false,"error":{"code":"query_too_short","message":"query needs at least 4 tokens"}}
 ```
 
 Error codes: `usage`, `root_missing`, `query_read_failed`, `query_binary`, `query_too_large`, `query_too_short`, `cache_write_failed`, `cache_read_failed`, `cache_corrupt`.
+
+---
+
+## Semantic mode
+
+Use semantic mode when you want deterministic lexical similarity across identifiers/literals/shapes rather than structural clones:
+
+```sh
+gprobe query ./repo --query examples/retry.ts --mode semantic --min-score 0.20 --top 10
+```
+
+Key properties and limits:
+
+- Not neural embeddings, no trained model, no vector database; scores depend only on canonical terms and term weights in `gprobe.goose`.
+- Splits camelCase/snake_case/digit/dollar boundaries, lowercases ASCII words of length 2–64, and folds a fixed 17-concept synonym table; words not in the table remain their own canonical term.
+- Weights identifiers `1.0` and language keywords `0.15`; repeated terms accumulate; score is unnormalized TF cosine similarity (no IDF, no positional semantics).
+- `shared_terms` are the canonical terms shared with the query (sorted); `query_coverage` is the shared query term weight divided by total query term weight.
+- Scans every indexed file on every semantic query; raises no structural candidates and does not use the fingerprint postings for candidate reduction.
+- Common keywords or a shared synonym can match unrelated code; short queries and the default `min_score` of `0.15` are especially permissive. Raise `--min-score` for precision.
+- Language detection/lexer caveats still apply; tokens that are not identifiers or keywords (strings, numbers, punctuation) contribute nothing to semantic terms.
+
+---
+
+## Incremental index updates
+
+`gprobe` v2 stores directory entries (`relative path`, `mtime_ns`) and per-file metadata (`size`, `mtime_ns`, detected `language`, token count, fingerprint slice). It uses metadata in two ways:
+
+- **`gprobe index <root>`** (no `--full`/`--refresh`): if a compatible `GPIDX002` cache exists for the same root, runs an incremental metadata diff. Unchanged paths with equal `size + mtime_ns + language` reuse stored token count and fingerprints without opening/re-tokenizing the file. Changed/new files are re-tokenized. Vanished old records and new paths with equal `size + mtime_ns` and compatible language are paired by a rename heuristic and their fingerprints reused (`renamed_files`). Output `mode` is `"unchanged"` or `"updated"`; a full rebuild reports `"rebuilt"`. Initial build counts indexed files in `added_files`; full rebuild also counts all indexed files as added with `reused_files: 0`.
+- **`gprobe query <root>` default**: loads a compatible cache, validates the directory manifest only (relative directory paths + mtimes), and loads it if valid (`stats.index: "loaded"`). If directory mtimes differ (add/remove/rename), it runs the incremental metadata diff and reports `"updated"` if anything changed, reusing unchanged files rather than rebuilding from scratch.
+- **`gprobe query --incremental`**: runs the metadata diff even when directory mtimes are unchanged, detecting in-place edits by file size/mtime/language changes. Unchanged files are reused.
+- **`gprobe query --trust`**: skips directory validation and uses the parsed cache immediately (`"loaded"`), even if files/directories changed. It still validates/cache-parses structure and root; corrupt/missing/incompatible caches are rebuilt. Conflicts with `--incremental`.
+- **`--refresh` / `--full`**: force full re-tokenization and index rewrite (`"rebuilt"` on index, `"rebuilt"` in query stats). Take precedence over `--incremental` if combined.
+
+Important caveats:
+
+- Default validated queries only check directory mtimes, so **in-place edits to existing files do not change directory mtime** and are not noticed by a default query; use `--incremental`, `gprobe index`, or `--full`/`--refresh`.
+- The metadata diff assumes equal `size + mtime_ns + language` means unchanged content. An edit preserving both size and mtime (or filesystem timestamp granularity/races) can be missed; `--full`/`--refresh` guarantees re-tokenization.
+- The rename heuristic pairs vanished and new paths by equal size/mtime/compatible language; collisions (multiple equal-size/mtime files) can theoretically reuse another file's fingerprints. `--full`/`--refresh` avoids this.
+- Incremental updates rewrite the complete `GPIDX002` file and recompute document frequencies/hash table/postings across all files; they reuse per-file tokenization/fingerprints, not append-only storage. All fingerprints per file are still carried in the rewritten index.
+- A cache written by `GPIDX001` (version 1) or with different K/W/DF_CAP/root is rejected and triggers a full rebuild. Atomic file writing prevents partially written caches.
 
 ---
 
@@ -432,26 +605,35 @@ Copy it to `~/.config/opencode/plugins/gprobe.ts` (or a project's `.opencode/plu
 
 Registered tool: **`gprobe_search`** in namespace **`gprobe`**.
 
+Binary resolution: plugin option `binary` (passed via `ctx.options`, e.g. `{ "binary": "/path/to/gprobe" }`), else environment `GPROBE_BIN`, else `~/.local/bin/gprobe`. The plugin runs `gprobe` with structured argv via `execFile` (no shell), honors `context.signal` for cancellation, parses JSON stdout, verifies `schema === "gprobe.result.v1"` / `ok` / `matches` shape, and returns the JSON as tool content. CLI errors with `ok: false` are returned as structured JSON.
+
 ### Input schema
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `root` | string | Directory to search; defaults to the project directory |
-| `query_path` | string | Query file path, relative to root/project or absolute |
-| `snippet` | string | Inline code used as the query instead of `query_path` |
-| `refresh` | boolean | Rebuild the index before searching |
-| `trust_index` | boolean | Skip directory validation (fastest snapshot query) |
-| `top` | integer 1–100 | Maximum matches returned (default 20) |
-| `min_shape` | number 0–1 | Minimum shape coverage (default 0.65) |
+| `root` | string | Directory to search; relative paths resolve from project directory; defaults to current project location |
+| `query_path` | string | Path to query code file; absolute or relative (checked relative to `root`, then project directory) |
+| `snippet` | string | Inline code used as the query (written to a temporary `query.txt` file, cleaned up after the call); must be non-empty; ≥4 tokens |
+| `mode` | `"structural"` \| `"semantic"` | Search mode; default `structural` (the plugin validates this enum before invocation) |
+| `refresh` | boolean | Force full rebuild before search; alias of `full` |
+| `full` | boolean | Force full index rebuild instead of reusing unchanged files; same effect as `refresh` |
+| `incremental` | boolean | Force metadata diff (size/mtime_ns/language) even when directory mtimes match, reusing unchanged fingerprints; conflicts with `trust_index` |
+| `trust_index` | boolean | Skip directory-mtime validation and query cached snapshot immediately; conflicts with `incremental` |
+| `top` | integer 1–100 | Maximum matches returned (default 20). Plugin schema caps at 100; CLI accepts up to 1000 |
+| `min_shape` | number 0–1 | Structural mode only: minimum shape coverage (default 0.65) |
+| `min_score` | number 0–1 | Semantic mode only: minimum cosine similarity (default 0.15) |
 
-Provide exactly one of `query_path` or `snippet`. The executor runs the compiled `gprobe` binary with structured arguments (`execFile`, no shell), parses the JSON response, checks the `gprobe.result.v1` schema tag and `matches` array, and returns the result. Set `GPROBE_BIN` or plugin option `binary` to override the binary path.
+Provide exactly one of `query_path` or `snippet`; both or neither returns structured tool error (`ambiguous_query` / `missing_query`). Invalid `mode` returns `invalid_mode`; `incremental` + `trust_index` returns `invalid_options`; blank snippet returns `empty_snippet`. Spawn/parse failures return `gprobe_unavailable`, `gprobe_output_invalid`, or `gprobe_invocation_failed`.
 
-The single-file global install at `~/.config/opencode/plugins/gprobe.ts` was tested with OpenCode v2.6.6. The project-scoped, packaged-plugin-directory, and MCP options below are documented integration paths and were not exercised by the test suite.
+The plugin does not pass `--cache`, so it uses `gprobe`'s default cache location (`$GPROBE_CACHE_DIR` if set in the server environment, else `~/.cache/gprobe/gprobe-<hash>.gpb`).
+
+The single-file global install at `~/.config/opencode/plugins/gprobe.ts` was originally live-tested with OpenCode v2.6.6; the current revision's plugin options (`mode`, `full`, `incremental`, `min_score`, etc.) are covered by `tests/run_tests.py`'s plugin-contract source check, but a live OpenCode server was not re-tested in this revision. The project-scoped, packaged-plugin-directory, and MCP options below are documented integration paths and were not exercised by the test suite.
 
 ### When the agent should use it
 
-- Use `gprobe_search` when you have a function or code block and want to find exact, renamed, or near-duplicate implementations.
-- Use normal `grep`/regex for short phrases, exact identifiers, logs, and error messages.
+- Use `gprobe_search` in `structural` mode when you have a function or code block and want to find exact, renamed, or near-duplicate implementations, including across languages by token shape.
+- Use `gprobe_search` in `semantic` mode when you want deterministic lexical/canonical-term similarity (for example renamed concepts with shared words/synonyms), accepting that it is not neural semantic understanding.
+- Use normal `grep`/regex for short phrases, exact identifiers, logs, and error messages; use longer queries/`min_score`/`min_shape` to reduce short-query false positives.
 
 ### Alternative integration paths
 
@@ -468,22 +650,25 @@ goose build gprobe.goose
 python3 tests/run_tests.py
 ```
 
-The suite has 14 tests and compares output with `tests/ref_impl.py`, an independent brute-force Python implementation of the query semantics.
+The suite has **26 tests** and compares output with `tests/ref_impl.py`, an independent brute-force Python implementation of the query semantics (including language-aware lexer rules, adaptive partial floor, and deterministic semantic search).
 
 Coverage includes:
 
-- empty trees and no-match queries
-- exact / renamed / literal-changed / whitespace-reformatted / partial clones
-- score ranking, `--min-shape`, and `--top`
-- Unicode directory and file names
+- empty trees, no-match queries, wrong-shape candidates
+- exact / renamed / literal-changed / whitespace-and-comment-reformatted / partial clones
+- score ranking, `--min-shape`, `--min-score`, and `--top`
+- Unicode paths round-tripped through JSON
 - binary file skipping and binary query rejection
 - symlink skipping (file, directory, broken link)
 - permission-denied directories (executed as uid/gid `65534` via `setpriv`)
-- short/missing query and usage errors
-- stale cache, `--refresh`, and `--trust`
-- duplicate occurrences and line numbers
-- hidden files, empty files, newline in filename, corrupt cache recovery
-- common-fingerprint fallback (140 identical files with all fingerprints above `df <= 128`)
+- short/missing/invalid query and usage errors (including 4-token floor and 2/3-token rejection)
+- incremental add/remove/rename, in-place edit via `--incremental`, index CLI `unchanged`/`updated`/`--full`, larger 40-file reuse counts, stale/default and `--refresh`/`--trust`
+- language-aware lexing: Python `#`, triple strings/docstrings, `//` floor division, shebang detection; C preprocessor `#include`/`#define`, C++ detection; Go raw backtick strings, TS/JS template literals; shell/YAML/TOML/Ruby `#` comments and unknown fallback
+- short snippets 4–14 tokens indexed/found exactly, zero-fingerprint fallback, adaptive partial floor (`ceil(0.65q)`), short `.txt` plugin-like snippets
+- semantic mode reference agreement, renamed/cross-language concept retrieval, short semantic snippet, `--min-score` validation/errors
+- duplicate occurrences and first-occurrence line numbers
+- hidden files, empty/blank files, newline in filename, corrupt cache recovery
+- common-fingerprint fallback (140 identical files pushing all fingerprints above `df <= 128`, top cap enforced)
 
 The permission-denied test requires `setpriv` and a readable copy of the binary; it passes when run as root or as a user allowed to use `setpriv`.
 
@@ -493,15 +678,17 @@ The permission-denied test requires `setpriv` and a readable copy of the binary;
 
 Precomputed results are in `bench/results/` and summarized by `python3 bench/summarize.py`.
 
+**Provenance caveat:** the benchmark captures below are from the earlier 2026-12-22 `GPIDX001` build, before incremental v2 metadata, language-aware lexing, short-snippet support, and semantic mode were added. They are retained as a historical baseline and were **not re-run** for this revision; the current build's performance was not re-measured here. The current build's index format (`GPIDX002`) is larger per file because it stores size/mtime_ns/language metadata and all per-file fingerprints.
+
 ### Fixture
 
 - 30,000 synthetic source files (~120 MB) across 601 directories (`.ts`, `.py`, `.go`, `.rs`, `.java`, `.c`)
 - 8 exact copies and 17 renamed copies of a planted target function
 - query: `bench/query.ts` (60 tokens, 10 winnowed fingerprints)
-- index: 1,102,026 bytes; 30,000 files; 9 kept hash-table keys; 194 postings; the build reported 874,691 per-file fingerprint entries before the `df <= 128` filter (`stored_fingerprints` in `gprobe.index.v1`)
+- captured pre-upgrade index: 1,102,026 bytes; 30,000 files; 9 kept hash-table keys; 194 postings; the build reported 874,691 per-file fingerprint entries before the `df <= 128` filter (`stored_fingerprints` in `gprobe.index.v1`)
 - index build: ~35.8 s in the benchmark environment (one-time)
 
-### Results (warm cache, hyperfine)
+### Results (warm cache, hyperfine; pre-upgrade capture)
 
 | Command | runs | median (ms) | p95 (ms) |
 | --- | ---: | ---: | ---: |
@@ -514,9 +701,9 @@ Precomputed results are in `bench/results/` and summarized by `python3 bench/sum
 | `rg --files` (listing only) | 10 | 454.8 | 517.3 |
 | `find -type f` (listing only) | 10 | 1518.3 | 2687.7 |
 
-The oracle baselines are given both planted identifier names ahead of time (`computeBackoffWindow` and `calculateRetryWindow`). `gprobe` is given only the query file and finds all 25 planted clones.
+The oracle baselines are given both planted identifier names ahead of time (`computeBackoffWindow` and `calculateRetryWindow`). In the historical snapshot, `gprobe` was given only the query file and found all 25 planted clones.
 
-Timings are from a proot-like Linux aarch64 sandbox with high syscall overhead; absolute numbers are environment-specific. The raw JSON files under `bench/results/` keep the exact commands from that environment, including its local ripgrep path. Reproduce with:
+Timings are from a proot-like Linux aarch64 sandbox with high syscall overhead; absolute numbers are environment-specific. The saved JSON files under `bench/results/` sanitize the local tool invocations to `rg`, `/bin/grep`, `/bin/find`, and `./gprobe` (no private binary paths). Reproduce with:
 
 ```sh
 # Build fixture and index
@@ -536,40 +723,47 @@ An extended design/evaluation report is in [`docs/REPORT.md`](docs/REPORT.md).
 
 ## Index format
 
-Cache file magic: `GPIDX001`. All integers are little-endian.
+Cache file magic is **`GPIDX002`** (8 ASCII bytes) and the binary version field is **`2`**; all integers are little-endian. v1 `GPIDX001` caches are rejected and rebuilt.
 
 ```text
-magic "GPIDX001"
-u32 version, K=5, W=10, DF_CAP=128
+magic "GPIDX002"
+u32 version (=2), K=5, W=10, DF_CAP=128
 u32 root_len + root bytes
 u32 ndirs
-  ndirs × { i64 mtime_ns, u32 rel_off, u32 rel_len }
+  ndirs × { i64 dir_mtime_ns, u32 rel_off, u32 rel_len }
 u32 relbuf_len + relbuf bytes
 u32 nfiles
   nfiles × { i32 dir_id, u32 name_off, u32 name_len, i32 tokens,
+             i32 lang, i64 size, i64 mtime_ns,
              u32 fp_off, u32 fp_len }
 u32 nameblob_len + nameblob bytes
+u32 nfps
+  nfps × { u64 fingerprint }          # all per-file fingerprints, concatenated
 u32 table_cap (power of two)
-  table_cap × { u64 key, i32 head }   head: -2 empty, -1 none, else posting index
+  table_cap × { u64 key, i32 head }   # head: -2 empty, -1 none, else posting index
 u32 npostings
-  npostings × { i32 file_id, i32 next }   next: -1 end
+  npostings × { i32 file_id, i32 next }   # next: -1 end
 ```
 
-The loader bounds-checks every length and offset, validates posting links, and requires the file to end exactly after the postings. Corrupt or mismatched caches trigger a rebuild.
+The loader bounds-checks every length/offset, requires the root string to match the current root exactly, validates directory/file slices, language (`0..12`), token counts (`0..12000`), sizes, fingerprint slices, power-of-two hash-table capacity, and posting indices; it requires the file to end exactly after postings. Corrupt, truncated, mismatched-root, or old-version caches trigger a rebuild on normal operations (and also on `--trust`, which only skips directory-manifest validation, not structural cache parsing).
 
 ---
 
 ## Limitations
 
-- **Heuristic lexer, not a parser** — `#` starts a line comment anywhere; regex literals and template interpolation are simplified. Cross-language matches mean token-shape similarity, not semantic equivalence.
-- **Minimum query size** — queries need at least 14 tokens; partial matches need at least 14 contiguous normalized tokens. Short phrases like `cat my ass` are rejected with `query_too_short`.
-- **Rare-fingerprint recall bound** — candidate retrieval relies on shared fingerprints with `df <= 128`. If a query has some rare fingerprints, a clone sharing only fingerprints above the cap could be missed. The zero-indexed-fingerprint case falls back to scanning all indexed files.
-- **Snapshot cache semantics** — directory changes (add/remove/rename) are detected; in-place edits of existing files require `--refresh` or `gprobe index`.
-- **No incremental update** — any manifest mismatch rebuilds the whole index.
-- **Skipped entries** — hidden entries, symlinks, non-regular files, unreadable dirs, invalid-UTF-8 names, files >1 MiB, files >12,000 tokens, files <14 tokens, and binary-like files (NUL in first 8192 bytes).
-- **Verification cost** — candidate files are re-tokenized per query; DP is quadratic in query/candidate token counts for non-exact candidates.
-- **Platform** — POSIX-only adapter with a 4096-byte path buffer; compiled for Linux aarch64 in the reference environment.
-- **Tie ordering** — matches with equal score and exactness are ordered by index file id, which follows directory traversal order.
+- **Heuristic lexer, not a parser** — comments and strings follow the extension/shebang-selected rules above, not language grammars. `#` is only a comment in Python/shell/YAML/TOML/Ruby and in unknown fallback; it is tokenized in C/C++/Java/TS/JS/Rust/Go. Regex literals, JS template interpolation, Python string prefixes, Java text blocks, and Rust raw strings are not parsed as such. Cross-language matches mean token-shape similarity, not semantic equivalence.
+- **Semantic mode is deterministic lexical similarity, not neural embeddings** — no trained model/vectors/IDF/stemming beyond a fixed 17-concept synonym table; ASCII identifier/keyword terms only; common keywords and shared synonyms can cause false positives; it scans every indexed file on every query; `--min-score` default 0.15 is permissive; queries without identifier/keyword terms return no matches.
+- **Minimum query size** — queries need at least **4 tokens**; 2–3 token queries return `query_too_short` (`query needs at least 4 tokens`). Files under 4 tokens are skipped. Partial matches need at least 14 contiguous normalized tokens for `qlen >= 14`, or `ceil(0.65 * qlen)` for short queries `< 14` (at least 3 at the 4-token floor), plus `shape >= --min-shape`.
+- **Short-query false positives and cost** — queries under 14 tokens produce zero fingerprints, triggering full-scan verification of every indexed file; tiny shapes like `ID = ID ;` can match many files. A 4-token demo query matched all 5 demo files before `--top`. Use longer snippets, stricter `--min-shape`, or inspect `matched_tokens`/`score`.
+- **Rare-fingerprint recall bound** — candidate retrieval relies on shared fingerprints with `df <= 128`. If at least one query fingerprint matches the index, only postings candidates are verified, so a clone sharing only fingerprints above the cap could be missed. The zero-matched-fingerprint case falls back to scanning all indexed files.
+- **Incremental metadata caveats** — default query validation only checks directory mtimes, so in-place edits of existing files can stay stale until `--incremental`, `gprobe index`, or `--full`/`--refresh`. Metadata diff reuses a file when size, mtime_ns, and language match; edits preserving size+mtime (or coarse timestamp granularity/races) can be missed, and the rename heuristic can in theory pair equal-size/mtime/language files incorrectly. Incremental updates rewrite the entire index and recompute DF/postings; they reuse tokenization/fingerprints, not storage deltas.
+- **Snapshot cache semantics** — `--trust` skips directory validation and may return stale results, but still requires a structurally valid compatible cache for the same root; corrupt/missing/incompatible cache triggers a full rebuild. `--incremental` conflicts with `--trust`.
+- **Skipped entries** — hidden entries, symlinks (never followed), non-regular files, unreadable directories, invalid-UTF-8 names, empty files, binary-like files (NUL in first 8192 bytes), files >1 MiB, files >12,000 tokens, and files <4 tokens are skipped. Directory depth >64, relative-directory paths >3000 bytes, or full path buffer overflow (4096-byte C buffer; checks at 3900 bytes) are skipped.
+- **Verification cost** — candidate files are re-read and re-tokenized per query; DP is quadratic in query/candidate token counts for non-exact partial candidates. Semantic mode re-tokenizes all indexed files per query.
+- **Output/format** — scores are rounded to 4 decimals in JSON; `stats.total_matches` is pre-`--top`, `returned` is post-cap. CLI `--top` accepts 1–1000 while the plugin schema caps at 100. The plugin does not expose `--cache`.
+- **Tie ordering** — matches with equal score (and dot product/semantic tie or exactness) are ordered by internal index file id, which follows directory traversal order and can change across rebuilds.
+- **Platform** — POSIX-only C adapter with a 4096-byte path buffer; compiled for Linux aarch64 in the reference environment. Not Windows-portable as written.
+- **Benchmark provenance** — benchmark numbers in this repo were captured on the earlier `GPIDX001` build and were not re-run for the current v2 implementation; treat them as historical baselines, not current measurements.
 
 ---
 
@@ -580,8 +774,9 @@ Clone detection and code-clone search are established research areas. In particu
 - **Siamese** (`UCL-CREST/Siamese`) is a research code-clone search engine using normalization, n-grams, and query reduction for Java over Elasticsearch.
 - Classic clone detectors include CCFinder, NiCad, SourcererCC, and Deckard; contemporary duplicate-code tools include PMD CPD, `jscpd`, `dupehound`, and `weavatrix-clone`.
 - Structural search tools include ast-grep, Comby, Semgrep, and Zoekt.
+- Deterministic lexical similarity (bag-of-words/TF cosine, identifier splitting, synonym folding) is also well-established; `gprobe`'s semantic mode explicitly does not claim neural embeddings or model training.
 
-A non-exhaustive public search on 2026-12-22 (GitHub repository search, Sourcegraph global code search, npm, crates.io) did not find this exact package — the Goose implementation, `gprobe.result.v1` contract, and OpenCode V2 `gprobe_search` integration. The general capability has prior art, and the name `gprobe` is used by unrelated projects. The defensible contribution is the **combination and embedding**: a language-agnostic, self-contained Goose binary with a custom compact rare-fingerprint index and a typed OpenCode tool. This is not a claim of being first or unique in the world. Details are in [`docs/REPORT.md`](docs/REPORT.md#21b-public-uniqueness-check-2026-12-22).
+A non-exhaustive public search on 2026-12-22 (GitHub repository search, Sourcegraph global code search, npm, crates.io) did not find this exact package — the Goose implementation, `gprobe.result.v1` contract, and OpenCode V2 `gprobe_search` integration. That check searched the then-current `GPIDX001` magic; it was not re-run for `GPIDX002` or the new semantic mode. The general capability has prior art, and the name `gprobe` is used by unrelated projects. The defensible contribution is the **combination and embedding**: a language-aware heuristic, self-contained Goose binary with a custom compact rare-fingerprint index, incremental metadata reuse, deterministic lexical-semantic mode, and a typed OpenCode tool. This is not a claim of being first or unique in the world. Details are in [`docs/REPORT.md`](docs/REPORT.md#21b-public-uniqueness-check-2026-12-22).
 
 ---
 
@@ -600,8 +795,8 @@ A non-exhaustive public search on 2026-12-22 (GitHub repository search, Sourcegr
 ├── opencode-plugin/
 │   └── index.ts              # OpenCode V2 typed `gprobe_search` tool
 ├── tests/
-│   ├── run_tests.py          # 14 correctness tests
-│   └── ref_impl.py           # Independent brute-force reference
+│   ├── run_tests.py          # 26 correctness tests
+│   └── ref_impl.py           # Independent brute-force structural + semantic reference
 ├── bench/
 │   ├── gen_fixture.py        # Synthetic 30k-file corpus generator
 │   ├── query.ts              # Exact query example
@@ -609,7 +804,7 @@ A non-exhaustive public search on 2026-12-22 (GitHub repository search, Sourcegr
 │   ├── oracle_names.txt      # Identifier oracle for literal baselines
 │   ├── run_bench.sh          # Hyperfine benchmark script
 │   ├── summarize.py          # Median/p95 table generator
-│   └── results/              # Saved hyperfine JSON exports
+│   └── results/              # Saved hyperfine JSON exports (pre-upgrade capture)
 └── docs/
     └── REPORT.md             # Extended design + evaluation report
 ```
@@ -631,7 +826,7 @@ Removing the plugin file unloads the `gprobe` tool from OpenCode.
 
 ## License and third-party notices
 
-The original source in this repository — `gprobe.goose`, `sys.c`, `opencode-plugin/index.ts`, tests, benchmark scripts, and documentation — is released under the **MIT License**; see [LICENSE](LICENSE).
+The original source in this repository — `gprobe.goose`, `sys.c`, `opencode-plugin/index.ts`, tests, benchmark scripts, and documentation — is released under the **MIT License**; see [LICENSE](LICENSE). Source files carry `// SPDX-License-Identifier: MIT` / `# SPDX-License-Identifier: MIT` where present.
 
 - **Goose** (`aardappel/goose`, Apache License 2.0) is a separate project and programming language. It is required to build `gprobe` but is not included in this repository. If you redistribute a compiled `gprobe` binary, review Goose's license and notices for its runtime.
 - **OpenCode** is a separate project; this repository contains a plugin for its V2 plugin API (`@opencode/plugin`) but does not include OpenCode itself.
@@ -640,4 +835,4 @@ The original source in this repository — `gprobe.goose`, `sys.c`, `opencode-pl
 
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the full notice.
 
-`gprobe` runs locally and makes no network requests. Its index stores the root path, relative paths, directory mtimes, token counts, and 64-bit token-shape fingerprints; it does not store file contents or raw tokens.
+`gprobe` runs locally and makes no network requests. Its index stores the root path, relative paths, directory and file mtimes, file sizes/languages/token counts, and winnowed token-shape fingerprints; it does not store file contents or raw tokens.

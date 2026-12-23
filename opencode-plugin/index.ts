@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // OpenCode V2 server plugin exposing the compiled Goose binary `gprobe`
 // as a first-class typed tool (`gprobe_search`).
 //
@@ -14,24 +15,37 @@ import { join, resolve, isAbsolute } from "node:path"
 
 interface GprobeMatch {
   path: string
-  kind: "exact" | "renamed" | "partial"
+  mode?: "structural" | "semantic"
+  kind: "exact" | "renamed" | "partial" | "semantic"
+  language?: string
   score: number
-  shape: number
-  exact: number
-  line: number
-  matched_tokens: number
-  query_tokens: number
+  // structural fields
+  shape?: number
+  exact?: number
+  line?: number
+  matched_tokens?: number
+  query_tokens?: number
+  // semantic fields (deterministic lexical-semantic mode)
+  query_coverage?: number
+  shared_terms?: string[]
+  shared_count?: number
+  explanation?: string
 }
 
 interface GprobeResult {
   schema: "gprobe.result.v1"
   ok: boolean
+  mode?: "structural" | "semantic"
   error?: { code: string; message: string }
   query?: {
     path: string
+    mode?: "structural" | "semantic"
+    language?: string
     tokens: number
     fingerprints: number
-    min_shape: number
+    terms?: number
+    min_shape?: number
+    min_score?: number
   }
   matches?: GprobeMatch[]
   stats?: Record<string, unknown>
@@ -41,10 +55,14 @@ interface SearchInput {
   root?: string
   query_path?: string
   snippet?: string
+  mode?: "structural" | "semantic"
   refresh?: boolean
+  full?: boolean
+  incremental?: boolean
   trust_index?: boolean
   top?: number
   min_shape?: number
+  min_score?: number
 }
 
 interface RunOutcome {
@@ -103,17 +121,19 @@ export default Plugin.define({
       editor.add({
         name: "search",
         description:
-          "Search a code tree by example for structural clones of a code block. " +
-          "Use when you have a function, block, or snippet and want files containing the same " +
-          "token structure (exact copies, identifier-renamed copies, or close partial clones), " +
-          "ranked by shape and literal-token similarity. This is not regex/literal grep: " +
-          "use the native grep tool for exact text or regex queries, and use this tool when " +
-          "you need to find renamed or near-duplicate implementations across a repository. " +
-          "Returns typed JSON (schema gprobe.result.v1) with path, kind, score, shape, exact, line, " +
-          "matched_tokens and query_tokens per match, plus index/verification stats. " +
-          "The index persists in ~/.cache/gprobe; directory changes are detected automatically, " +
-          "set refresh=true after in-place edits to existing files, or trust_index=true to skip " +
-          "directory-mtime validation for the fastest snapshot query.",
+          "Search a code tree by example for structural clones or lexically-semantic matches. " +
+          "Default mode=structural finds exact copies, identifier-renamed copies, and close partial " +
+          "token-shape clones ranked by shape and literal-token similarity. mode=semantic uses " +
+          "deterministic canonical-term cosine similarity (camelCase/snake_case word splitting plus " +
+          "a small static synonym table; NOT neural embeddings) and scans every indexed file, " +
+          "returning score, shared_terms and an explanation. Use this tool when you have a function, " +
+          "block, or short snippet (>=4 tokens) and want near-duplicates or renamed implementations; " +
+          "use native grep for exact text/regex queries. Returns typed JSON (schema gprobe.result.v1) " +
+          "with mode, per-match scores/metadata, and index/verification stats. The index persists in " +
+          "~/.cache/gprobe and updates incrementally by default when directory mtimes change; " +
+          "incremental=true performs a metadata diff (size/mtime_ns/language) even without directory changes, " +
+          "full=true/refresh=true forces a full rebuild, and trust_index=true skips validation for " +
+          "the fastest snapshot query.",
         input: {
           type: "object",
           properties: {
@@ -130,17 +150,33 @@ export default Plugin.define({
             snippet: {
               type: "string",
               description:
-                "Inline code snippet to use as the query block instead of query_path (written to a temporary file).",
+                "Inline code snippet to use as the query block instead of query_path (written to a temporary file; >=4 tokens).",
+            },
+            mode: {
+              type: "string",
+              enum: ["structural", "semantic"],
+              description:
+                "Search mode: structural (default; token-shape fingerprints) or semantic (deterministic lexical-semantic canonical-term cosine over indexed files, not neural embeddings).",
             },
             refresh: {
               type: "boolean",
               description:
-                "Force a full re-index before searching. Needed after in-place edits to existing files, since directory mtimes do not change.",
+                "Force a full re-index before searching (alias of full). Needed for guaranteed refresh after in-place edits or cache format changes.",
+            },
+            full: {
+              type: "boolean",
+              description:
+                "Force a full index rebuild instead of reusing unchanged files (same effect as refresh).",
+            },
+            incremental: {
+              type: "boolean",
+              description:
+                "Force an incremental metadata diff (file size/mtime/language) even when directory mtimes match, reusing unchanged files' fingerprints. Detects in-place edits; conflicts with trust_index.",
             },
             trust_index: {
               type: "boolean",
               description:
-                "Skip directory-mtime validation and query the cached index snapshot immediately. Fastest, but may miss added or removed files until a refresh.",
+                "Skip directory-mtime validation and query the cached index snapshot immediately (fastest, possibly stale; conflicts with incremental).",
             },
             top: {
               type: "integer",
@@ -153,7 +189,14 @@ export default Plugin.define({
               minimum: 0,
               maximum: 1,
               description:
-                "Minimum fraction of query tokens that the best contiguous structural match must cover (default 0.65).",
+                "Structural mode only: minimum fraction of query tokens that the best contiguous structural match must cover (default 0.65).",
+            },
+            min_score: {
+              type: "number",
+              minimum: 0,
+              maximum: 1,
+              description:
+                "Semantic mode only: minimum cosine similarity score for a match (default 0.15).",
             },
           },
           additionalProperties: false,
@@ -177,6 +220,12 @@ export default Plugin.define({
           }
           if (input.query_path && input.snippet) {
             return fail("ambiguous_query", "Provide only one of query_path or snippet.")
+          }
+          if (input.mode !== undefined && input.mode !== "structural" && input.mode !== "semantic") {
+            return fail("invalid_mode", "mode must be structural or semantic.")
+          }
+          if (input.incremental && input.trust_index) {
+            return fail("invalid_options", "incremental and trust_index cannot be combined.")
           }
 
           const rootArg = input.root ?? defaultRoot
@@ -203,10 +252,14 @@ export default Plugin.define({
             }
 
             const args = ["query", root, "--query", queryFile]
+            if (input.mode !== undefined) args.push("--mode", input.mode)
             if (input.refresh) args.push("--refresh")
+            if (input.full) args.push("--full")
+            if (input.incremental) args.push("--incremental")
             if (input.trust_index) args.push("--trust")
             if (typeof input.top === "number") args.push("--top", String(Math.trunc(input.top)))
             if (typeof input.min_shape === "number") args.push("--min-shape", String(input.min_shape))
+            if (typeof input.min_score === "number") args.push("--min-score", String(input.min_score))
 
             const outcome = await runGprobe(binary, args, context.signal)
             if (outcome.spawnError) {

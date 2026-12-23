@@ -1,7 +1,7 @@
 {
   "results": [
     {
-      "command": "/home/.cache/opencode/bin/ripgrep/16.0.0-f27e3e91d65cb9c3/rg -l -F -f bench/oracle_names.txt /tmp/bench-fixture-30k > /dev/null",
+      "command": "rg -l -F -f bench/oracle_names.txt /tmp/bench-fixture-30k > /dev/null",
       "mean": 12.62318861282,
       "stddev": 5.75529014117302,
       "median": 9.44967132002,
