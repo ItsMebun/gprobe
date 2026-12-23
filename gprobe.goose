@@ -25,7 +25,7 @@ extern fn gs_dir_open(path: const u8[:]) -> u64;
 extern fn gs_dir_next(handle: u64, out: u8[:], dtype: i32&) -> i32;
 extern fn gs_dir_close(handle: u64);
 extern fn gs_lstat(path: const u8[:], size_out: i64&, mtime_out: i64&,
-                   kind_out: i32&, err_out: i32&) -> i32;
+                   ctime_out: i64&, kind_out: i32&, err_out: i32&) -> i32;
 
 let KGRAM = 5;
 let WINNOW = 10;
@@ -36,8 +36,8 @@ let MAX_QUERY_TOKENS = 4000;
 let MIN_QUERY_TOKENS = 4;
 let MIN_FILE_TOKENS = 4;
 let MIN_PARTIAL_TOKENS = 14;
-let INDEX_VERSION = 2;
-let INDEX_MAGIC = "GPIDX002";
+let INDEX_VERSION = 3;
+let INDEX_MAGIC = "GPIDX003";
 let MIN_SCORE = 0.15;
 let SEM_KEYWORD_WEIGHT = 0.15;
 let SEM_ID_WEIGHT = 1.0;
@@ -153,32 +153,79 @@ fn lang_comment_style(lang: i32) -> i32 {
     return 0;
 }
 
-fn find_bytes(hay: const u8[:], needle: const u8[:]) -> bool {
-    if needle.len == 0 { return true; }
-    if needle.len > hay.len { return false; }
-    var i = 0;
-    while i + needle.len <= hay.len {
-        var j = 0;
-        while j < needle.len && hay[i + j] == needle[j] { j++; }
-        if j == needle.len { return true; }
-        i++;
+fn lower_prefix_eq(s: const u8[:], prefix: const u8[:]) -> bool {
+    if s.len < prefix.len { return false; }
+    for i in 0..prefix.len {
+        if lower_byte(s[i]) != prefix[i] { return false; }
     }
-    return false;
+    return true;
+}
+
+fn path_base_start(tok: const u8[:]) -> i64 {
+    var s: i64 = 0;
+    for i in 0..tok.len {
+        if tok[i] == '/' { s = i + 1; }
+    }
+    return s;
+}
+
+fn path_base(tok: const u8[:]) -> const u8[:] {
+    let s = path_base_start(tok);
+    return tok[s..tok.len];
+}
+
+fn shebang_interp_language(name: const u8[:]) -> i32 {
+    if lower_prefix_eq(name, "python") || lower_prefix_eq(name, "pypy") {
+        return LANG_PYTHON;
+    }
+    if lower_eq(name, "sh") || lower_eq(name, "bash") || lower_eq(name, "zsh") ||
+       lower_eq(name, "dash") || lower_eq(name, "ksh") || lower_eq(name, "ash") ||
+       lower_eq(name, "fish") {
+        return LANG_SHELL;
+    }
+    if lower_prefix_eq(name, "ruby") { return LANG_RUBY; }
+    if lower_eq(name, "node") || lower_eq(name, "nodejs") ||
+       lower_eq(name, "deno") || lower_eq(name, "bun") {
+        return LANG_JS;
+    }
+    return LANG_UNKNOWN;
+}
+
+fn is_shebang_space(b: u8) -> bool {
+    return b == ' ' || b == '\t' || b == '\r';
 }
 
 fn detect_shebang_language(text: const u8[:]) -> i32 {
     if text.len < 3 || text[0] != '#' || text[1] != '!' { return LANG_UNKNOWN; }
     var end = 2;
     while end < text.len && text[end] != '\n' && end < 256 { end++; }
-    let line = text[2..end];
-    if find_bytes(line, "python") { return LANG_PYTHON; }
-    if find_bytes(line, "bash") || find_bytes(line, "sh") || find_bytes(line, "zsh") ||
-       find_bytes(line, "dash") || find_bytes(line, "ksh") { return LANG_SHELL; }
-    if find_bytes(line, "ruby") { return LANG_RUBY; }
-    if find_bytes(line, "node") || find_bytes(line, "deno") || find_bytes(line, "bun") {
-        return LANG_JS;
+    var pos = 2;
+    while pos < end && is_shebang_space(text[pos]) { pos++; }
+    if pos >= end { return LANG_UNKNOWN; }
+    let s0 = pos;
+    while pos < end && !is_shebang_space(text[pos]) { pos++; }
+    if pos == s0 { return LANG_UNKNOWN; }
+    var name = path_base(text[s0..pos]);
+    if lower_eq(name, "env") {
+        var found = false;
+        while pos < end {
+            while pos < end && is_shebang_space(text[pos]) { pos++; }
+            if pos >= end { break; }
+            let s1 = pos;
+            while pos < end && !is_shebang_space(text[pos]) { pos++; }
+            let tok = text[s1..pos];
+            if tok.len == 0 { break; }
+            if tok[0] == '-' { continue; }
+            name = path_base(tok);
+            found = true;
+            break;
+        }
+        if !found { return LANG_UNKNOWN; }
     }
-    return LANG_UNKNOWN;
+    if name.len > 0 && (name[0] == '"' || name[0] == '\'') {
+        name = name[1..name.len];
+    }
+    return shebang_interp_language(name);
 }
 
 fn mix64(x: u64) -> u64 {
@@ -276,6 +323,13 @@ fn append_hex64(out: u8[>..]&, v: u64) {
 // language-aware lexer and token-shape fingerprints
 // ---------------------------------------------------------------------------
 
+fn shell_hash_comment(data: const u8[:], i: i64) -> bool {
+    if i <= 0 { return true; }
+    let p = data[i - 1];
+    return is_ws(p) || p == ';' || p == '|' || p == '&' ||
+           p == '(' || p == ')' || p == '<' || p == '>';
+}
+
 fn tokenize(data: const u8[:], lang: i32, kw: dictionary<const u8[:], u32>&,
             norm: u32[>..]&, roff: i32[>..]&, rlen: i32[>..]&, cap: i64) -> i64 {
     let n = data.len;
@@ -300,7 +354,7 @@ fn tokenize(data: const u8[:], lang: i32, kw: dictionary<const u8[:], u32>&,
             if i + 1 < n { i += 2; } else { i = n; }
             continue;
         }
-        if hash_comments && b == '#' {
+        if hash_comments && b == '#' && (!shell || shell_hash_comment(data, i)) {
             while i < n && data[i] != '\n' { i++; }
             continue;
         }
@@ -433,6 +487,7 @@ root struct Idx {
     dir_off: i64[>..] = [],
     dir_len: i64[>..] = [],
     dir_mtime: i64[>..] = [],
+    dir_ctime: i64[>..] = [],
     file_dir: i32[>..] = [],
     file_name: u8[>..] = [],
     file_noff: i64[>..] = [],
@@ -440,6 +495,7 @@ root struct Idx {
     file_tokens: i32[>..] = [],
     file_size: i64[>..] = [],
     file_mtime: i64[>..] = [],
+    file_ctime: i64[>..] = [],
     file_lang: i32[>..] = [],
     file_fp_off: i64[>..] = [],
     file_fp_len: i32[>..] = [],
@@ -468,12 +524,14 @@ root struct Scan {
     dir_off: i64[>..] = [],
     dir_len: i64[>..] = [],
     dir_mtime: i64[>..] = [],
+    dir_ctime: i64[>..] = [],
     cf_dir: i32[>..] = [],
     cf_noff: i64[>..] = [],
     cf_nlen: i64[>..] = [],
     cf_name: u8[>..] = [],
     cf_size: i64[>..] = [],
     cf_mtime: i64[>..] = [],
+    cf_ctime: i64[>..] = [],
     cf_lang: i32[>..] = [],
     cf_relbuf: u8[>..] = [],
     cf_reloff: i64[>..] = [],
@@ -488,11 +546,13 @@ recursive fn walk_scan(sc: Scan&, full_off: i64, full_len: i64,
     if h == 0 { return; }
     var sz: i64 = 0;
     var mt: i64 = 0;
+    var ct: i64 = 0;
     var kind: i32 = 0;
     var err: i32 = 0;
-    let rc = gs_lstat(full, sz, mt, kind, err);
+    let rc = gs_lstat(full, sz, mt, ct, kind, err);
     let dir_id = sc.dir_mtime.len;
     sc.dir_mtime.push(if rc == 0 { mt } else { 0 });
+    sc.dir_ctime.push(if rc == 0 { ct } else { 0 });
     sc.dir_off.push(rel_off);
     sc.dir_len.push(rel_len);
 
@@ -518,9 +578,10 @@ recursive fn walk_scan(sc: Scan&, full_off: i64, full_len: i64,
             let cp = sc.pathbuf[cfull_off..cfull_off + cfull_len];
             var s2: i64 = 0;
             var m2: i64 = 0;
+            var c2: i64 = 0;
             var k2: i32 = 0;
             var e2: i32 = 0;
-            if gs_lstat(cp, s2, m2, k2, e2) == 0 {
+            if gs_lstat(cp, s2, m2, c2, k2, e2) == 0 {
                 if k2 == 1 { is_dir = true; }
                 if k2 == 0 { is_reg = true; }
             }
@@ -539,9 +600,10 @@ recursive fn walk_scan(sc: Scan&, full_off: i64, full_len: i64,
             let cp = sc.pathbuf[cfull_off..cfull_off + cfull_len];
             var fsz: i64 = 0;
             var fmt: i64 = 0;
+            var fct: i64 = 0;
             var fk: i32 = 0;
             var fe: i32 = 0;
-            if gs_lstat(cp, fsz, fmt, fk, fe) != 0 || fk != 0 { continue; }
+            if gs_lstat(cp, fsz, fmt, fct, fk, fe) != 0 || fk != 0 { continue; }
             if fsz <= 0 || fsz > MAX_FILE_BYTES { continue; }
             let ro = sc.cf_relbuf.len;
             if rel_len > 0 {
@@ -557,6 +619,7 @@ recursive fn walk_scan(sc: Scan&, full_off: i64, full_len: i64,
             sc.cf_nlen.push(nlen as i64);
             sc.cf_size.push(fsz);
             sc.cf_mtime.push(fmt);
+            sc.cf_ctime.push(fct);
             sc.cf_lang.push(detect_language(name));
             sc.cf_reloff.push(ro);
             sc.cf_rellen.push(rl2);
@@ -570,6 +633,7 @@ root struct Loaded {
     dir_off: i64[>..] = [],
     dir_len: i64[>..] = [],
     dir_mtime: i64[>..] = [],
+    dir_ctime: i64[>..] = [],
     file_dir: i32[>..] = [],
     file_name: u8[>..] = [],
     file_noff: i64[>..] = [],
@@ -577,6 +641,7 @@ root struct Loaded {
     file_tokens: i32[>..] = [],
     file_size: i64[>..] = [],
     file_mtime: i64[>..] = [],
+    file_ctime: i64[>..] = [],
     file_lang: i32[>..] = [],
     file_fp_off: i64[>..] = [],
     file_fp_len: i32[>..] = [],
@@ -593,6 +658,7 @@ fn dirs_same(old: Loaded&, st: Idx&) -> bool {
     if old.dir_mtime.len != st.dir_mtime.len { return false; }
     for i in 0..old.dir_mtime.len {
         if old.dir_mtime[i] != st.dir_mtime[i] { return false; }
+        if old.dir_ctime[i] != st.dir_ctime[i] { return false; }
         let o1 = old.dir_off[i];
         let l1 = old.dir_len[i];
         let o2 = st.dir_off[i];
@@ -701,6 +767,7 @@ fn finalize_index(root: const u8[:], st: Idx&, cache_path: const u8[:],
     append_u32(out, ndirs as u32);
     for i in 0..ndirs {
         append_i64(out, st.dir_mtime[i]);
+        append_i64(out, st.dir_ctime[i]);
         append_u32(out, st.dir_off[i] as u32);
         append_u32(out, st.dir_len[i] as u32);
     }
@@ -715,6 +782,7 @@ fn finalize_index(root: const u8[:], st: Idx&, cache_path: const u8[:],
         append_i32(out, st.file_lang[i]);
         append_i64(out, st.file_size[i]);
         append_i64(out, st.file_mtime[i]);
+        append_i64(out, st.file_ctime[i]);
         append_u32(out, st.file_fp_off[i] as u32);
         append_u32(out, st.file_fp_len[i] as u32);
     }
@@ -749,6 +817,7 @@ fn build_from_scan(root: const u8[:], kw: dictionary<const u8[:], u32>&,
     var st = Idx { .. };
     for i in 0..sc.dir_mtime.len {
         st.dir_mtime.push(sc.dir_mtime[i]);
+        st.dir_ctime.push(sc.dir_ctime[i]);
         st.dir_off.push(sc.dir_off[i]);
         st.dir_len.push(sc.dir_len[i]);
     }
@@ -788,12 +857,17 @@ fn build_from_scan(root: const u8[:], kw: dictionary<const u8[:], u32>&,
         if !ov { continue; }
         let fid = ov;
         old_present[fid] = true;
-        if sc.cf_lang[j] == LANG_UNKNOWN && old.file_lang[fid] != LANG_UNKNOWN {
+        let meta_same = sc.cf_size[j] == old.file_size[fid] &&
+                        sc.cf_mtime[j] == old.file_mtime[fid] &&
+                        sc.cf_ctime[j] == old.file_ctime[fid];
+        // For unknown extensions the old language may have come from a
+        // shebang; only adopt it when the file metadata is unchanged.  A
+        // changed unknown-extension file must re-detect its shebang below.
+        if meta_same && sc.cf_lang[j] == LANG_UNKNOWN &&
+           old.file_lang[fid] != LANG_UNKNOWN {
             sc.cf_lang[j] = old.file_lang[fid];
         }
-        if sc.cf_size[j] == old.file_size[fid] &&
-           sc.cf_mtime[j] == old.file_mtime[fid] &&
-           sc.cf_lang[j] == old.file_lang[fid] {
+        if meta_same && sc.cf_lang[j] == old.file_lang[fid] {
             action[j] = 1;
             match_old[j] = fid;
             old_reused[fid] = true;
@@ -850,9 +924,10 @@ fn build_from_scan(root: const u8[:], kw: dictionary<const u8[:], u32>&,
             st.file_noff.push(noff);
             st.file_nlen.push(nl0);
             st.file_tokens.push(old.file_tokens[fid]);
-            st.file_lang.push(old.file_lang[fid]);
-            st.file_size.push(old.file_size[fid]);
-            st.file_mtime.push(old.file_mtime[fid]);
+            st.file_lang.push(sc.cf_lang[j]);
+            st.file_size.push(sc.cf_size[j]);
+            st.file_mtime.push(sc.cf_mtime[j]);
+            st.file_ctime.push(sc.cf_ctime[j]);
             st.file_fp_off.push(st.fps_all.len);
             let fo = old.file_fp_off[fid];
             let fl = old.file_fp_len[fid];
@@ -890,6 +965,7 @@ fn build_from_scan(root: const u8[:], kw: dictionary<const u8[:], u32>&,
         st.file_lang.push(lang);
         st.file_size.push(sc.cf_size[j]);
         st.file_mtime.push(sc.cf_mtime[j]);
+        st.file_ctime.push(sc.cf_ctime[j]);
         st.file_fp_off.push(st.fps_all.len);
         st.file_fp_len.push(fps.len as i32);
         for f in fps { st.fps_all.push(f); }
@@ -937,6 +1013,52 @@ fn update_incremental(root: const u8[:], kw: dictionary<const u8[:], u32>&,
 // index loading and validation
 // ---------------------------------------------------------------------------
 
+fn valid_rel_path(rel: const u8[:]) -> bool {
+    if rel.len == 0 { return true; }
+    if rel.len > 3000 { return false; }
+    if !utf8_valid(rel) { return false; }
+    if rel[0] == '/' { return false; }
+    var comp_start = 0;
+    var i = 0;
+    while i <= rel.len {
+        if i == rel.len || rel[i] == '/' {
+            let clen = i - comp_start;
+            if clen == 0 { return false; }
+            let comp = rel[comp_start..i];
+            if comp.len == 1 && comp[0] == '.' { return false; }
+            if comp.len == 2 && comp[0] == '.' && comp[1] == '.' { return false; }
+            comp_start = i + 1;
+        } else if rel[i] == 0 {
+            return false;
+        }
+        i++;
+    }
+    return true;
+}
+
+fn valid_file_name(nm: const u8[:]) -> bool {
+    if nm.len == 0 || nm.len > 512 { return false; }
+    if !utf8_valid(nm) { return false; }
+    for i in 0..nm.len {
+        if nm[i] == 0 || nm[i] == '/' { return false; }
+    }
+    if nm.len == 1 && nm[0] == '.' { return false; }
+    if nm.len == 2 && nm[0] == '.' && nm[1] == '.' { return false; }
+    return true;
+}
+
+fn rel_file_hash(rel: const u8[:], nm: const u8[:]) -> u64 {
+    var h: u64 = 0xCBF29CE484222325;
+    for i in 0..rel.len {
+        h = (h ^ (rel[i] as u64)) * 0x100000001B3;
+    }
+    h = (h ^ 0x2F) * 0x100000001B3;
+    for i in 0..nm.len {
+        h = (h ^ (nm[i] as u64)) * 0x100000001B3;
+    }
+    return mix64(h);
+}
+
 fn parse_index(data: const u8[:], root: const u8[:], ld: Loaded&) -> bool {
     if data.len < 44 { return false; }
     if data[..8] != INDEX_MAGIC { return false; }
@@ -957,13 +1079,14 @@ fn parse_index(data: const u8[:], root: const u8[:], ld: Loaded&) -> bool {
     if p + 4 > data.len { return false; }
     let ndirs = rd_u32(data, p) as i64;
     p += 4;
-    if ndirs < 0 || ndirs > 5000000 { return false; }
-    if p + ndirs * 16 > data.len { return false; }
+    if ndirs < 1 || ndirs > 5000000 { return false; }
+    if p + ndirs * 24 > data.len { return false; }
     for i in 0..ndirs {
         ld.dir_mtime.push(rd_i64(data, p));
-        ld.dir_off.push(rd_u32(data, p + 8) as i64);
-        ld.dir_len.push(rd_u32(data, p + 12) as i64);
-        p += 16;
+        ld.dir_ctime.push(rd_i64(data, p + 8));
+        ld.dir_off.push(rd_u32(data, p + 16) as i64);
+        ld.dir_len.push(rd_u32(data, p + 20) as i64);
+        p += 24;
     }
     if p + 4 > data.len { return false; }
     let rel_len = rd_u32(data, p) as i64;
@@ -971,16 +1094,24 @@ fn parse_index(data: const u8[:], root: const u8[:], ld: Loaded&) -> bool {
     if rel_len < 0 || p + rel_len > data.len { return false; }
     ld.relbuf.append(data[p..p + rel_len]);
     p += rel_len;
+    var dir_seen = dictionary<const u8[:], bool> {};
+    var root_dirs: i64 = 0;
     for i in 0..ndirs {
         let o = ld.dir_off[i];
         let l = ld.dir_len[i];
         if o < 0 || l < 0 || o + l > rel_len { return false; }
+        let rel = ld.relbuf[o..o + l];
+        if !valid_rel_path(rel) { return false; }
+        if dir_seen.contains(rel) { return false; }
+        dir_seen.insert(rel, true);
+        if l == 0 { root_dirs += 1; }
     }
+    if root_dirs != 1 || ld.dir_len[0] != 0 { return false; }
     if p + 4 > data.len { return false; }
     let nfiles = rd_u32(data, p) as i64;
     p += 4;
     if nfiles < 0 || nfiles > 5000000 { return false; }
-    if p + nfiles * 44 > data.len { return false; }
+    if p + nfiles * 52 > data.len { return false; }
     for i in 0..nfiles {
         ld.file_dir.push(rd_i32(data, p));
         ld.file_noff.push(rd_u32(data, p + 4) as i64);
@@ -989,9 +1120,10 @@ fn parse_index(data: const u8[:], root: const u8[:], ld: Loaded&) -> bool {
         ld.file_lang.push(rd_i32(data, p + 16));
         ld.file_size.push(rd_i64(data, p + 20));
         ld.file_mtime.push(rd_i64(data, p + 28));
-        ld.file_fp_off.push(rd_u32(data, p + 36) as i64);
-        ld.file_fp_len.push(rd_u32(data, p + 40) as i32);
-        p += 44;
+        ld.file_ctime.push(rd_i64(data, p + 36));
+        ld.file_fp_off.push(rd_u32(data, p + 44) as i64);
+        ld.file_fp_len.push(rd_u32(data, p + 48) as i32);
+        p += 52;
     }
     if p + 4 > data.len { return false; }
     let fnlen = rd_u32(data, p) as i64;
@@ -1007,19 +1139,33 @@ fn parse_index(data: const u8[:], root: const u8[:], ld: Loaded&) -> bool {
         ld.fps_all.push(rd_u64(data, p));
         p += 8;
     }
+    var file_seen = dictionary<u64, bool> {};
     for i in 0..nfiles {
         let d = ld.file_dir[i] as i64;
         let o = ld.file_noff[i];
         let l = ld.file_nlen[i];
-        if d < 0 || d >= ndirs || o < 0 || l < 0 || o + l > fnlen { return false; }
+        if d < 0 || d >= ndirs || o < 0 || l <= 0 || o + l > fnlen { return false; }
+        let nm = ld.file_name[o..o + l];
+        if !valid_file_name(nm) { return false; }
         let lang = ld.file_lang[i];
         if lang < 0 || lang > LANG_MAX { return false; }
         let tok = ld.file_tokens[i];
-        if tok < 0 || tok > MAX_FILE_TOKENS { return false; }
-        if ld.file_size[i] < 0 { return false; }
+        if tok < MIN_FILE_TOKENS || tok > MAX_FILE_TOKENS { return false; }
+        let sz = ld.file_size[i];
+        if sz <= 0 || sz > MAX_FILE_BYTES { return false; }
         let fo = ld.file_fp_off[i];
         let fl = ld.file_fp_len[i];
         if fo < 0 || fl < 0 || fo + fl > nfps { return false; }
+        if tok < MIN_PARTIAL_TOKENS {
+            if fl != 0 { return false; }
+        } else {
+            if fl < 1 || fl > tok - 13 { return false; }
+        }
+        let dro = ld.dir_off[d];
+        let drl = ld.dir_len[d];
+        let fh = rel_file_hash(ld.relbuf[dro..dro + drl], nm);
+        if file_seen.contains(fh) { return false; }
+        file_seen.insert(fh, true);
     }
     if p + 4 > data.len { return false; }
     let cap = rd_u32(data, p) as i64;
@@ -1049,10 +1195,37 @@ fn parse_index(data: const u8[:], root: const u8[:], ld: Loaded&) -> bool {
         if f < 0 || f >= nfiles { return false; }
         if nx < -1 || nx >= npost || nx == i as i32 { return false; }
     }
+    var seen_keys = dictionary<u64, bool> {};
     for i in 0..cap {
         let hd = ld.theads[i];
-        if hd != -2 && hd != -1 && (hd < 0 || (hd as i64) >= npost) { return false; }
+        if hd == -2 {
+            if ld.tkeys[i] != 0 { return false; }
+            continue;
+        }
+        if hd < 0 || (hd as i64) >= npost { return false; }
+        let k = ld.tkeys[i];
+        if seen_keys.contains(k) { return false; }
+        seen_keys.insert(k, true);
     }
+    // Every posting must belong to exactly one acyclic hash chain.  This
+    // also rejects cross-linked chains, orphaned postings, and 2+ node cycles
+    // that would otherwise loop forever during query traversal.
+    var visited: bool[>..] = [];
+    for i in 0..npost { visited.push(false); }
+    var total_visited: i64 = 0;
+    for i in 0..cap {
+        let hd = ld.theads[i] as i64;
+        if hd < 0 { continue; }
+        var cur = hd;
+        while cur >= 0 {
+            if cur >= npost { return false; }
+            if visited[cur] { return false; }
+            visited[cur] = true;
+            total_visited += 1;
+            cur = ld.p_next[cur] as i64;
+        }
+    }
+    if total_visited != npost { return false; }
     ld.cap = cap;
     ld.n_files = nfiles;
     return true;
@@ -1066,6 +1239,7 @@ root struct Val {
 }
 
 recursive fn walk_validate(v: Val&, exp: dictionary<const u8[:], i64>&,
+                           ld: Loaded&,
                            full_off: i64, full_len: i64,
                            rel_off: i64, rel_len: i64, depth: i64) {
     if !v.ok { return; }
@@ -1074,9 +1248,10 @@ recursive fn walk_validate(v: Val&, exp: dictionary<const u8[:], i64>&,
     if h == 0 { return; }
     var sz: i64 = 0;
     var mt: i64 = 0;
+    var ct: i64 = 0;
     var kind: i32 = 0;
     var err: i32 = 0;
-    if gs_lstat(full, sz, mt, kind, err) != 0 {
+    if gs_lstat(full, sz, mt, ct, kind, err) != 0 {
         v.ok = false;
         gs_dir_close(h);
         return;
@@ -1088,7 +1263,9 @@ recursive fn walk_validate(v: Val&, exp: dictionary<const u8[:], i64>&,
         gs_dir_close(h);
         return;
     }
-    if ev != mt {
+    let di = ev as i64;
+    if di < 0 || di >= ld.dir_mtime.len || ld.dir_mtime[di] != mt ||
+       ld.dir_ctime[di] != ct {
         v.ok = false;
         gs_dir_close(h);
         return;
@@ -1116,9 +1293,10 @@ recursive fn walk_validate(v: Val&, exp: dictionary<const u8[:], i64>&,
             let cp = v.pathbuf[cfull_off..cfull_off + cfull_len];
             var s2: i64 = 0;
             var m2: i64 = 0;
+            var c2: i64 = 0;
             var k2: i32 = 0;
             var e2: i32 = 0;
-            if gs_lstat(cp, s2, m2, k2, e2) != 0 || k2 != 1 { continue; }
+            if gs_lstat(cp, s2, m2, c2, k2, e2) != 0 || k2 != 1 { continue; }
         }
         let crel_off = v.relbuf.len;
         for k in 0..rel_len { v.relbuf.push(v.relbuf[rel_off + k]); }
@@ -1126,7 +1304,7 @@ recursive fn walk_validate(v: Val&, exp: dictionary<const u8[:], i64>&,
         for k in 0..nlen { v.relbuf.push(name[k]); }
         let crel_len = v.relbuf.len - crel_off;
         if depth < 64 && crel_len <= 3000 && cfull_len <= 3900 {
-            walk_validate(v, exp, cfull_off, cfull_len, crel_off, crel_len, depth + 1);
+            walk_validate(v, exp, ld, cfull_off, cfull_len, crel_off, crel_len, depth + 1);
         }
     }
     gs_dir_close(h);
@@ -1138,11 +1316,11 @@ fn validate_index(root: const u8[:], ld: Loaded&) -> bool {
     for i in 0..nd {
         let o = ld.dir_off[i];
         let l = ld.dir_len[i];
-        exp.insert(ld.relbuf[o..o + l], ld.dir_mtime[i]);
+        exp.insert(ld.relbuf[o..o + l], i);
     }
     var v = Val { .. };
     v.pathbuf.append(root);
-    walk_validate(v, exp, 0, root.len, 0, 0, 0);
+    walk_validate(v, exp, ld, 0, root.len, 0, 0, 0);
     return v.ok && v.seen == nd;
 }
 
@@ -1702,7 +1880,11 @@ fn run_semantic(ld: Loaded&, root: const u8[:],
             }
         }
         if shared_ids.len == 0 { continue; }
-        let score = dot / (qnormv * dnormv);
+        var score = dot / (qnormv * dnormv);
+        // Cosine similarity is mathematically in [0, 1]; snap floating-point
+        // rounding near 1.0 so an identical document is not rejected by
+        // --min-score 1.0 (and never reports a score above 1.0).
+        if score > 0.999999999 { score = 1.0; }
         if score < min_score { continue; }
 
         // Sort shared canonical terms lexicographically.
@@ -1802,7 +1984,7 @@ fn main() {
     if a.len < 2 { emit_error("usage", "usage: gprobe index|query <root> ..."); }
     let cmd = a[1];
     if cmd == "version" {
-        print("gprobe 1.1 (Goose structural clone search + lexical-semantic mode)");
+        print("gprobe 1.2 (Goose structural clone search + lexical-semantic mode)");
         return;
     }
     if cmd != "index" && cmd != "query" {
@@ -1894,6 +2076,9 @@ fn main() {
         } else if arg == "--trust" {
             trust = true;
             i++;
+        } else if arg == "--query" || arg == "--cache" || arg == "--top" ||
+                  arg == "--min-shape" || arg == "--min-score" || arg == "--mode" {
+            emit_error("usage", "option requires a value");
         } else if arg.len > 0 && arg[0] == '-' {
             emit_error("usage", "unknown option");
         } else if root.len == 0 {
@@ -1905,7 +2090,7 @@ fn main() {
     }
     if root.len == 0 { emit_error("usage", "missing <root>"); }
     if incremental && trust { emit_error("usage", "--incremental and --trust conflict"); }
-    if root.len > 1 && root[root.len - 1] == '/' {
+    while root.len > 1 && root[root.len - 1] == '/' {
         root = root[..root.len - 1];
     }
     if !is_dir(root) { emit_error("root_missing", "root is not a directory"); }

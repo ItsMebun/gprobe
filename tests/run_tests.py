@@ -10,9 +10,11 @@ case requires `setpriv` and a readable copy of the binary.
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GPROBE = os.environ.get("GPROBE", os.path.join(os.path.dirname(HERE), "gprobe"))
@@ -82,6 +84,50 @@ def write(path, content, mode="w"):
             f.write(content)
 
 
+def parse_v3_layout(data):
+    """Return byte offsets/counts of the GPIDX003 cache fields used by corruption tests."""
+    assert data[:8] == b"GPIDX003", data[:8]
+    p = 8
+    version, kgram, winnow, dfcap, rlen = struct.unpack_from("<IIIII", data, p)
+    assert (version, kgram, winnow, dfcap) == (3, 5, 10, 128)
+    p += 20 + rlen
+    ndirs, = struct.unpack_from("<I", data, p)
+    p += 4
+    dirs_off = p
+    p += ndirs * 24
+    rel_len, = struct.unpack_from("<I", data, p)
+    p += 4
+    rel_off = p
+    p += rel_len
+    nfiles, = struct.unpack_from("<I", data, p)
+    p += 4
+    files_off = p
+    p += nfiles * 52
+    fnlen, = struct.unpack_from("<I", data, p)
+    p += 4
+    fname_off = p
+    p += fnlen
+    nfps, = struct.unpack_from("<I", data, p)
+    p += 4
+    fps_off = p
+    p += nfps * 8
+    cap, = struct.unpack_from("<I", data, p)
+    p += 4
+    table_off = p
+    p += cap * 12
+    npost, = struct.unpack_from("<I", data, p)
+    p += 4
+    post_off = p
+    p += npost * 8
+    assert p == len(data), (p, len(data))
+    return {
+        "ndirs": ndirs, "dirs_off": dirs_off, "rel_off": rel_off, "rel_len": rel_len,
+        "nfiles": nfiles, "files_off": files_off, "fname_off": fname_off,
+        "nfps": nfps, "fps_off": fps_off, "cap": cap, "table_off": table_off,
+        "npost": npost, "post_off": post_off,
+    }
+
+
 class Env:
     def __init__(self):
         self.base = tempfile.mkdtemp(prefix="gprobe-test-")
@@ -92,13 +138,13 @@ class Env:
         write(self.query, TARGET)
         self.cache = os.path.join(self.base, "index.gpb")
 
-    def run(self, args, expect_ok=True, as_nobody=False, binary=GPROBE):
+    def run(self, args, expect_ok=True, as_nobody=False, binary=GPROBE, timeout=90):
         env = dict(os.environ)
         env.pop("GPROBE_CACHE_DIR", None)
         cmd = [binary] + args
         if as_nobody:
             cmd = ["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups"] + cmd
-        p = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
         try:
             doc = json.loads(p.stdout)
         except Exception:
@@ -833,6 +879,436 @@ def test_semantic_short_snippet_and_min_score():
     return "short semantic snippet finds renamed concept; min-score/validation enforced"
 
 
+def test_incremental_full_equivalence_generated_corpus():
+    env = Env()
+    initial = {
+        "src/exact.ts": TARGET,
+        "src/renamed.ts": RENAMED,
+        "src/partial.ts": PARTIAL,
+        "src/noise.ts": NOISE * 2,
+        "lib/short.ts": "x = 1\n",  # 3 tokens: below the index floor
+        "lib/tiny_empty.ts": "",
+        "scripts/tool.txt": "#!/usr/bin/env python3\n# c\ndef calc(x):\n    return x + 1\n",
+        "scripts/shell.txt": "#!/bin/sh\necho alpha beta gamma delta\n",
+        "deep/a/b/c/mod.py": "def alpha_total(items):\n    return sum(items)\n",
+        "web/app.js": "export function alphaValue(x) {\n  return x * 2;\n}\n",
+    }
+    for rel, body in initial.items():
+        write(os.path.join(env.root, rel), body)
+    write(os.path.join(env.root, "lib/blob.ts"), b"\x00\x01" + TARGET.encode(), mode="wb")
+    first_idx, _ = env.run(["index", env.root, "--cache", env.cache, "--full"])
+    assert first_idx["mode"] == "rebuilt" and first_idx["files"] == 8, first_idx
+    fresh_counter = [0]
+
+    def check_equivalence(label):
+        inc, _ = env.query_run(extra=["--incremental", "--top", "100"])
+        fresh_counter[0] += 1
+        fresh = os.path.join(env.base, f"fresh-{fresh_counter[0]}.gpb")
+        full_idx, _ = env.run(["index", env.root, "--cache", fresh, "--full"])
+        assert full_idx["mode"] == "rebuilt", (label, full_idx)
+        full_q, _ = env.run(["query", env.root, "--query", env.query, "--cache", fresh,
+                             "--top", "100", "--trust"])
+        assert inc["matches"] == full_q["matches"], (label, "structural matches differ")
+        assert inc["query"] == full_q["query"], (label, "query metadata differs")
+        inc_idx, _ = env.run(["index", env.root, "--cache", env.cache, "--incremental"])
+        for field in ("dirs", "files", "tokens", "stored_fingerprints",
+                      "kept_fingerprints", "postings", "index_bytes"):
+            assert inc_idx[field] == full_idx[field], (label, field, inc_idx, full_idx)
+        inc_bytes = open(env.cache, "rb").read()
+        fresh_bytes = open(fresh, "rb").read()
+        assert inc_bytes == fresh_bytes, (label, "incremental cache bytes != full rebuild")
+        sem_inc, _ = env.run(["query", env.root, "--query", env.query, "--cache", env.cache,
+                              "--mode", "semantic", "--min-score", "0.0", "--top", "100",
+                              "--trust"])
+        sem_full, _ = env.run(["query", env.root, "--query", env.query, "--cache", fresh,
+                               "--mode", "semantic", "--min-score", "0.0", "--top", "100",
+                               "--trust"])
+        assert sem_inc["matches"] == sem_full["matches"], (label, "semantic matches differ")
+        assert sem_inc["stats"]["scanned"] == sem_full["stats"]["scanned"], label
+        return inc
+
+    check_equivalence("initial")
+
+    # Same-size, same-mtime in-place edit: file ctime changes, so metadata
+    # diff must re-tokenize rather than reuse stale fingerprints.
+    p = os.path.join(env.root, "src/exact.ts")
+    st = os.stat(p)
+    alt_name = "x" + "y" * (len("computeBackoffWindow") - 1)
+    edited = TARGET.replace("computeBackoffWindow", alt_name)
+    assert len(edited) == len(TARGET)
+    time.sleep(0.02)
+    write(p, edited)
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert os.stat(p).st_ctime_ns != st.st_ctime_ns
+    inc = check_equivalence("same-size-mtime-edit")
+    assert inc["stats"]["index"] == "updated"
+    assert inc["stats"]["updated_files"] == 1 and inc["stats"]["reused_files"] == 7, inc["stats"]
+    by_path = {m["path"]: m for m in inc["matches"]}
+    assert by_path["src/exact.ts"]["kind"] == "renamed", by_path["src/exact.ts"]
+
+    # Shrink/blank existing files, remove one, revive an empty file, add binary.
+    write(os.path.join(env.root, "src/renamed.ts"), "x = 1\n")
+    write(os.path.join(env.root, "src/noise.ts"), "// blank\n")
+    os.remove(os.path.join(env.root, "src/partial.ts"))
+    write(os.path.join(env.root, "lib/tiny_empty.ts"), TARGET)
+    write(os.path.join(env.root, "lib/binary.ts"), b"\x00\xff" + TARGET.encode(), mode="wb")
+    inc = check_equivalence("shrink-remove-add")
+    assert inc["stats"]["removed_files"] == 3 and inc["stats"]["added_files"] == 1, inc["stats"]
+    assert inc["stats"]["files"] == 6, inc["stats"]
+    got_paths = {m["path"] for m in inc["matches"]}
+    assert "src/renamed.ts" not in got_paths and "lib/tiny_empty.ts" in got_paths, got_paths
+
+    # Unknown-extension file: same size+mtime but shebang language changed
+    # python -> ruby; stale language caching must not survive.
+    tool = os.path.join(env.root, "scripts/tool.txt")
+    body_b = ("#!/usr/bin/env ruby" + " " * 3 + "\n" + initial["scripts/tool.txt"].split("\n", 1)[1])
+    assert len(body_b) == len(initial["scripts/tool.txt"])
+    st = os.stat(tool)
+    time.sleep(0.02)
+    write(tool, body_b)
+    os.utime(tool, ns=(st.st_atime_ns, st.st_mtime_ns))
+    inc = check_equivalence("shebang-language-edit")
+    assert inc["stats"]["updated_files"] == 1, inc["stats"]
+    tool_q = os.path.join(env.base, "tool-query.txt")
+    write(tool_q, body_b)
+    tdoc, _ = env.run(["query", env.root, "--query", tool_q, "--cache", env.cache,
+                       "--trust", "--top", "20"])
+    tmatches = {m["path"]: m for m in tdoc["matches"]}
+    assert tmatches["scripts/tool.txt"]["language"] == "ruby", tmatches["scripts/tool.txt"]
+
+    # Rename within language, rename changing extension/language, and add.
+    os.rename(os.path.join(env.root, "deep/a/b/c/mod.py"),
+              os.path.join(env.root, "deep/a/b/c/mod.ts"))
+    os.rename(os.path.join(env.root, "web/app.js"),
+              os.path.join(env.root, "web/app2.js"))
+    write(os.path.join(env.root, "web/added.ts"), RENAMED)
+    inc = check_equivalence("rename-language-add")
+    assert inc["stats"]["renamed_files"] == 1, inc["stats"]
+    assert inc["stats"]["added_files"] == 2 and inc["stats"]["removed_files"] == 1, inc["stats"]
+    assert inc["stats"]["files"] == 7, inc["stats"]
+
+    # Indexed file replaced by binary content becomes skipped/removed.
+    write(os.path.join(env.root, "src/exact.ts"),
+          b"\x00\x01" + TARGET.encode(), mode="wb")
+    inc = check_equivalence("binary-replacement")
+    assert inc["stats"]["removed_files"] == 1, inc["stats"]
+    return "6 mutation stages: incremental cache bytes and structural/semantic results match full rebuild"
+
+
+def test_same_size_mtime_ctime_invalidation():
+    env = Env()
+    p = os.path.join(env.root, "a.ts")
+    write(p, TARGET)
+    doc0, _ = env.query_run()
+    assert doc0["stats"]["index"] == "rebuilt" and doc0["matches"][0]["kind"] == "exact"
+    st = os.stat(p)
+    alt_name = "z" + "q" * (len("computeBackoffWindow") - 1)
+    edited = TARGET.replace("computeBackoffWindow", alt_name)
+    assert len(edited) == len(TARGET)
+    time.sleep(0.02)
+    write(p, edited)
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert os.stat(p).st_ctime_ns != st.st_ctime_ns
+    # Default query validates directories only, so the cache snapshot stays
+    # loaded without a metadata diff (verification still reads live content).
+    stale, _ = env.query_run()
+    assert stale["stats"]["index"] == "loaded"
+    assert stale["stats"]["updated_files"] == 0 and stale["stats"]["reused_files"] == 1
+    # `gprobe index` always runs the metadata diff and sees the ctime change.
+    idx, _ = env.run(["index", env.root, "--cache", env.cache])
+    assert idx["mode"] == "updated" and idx["updated_files"] == 1, idx
+    after, _ = env.query_run(extra=["--trust"])
+    assert after["matches"][0]["kind"] == "renamed", after["matches"][0]
+    env.compare_ref(after)
+    return "same size+mtime edit detected via ctime_ns in index/incremental, not default snapshot"
+
+
+def test_language_shebang_strict_and_shell_hash_edges():
+    env = Env()
+    shebang_cases = [
+        ("#!/usr/bin/env python3\nvalue = 1\nother = 2\n", "python"),
+        ("#!/usr/bin/env -S python3 -u\nvalue = 1\nother = 2\n", "python"),
+        ("#!/usr/bin/env pypy3\nvalue = 1\nother = 2\n", "python"),
+        ("#!/usr/bin/env ruby\nvalue = 1\nother = 2\n", "ruby"),
+        ("#!/usr/bin/env node\nvalue = 1\nother = 2\n", "javascript"),
+        ("#!/usr/bin/env bash -e\nvalue = 1\nother = 2\n", "shell"),
+        ("#!/usr/bin/env fish\nvalue = 1\nother = 2\n", "shell"),
+        ("#!/usr/bin/env swashbuckler\nvalue = 1\nother = 2\n", "unknown"),
+        ("#!/usr/bin/env pwsh\nvalue = 1\nother = 2\n", "unknown"),
+    ]
+    for i, (body, expected) in enumerate(shebang_cases):
+        q = os.path.join(env.base, f"shebang{i}.txt")
+        write(q, body)
+        doc, _ = env.query_run(query_path=q)
+        assert doc["query"]["language"] == expected, (i, expected, doc["query"])
+        data = body.encode()
+        ref_lang = ref.detect_shebang_language(data)
+        assert doc["query"]["tokens"] == len(ref.tokenize(data, ref_lang)), (i, body)
+
+    shell_body = ('#!/bin/sh\n'
+                  'echo "${#items[@]}" foo#bar\n'
+                  'if [ -n "$items" ]; then\n'
+                  '  echo done\n'
+                  'fi\n')
+    qsh = os.path.join(env.base, "hash_edges.sh")
+    write(qsh, shell_body)
+    doc, _ = env.query_run(query_path=qsh)
+    assert doc["query"]["language"] == "shell"
+    shell_toks = ref.tokenize(shell_body.encode(), ref.LANG_SHELL)
+    assert doc["query"]["tokens"] == len(shell_toks)
+    raws = [raw for _, raw in shell_toks]
+    assert b"#" in raws and b"bar" in raws and b"done" in raws, raws
+
+    unclosed_cases = [
+        ("unclosed.c", "int x = 1; /* unterminated comment\n", "c"),
+        ("unclosed.py", 'def f():\n    """unterminated docstring\n    return 42\n', "python"),
+        ("triple_quotes.py",
+         'def f():\n    s = """a \\"quote\\" and \'\'\' inside"""\n    return s\n', "python"),
+    ]
+    for fname, body, expected in unclosed_cases:
+        q = os.path.join(env.base, fname)
+        write(q, body)
+        doc, _ = env.query_run(query_path=q)
+        assert doc["query"]["language"] == expected, (fname, doc["query"])
+        data = body.encode()
+        assert doc["query"]["tokens"] == len(ref.tokenize(data, ref.detect_language(q))), fname
+    return "strict interpreter basename shebangs, shell # word rules, unclosed/triple lexer edges"
+
+
+def test_corrupt_cache_validation_cycles_and_metadata():
+    env = Env()
+    write(os.path.join(env.root, "a.ts"), TARGET)
+    write(os.path.join(env.root, "b.ts"), RENAMED)
+    write(os.path.join(env.root, "sub/c.py"),
+          "def alpha_total(items):\n    return sum(items)\n")
+    idx, _ = env.run(["index", env.root, "--cache", env.cache, "--full"])
+    assert idx["mode"] == "rebuilt" and idx["files"] == 3, idx
+    valid = open(env.cache, "rb").read()
+    layout = parse_v3_layout(valid)
+    assert layout["ndirs"] == 2 and layout["nfiles"] == 3
+    assert layout["npost"] >= 2, layout
+    cap, table_off, post_off = layout["cap"], layout["table_off"], layout["post_off"]
+    frec = layout["files_off"]
+
+    def used_slots(data):
+        return [i for i in range(cap)
+                if struct.unpack_from("<i", data, table_off + i * 12 + 8)[0] >= 0]
+
+    def empty_slots(data):
+        return [i for i in range(cap)
+                if struct.unpack_from("<i", data, table_off + i * 12 + 8)[0] == -2]
+
+    assert len(used_slots(valid)) >= 2 and empty_slots(valid)
+
+    def expect_rebuilt(label, mutate, timeout=15):
+        data = bytearray(valid)
+        mutate(data)
+        assert bytes(data) != valid, label
+        with open(env.cache, "wb") as f:
+            f.write(data)
+        doc, rc = env.run(["query", env.root, "--query", env.query, "--cache", env.cache,
+                           "--trust", "--top", "100"], timeout=timeout)
+        assert rc == 0 and doc["ok"], (label, doc)
+        assert doc["stats"]["index"] == "rebuilt", (label, doc["stats"])
+        assert doc["stats"]["files"] == 3, (label, doc["stats"])
+        assert any(m["path"] == "a.ts" for m in doc["matches"]), (label, doc["matches"])
+
+    def cycle(d):
+        struct.pack_into("<i", d, post_off + 8 + 4, 0)
+        struct.pack_into("<i", d, post_off + 4, 1)
+
+    def orphan(d):
+        npost = layout["npost"]
+        # Drop the last posting from its chain and nobody points to it.
+        for i in range(cap):
+            hd = struct.unpack_from("<i", d, table_off + i * 12 + 8)[0]
+            if hd == npost - 1:
+                struct.pack_into("<i", d, table_off + i * 12 + 8, -1)
+                return
+        # If last posting was not a chain head, unlink it by making its bucket empty.
+        for i in range(cap):
+            hd = struct.unpack_from("<i", d, table_off + i * 12 + 8)[0]
+            if hd >= 0:
+                struct.pack_into("<i", d, table_off + i * 12 + 8, -2)
+                return
+
+    def used_head_minus_one(d):
+        i = used_slots(d)[0]
+        struct.pack_into("<i", d, table_off + i * 12 + 8, -1)
+
+    def duplicate_key(d):
+        a, b = used_slots(d)[:2]
+        ka = struct.unpack_from("<Q", d, table_off + a * 12)[0]
+        struct.pack_into("<Q", d, table_off + b * 12, ka)
+
+    def empty_key(d):
+        i = empty_slots(d)[0]
+        struct.pack_into("<Q", d, table_off + i * 12, 1234567)
+
+    def tokens_too_small(d):
+        struct.pack_into("<i", d, frec + 12, 2)
+        struct.pack_into("<I", d, frec + 48, 0)
+
+    def fp_len_zero(d):
+        struct.pack_into("<I", d, frec + 48, 0)
+
+    def fp_len_too_large(d):
+        toks = struct.unpack_from("<i", d, frec + 12)[0]
+        struct.pack_into("<I", d, frec + 48, toks)
+
+    def size_zero(d):
+        struct.pack_into("<q", d, frec + 20, 0)
+
+    def bad_language(d):
+        struct.pack_into("<i", d, frec + 16, 99)
+
+    def out_of_range_fid(d):
+        struct.pack_into("<i", d, post_off, 999)
+
+    def duplicate_path(d):
+        noff = struct.unpack_from("<I", d, frec + 4)[0]
+        nlen = struct.unpack_from("<I", d, frec + 8)[0]
+        struct.pack_into("<I", d, frec + 52 + 4, noff)
+        struct.pack_into("<I", d, frec + 52 + 8, nlen)
+
+    mutations = [
+        ("posting-cycle", cycle), ("orphan-posting", orphan),
+        ("used-head-minus-one", used_head_minus_one), ("duplicate-key", duplicate_key),
+        ("empty-slot-key", empty_key), ("tokens-too-small", tokens_too_small),
+        ("fp-len-zero", fp_len_zero), ("fp-len-too-large", fp_len_too_large),
+        ("size-zero", size_zero), ("bad-language", bad_language),
+        ("out-of-range-fid", out_of_range_fid), ("duplicate-path", duplicate_path),
+    ]
+    for label, mutate in mutations:
+        expect_rebuilt(label, mutate)
+
+    # Old magic/version is incompatible and must rebuild.
+    expect_rebuilt("old-magic", lambda d: d.__setitem__(slice(0, 8), b"GPIDX002"))
+
+    # Truncated caches at various boundaries must rebuild cleanly, not crash.
+    for cut in (0, 4, 8, 23, len(valid) // 2, len(valid) - 1):
+        with open(env.cache, "wb") as f:
+            f.write(valid[:cut])
+        doc, rc = env.run(["query", env.root, "--query", env.query, "--cache", env.cache,
+                           "--trust", "--top", "10"], timeout=15)
+        assert rc == 0 and doc["ok"] and doc["stats"]["index"] == "rebuilt", (cut, doc)
+    return "posting cycles/orphans, metadata bounds, duplicate keys/paths, truncation -> atomic rebuild"
+
+
+def test_semantic_determinism_normalization_and_exact_threshold():
+    env = Env()
+    write(os.path.join(env.root, "a.ts"),
+          "function calculateRetryDelay(attempts, maxDelay) {\n"
+          "  let pause = maxDelay;\n"
+          "  return pause;\n"
+          "}\n")
+    write(os.path.join(env.root, "b.py"),
+          "def fetch_user_window(user_id, count):\n"
+          "    total = get_count(user_id)\n"
+          "    return total\n")
+    write(os.path.join(env.root, "tie_a.ts"),
+          "function sharedTieAlpha(value) {\n  return value;\n}\n")
+    write(os.path.join(env.root, "tie_b.ts"),
+          "function sharedTieAlpha(value) {\n  return value;\n}\n")
+    q = os.path.join(env.base, "sem.ts")
+    write(q, "function calculateRetryDelay(attempts, maxDelay) {\n"
+             "  return fetch_user_window(attempts, maxDelay);\n"
+             "}\n")
+    doc1, _ = env.query_run(query_path=q,
+                            extra=["--mode", "semantic", "--min-score", "0.0", "--top", "50"])
+    env.compare_semantic(doc1, query_path=q, min_score=0.0)
+    doc2, _ = env.query_run(query_path=q,
+                            extra=["--mode", "semantic", "--min-score", "0.0", "--top", "50"])
+    assert doc1["matches"] == doc2["matches"], "semantic ordering not deterministic"
+    by_path = {m["path"]: m for m in doc1["matches"]}
+    a_shared = set(by_path["a.ts"]["shared_terms"])
+    assert {"compute", "retry", "backoff"} <= a_shared, a_shared
+    b_shared = set(by_path["b.py"]["shared_terms"])
+    assert {"get", "user", "window"} <= b_shared, b_shared
+    for m in doc1["matches"]:
+        assert m["shared_terms"] == sorted(m["shared_terms"])
+        assert m["shared_count"] == len(m["shared_terms"])
+
+    # Three distinct identifiers: sqrt(3) * sqrt(3) slightly exceeds 3 in
+    # binary floating point; exact match must still clear --min-score 1.0.
+    env2 = Env()
+    body = "alpha beta gamma;\n"
+    write(os.path.join(env2.root, "exact.ts"), body)
+    q2 = os.path.join(env2.base, "exact_q.ts")
+    write(q2, body)
+    exact_doc, _ = env2.query_run(query_path=q2,
+                                  extra=["--mode", "semantic", "--min-score", "1.0"])
+    assert len(exact_doc["matches"]) == 1, exact_doc["matches"]
+    m = exact_doc["matches"][0]
+    assert m["path"] == "exact.ts" and m["score"] == 1.0, m
+    assert m["shared_terms"] == ["alpha", "beta", "gamma"], m
+    env2.compare_semantic(exact_doc, query_path=q2, min_score=1.0)
+    return "semantic normalization/determinism verified; identical score 1.0 accepted at min-score 1.0"
+
+
+def test_cli_edge_validation_and_output_schema():
+    env = Env()
+    make_base(env)
+    doc, _ = env.query_run()
+    assert set(doc) == {"schema", "ok", "mode", "query", "matches", "stats"}
+    assert set(doc["query"]) == {"path", "mode", "language", "tokens", "fingerprints", "min_shape"}
+    assert set(doc["stats"]) == {
+        "root", "mode", "index", "index_bytes", "files", "dirs", "reused_files",
+        "updated_files", "added_files", "removed_files", "renamed_files",
+        "candidates", "verified", "total_matches", "returned", "elapsed_ms"}
+    for m in doc["matches"]:
+        assert set(m) == {"path", "mode", "kind", "language", "score", "shape",
+                          "exact", "line", "matched_tokens", "query_tokens"}
+    sem, _ = env.query_run(extra=["--mode", "semantic", "--min-score", "0.0"])
+    assert set(sem) == set(doc)
+    assert set(sem["query"]) == {"path", "mode", "language", "tokens", "fingerprints",
+                                 "terms", "min_score"}
+    assert set(sem["stats"]) == {
+        "root", "mode", "index", "index_bytes", "files", "dirs", "reused_files",
+        "updated_files", "added_files", "removed_files", "renamed_files",
+        "scanned", "total_matches", "returned", "elapsed_ms"}
+    for m in sem["matches"]:
+        assert set(m) == {"path", "mode", "kind", "language", "score", "query_coverage",
+                          "shared_terms", "shared_count", "explanation"}
+    idx, _ = env.run(["index", env.root, "--cache", env.cache, "--full"])
+    assert set(idx) == {
+        "schema", "ok", "root", "cache_path", "mode", "dirs", "files", "tokens",
+        "stored_fingerprints", "kept_fingerprints", "postings", "index_bytes",
+        "reused_files", "updated_files", "added_files", "removed_files", "renamed_files"}
+    # Multiple trailing slashes are normalized to the same root.
+    slash_doc, _ = env.run(["query", env.root + "///", "--query", env.query,
+                            "--cache", env.cache, "--trust", "--top", "100"])
+    assert slash_doc["stats"]["root"] == env.root
+    assert slash_doc["matches"] == doc["matches"]
+    # Missing option values and invalid ranges return structured usage errors.
+    for opt in ("--query", "--cache", "--top", "--min-shape", "--min-score", "--mode"):
+        err, rc = env.run(["query", env.root, opt], expect_ok=False)
+        assert rc == 2 and err["error"]["code"] == "usage", (opt, err)
+    invalid = [
+        ["--top", "0"], ["--top", "1001"], ["--top", "abc"],
+        ["--min-shape", "-0.1"], ["--min-shape", "1.1"],
+        ["--min-score", "abc"], ["--mode", "structuralx"],
+    ]
+    for extra in invalid:
+        err, rc = env.run(["query", env.root, "--query", env.query, "--cache",
+                           env.cache] + extra, expect_ok=False)
+        assert rc == 2 and err["error"]["code"] == "usage", (extra, err)
+        assert set(err) == {"schema", "ok", "error"}
+        assert set(err["error"]) == {"code", "message"}
+    # Query token limits: 4000 accepted, 4001 rejected.
+    maxq = os.path.join(env.base, "max.ts")
+    write(maxq, "alpha " * 4000)
+    maxdoc, _ = env.run(["query", env.root, "--query", maxq, "--cache", env.cache,
+                         "--trust", "--top", "1"])
+    assert maxdoc["query"]["tokens"] == 4000
+    overq = os.path.join(env.base, "over.ts")
+    write(overq, "alpha " * 4001)
+    err, rc = env.run(["query", env.root, "--query", overq, "--cache", env.cache],
+                      expect_ok=False)
+    assert rc == 2 and err["error"]["code"] == "query_too_large"
+    return "schema keys stable; trailing slash, missing values, ranges, 4000/4001 token boundaries"
+
+
 TESTS = [
     test_empty_dir,
     test_no_match,
@@ -860,6 +1336,12 @@ TESTS = [
     test_hidden_empty_newline_and_corrupt_cache,
     test_noise_free_corpus_reference,
     test_common_fingerprint_fallback,
+    test_incremental_full_equivalence_generated_corpus,
+    test_same_size_mtime_ctime_invalidation,
+    test_language_shebang_strict_and_shell_hash_edges,
+    test_corrupt_cache_validation_cycles_and_metadata,
+    test_semantic_determinism_normalization_and_exact_threshold,
+    test_cli_edge_validation_and_output_schema,
 ]
 
 

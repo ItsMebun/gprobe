@@ -53,7 +53,7 @@ void gs_dir_close(uint64_t handle) {
 
 /* kind: 0 regular, 1 directory, 2 symlink, 3 other. Returns 0 on success. */
 int32_t gs_lstat(sl_u8 path, int64_t *size_out, int64_t *mtime_out_ns,
-                 int32_t *kind_out, int32_t *err_out) {
+                 int64_t *ctime_out_ns, int32_t *kind_out, int32_t *err_out) {
     char buf[4096];
     if (!copy_path(path, buf, sizeof buf)) {
         if (err_out) *err_out = 22;
@@ -69,6 +69,10 @@ int32_t gs_lstat(sl_u8 path, int64_t *size_out, int64_t *mtime_out_ns,
     if (mtime_out_ns) {
         *mtime_out_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL +
                         (int64_t)st.st_mtim.tv_nsec;
+    }
+    if (ctime_out_ns) {
+        *ctime_out_ns = (int64_t)st.st_ctim.tv_sec * 1000000000LL +
+                        (int64_t)st.st_ctim.tv_nsec;
     }
     if (kind_out) {
         if (S_ISREG(st.st_mode)) *kind_out = 0;

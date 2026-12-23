@@ -106,16 +106,39 @@ def detect_shebang_language(data):
     end = 2
     while end < len(data) and data[end] != 10 and end < 256:
         end += 1
-    line = data[2:end]
-    if b"python" in line:
+    tokens = data[2:end].split()
+    if not tokens:
+        return LANG_UNKNOWN
+    name = tokens[0].rsplit(b"/", 1)[-1]
+    if name.lower() == b"env":
+        found = None
+        for tok in tokens[1:]:
+            if tok.startswith(b"-"):
+                continue
+            found = tok
+            break
+        if found is None:
+            return LANG_UNKNOWN
+        name = found.rsplit(b"/", 1)[-1]
+    if name[:1] in (b'"', b"'"):
+        name = name[1:]
+    low = name.lower()
+    if low.startswith(b"python") or low.startswith(b"pypy"):
         return LANG_PYTHON
-    if any(p in line for p in (b"bash", b"sh", b"zsh", b"dash", b"ksh")):
+    if low in (b"sh", b"bash", b"zsh", b"dash", b"ksh", b"ash", b"fish"):
         return LANG_SHELL
-    if b"ruby" in line:
+    if low.startswith(b"ruby"):
         return LANG_RUBY
-    if any(p in line for p in (b"node", b"deno", b"bun")):
+    if low in (b"node", b"nodejs", b"deno", b"bun"):
         return LANG_JS
     return LANG_UNKNOWN
+
+
+def shell_hash_comment(data, i):
+    if i <= 0:
+        return True
+    p = data[i - 1]
+    return is_ws(p) or p in b";|&()<>"
 
 
 def comment_style(lang):
@@ -169,7 +192,7 @@ def tokenize(data, lang=LANG_UNKNOWN):
                 i += 1
             i = i + 2 if i + 1 < n else n
             continue
-        if hash_comments and b == 35:
+        if hash_comments and b == 35 and (not shell or shell_hash_comment(data, i)):
             while i < n and data[i] != 10:
                 i += 1
             continue
@@ -413,6 +436,8 @@ def semantic_search(root, query_path, min_score=MIN_SCORE):
             continue
         dot = sum(qw[t] * dw[t] for t in shared)
         score = dot / (qnorm * dnorm)
+        if score > 0.999999999:
+            score = 1.0
         if score < min_score:
             continue
         coverage = sum(qw[t] for t in shared) / qtotal

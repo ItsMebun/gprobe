@@ -130,8 +130,8 @@ export default Plugin.define({
           "block, or short snippet (>=4 tokens) and want near-duplicates or renamed implementations; " +
           "use native grep for exact text/regex queries. Returns typed JSON (schema gprobe.result.v1) " +
           "with mode, per-match scores/metadata, and index/verification stats. The index persists in " +
-          "~/.cache/gprobe and updates incrementally by default when directory mtimes change; " +
-          "incremental=true performs a metadata diff (size/mtime_ns/language) even without directory changes, " +
+          "~/.cache/gprobe and updates incrementally by default when directory metadata changes; " +
+          "incremental=true performs a metadata diff (size/mtime_ns/ctime_ns/language) even without directory changes, " +
           "full=true/refresh=true forces a full rebuild, and trust_index=true skips validation for " +
           "the fastest snapshot query.",
         input: {
@@ -171,7 +171,7 @@ export default Plugin.define({
             incremental: {
               type: "boolean",
               description:
-                "Force an incremental metadata diff (file size/mtime/language) even when directory mtimes match, reusing unchanged files' fingerprints. Detects in-place edits; conflicts with trust_index.",
+                "Force an incremental metadata diff (file size/mtime_ns/ctime_ns/language) even when directory metadata matches, reusing unchanged files' fingerprints. Detects in-place edits (including same-size + same-mtime writes via ctime); conflicts with trust_index.",
             },
             trust_index: {
               type: "boolean",
