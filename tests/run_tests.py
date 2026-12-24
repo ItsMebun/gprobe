@@ -198,6 +198,25 @@ class Env:
             assert g.get("explanation"), g
         return expected
 
+    def compare_pattern(self, doc, query_path=None):
+        expected = ref.pattern_search(self.root, query_path or self.query)
+        assert expected is not None, "reference pattern failed to compile"
+        got = {m["path"]: m for m in doc["matches"]}
+        exp = {m["path"]: m for m in expected}
+        assert set(got) == set(exp), (
+            f"pattern path mismatch\n got={sorted(got)}\n exp={sorted(exp)}")
+        for path, e in exp.items():
+            g = got[path]
+            assert g["mode"] == "pattern" and g["kind"] == "pattern", g
+            assert g["matched_tokens"] == e["run"], (
+                f"{path}: run {g['matched_tokens']} != {e['run']}")
+            assert abs(g["score"] - e["score"]) < 2e-3, (
+                f"{path}: score {g['score']} != {e['score']}")
+            assert g["captures"] == e["captures"], (
+                f"{path}: captures {g['captures']} != {e['captures']}")
+            assert g.get("explanation"), g
+        return expected
+
 
 def make_base(env):
     write(os.path.join(env.root, "src/exact.ts"), "// lead\n" + TARGET + NOISE)
@@ -1309,6 +1328,239 @@ def test_cli_edge_validation_and_output_schema():
     return "schema keys stable; trailing slash, missing values, ranges, 4000/4001 token boundaries"
 
 
+def test_pattern_relational_recursion_and_scope_aware_gaps():
+    env = Env()
+    write(os.path.join(env.root, "src/rec.js"), '''function fact(n) {
+  // fact(n) in a comment must not count
+  const marker = "fact(n)";
+  if (n <= 1) { return 1; }
+  return n * fact(n - 1);
+}
+function caller(x) { return fact(x); }
+''')
+    write(os.path.join(env.root, "src/nonrec.js"), '''function square(x) { return x * x; }
+function caller(x) { return square(x); }
+''')
+    write(os.path.join(env.root, "src/fake.js"), '''function decoy(n) {
+  // decoy(n)
+  const s = "decoy(n)";
+  return s;
+}
+''')
+    q = os.path.join(env.base, "rec.pat")
+    write(q, "function $fn ( ... ) { ... $fn ( ... ) ... }\n")
+    doc, _ = env.query_run(query_path=q, extra=["--mode", "pattern", "--top", "20"])
+    env.compare_pattern(doc, query_path=q)
+    assert [m["path"] for m in doc["matches"]] == ["src/rec.js"], doc["matches"]
+    m = doc["matches"][0]
+    assert m["captures"] == {"fn": "fact"} and m["line"] == 1 and m["language"] == "javascript"
+    assert doc["mode"] == "pattern" and doc["query"]["mode"] == "pattern"
+    assert doc["query"]["tokens"] == 21 and doc["query"]["pattern_tokens"] == 9
+    assert doc["query"]["wildcards"] == 4 and doc["query"]["variables"] == 1
+    assert m["pattern_tokens"] == 9 and m["matched_tokens"] > 9 and m["score"] < 1.0
+    assert abs(m["score"] - round(9 / m["matched_tokens"], 4)) < 1e-9
+    assert m["explanation"].startswith("structural token-shape pattern match")
+    assert "fn=fact" in m["explanation"]
+    assert doc["stats"]["scanned"] == doc["stats"]["files"] == 3
+    return "relational recursion pattern captures fn; scope-aware gaps reject non-recursive/cross-function matches"
+
+
+def test_pattern_cross_language_and_shape_literals():
+    env = Env()
+    write(os.path.join(env.root, "src/a.py"),
+          "for item in items:\n    if item == \"x\":\n        break\n")
+    write(os.path.join(env.root, "src/b.sh"),
+          "#!/bin/sh\nfor f in a b; do\n  echo \"$f\"\n  break\ndone\n")
+    write(os.path.join(env.root, "src/c.js"),
+          "for (let i = 0; i < 10; i++) { if (i === 3) { break; } }\n")
+    write(os.path.join(env.root, "src/d.js"),
+          "const msg = \"for ... break\";\n// for (x) { break }\n")
+
+    qloop = os.path.join(env.base, "loop.pat")
+    write(qloop, "for $x in $xs\n")
+    d1, _ = env.query_run(query_path=qloop, extra=["--mode", "pattern"])
+    env.compare_pattern(d1, query_path=qloop)
+    by_path = {m["path"]: m for m in d1["matches"]}
+    assert set(by_path) == {"src/a.py", "src/b.sh"}, by_path.keys()
+    assert by_path["src/a.py"]["captures"] == {"x": "item", "xs": "items"}
+    assert by_path["src/b.sh"]["captures"] == {"x": "f", "xs": "a"}
+    assert by_path["src/a.py"]["language"] == "python"
+    assert by_path["src/b.sh"]["language"] == "shell"
+
+    qbrace = os.path.join(env.base, "brace.pat")
+    write(qbrace, "for ... { ... break ... }\n")
+    d2, _ = env.query_run(query_path=qbrace, extra=["--mode", "pattern"])
+    env.compare_pattern(d2, query_path=qbrace)
+    assert [m["path"] for m in d2["matches"]] == ["src/c.js"], d2["matches"]
+    c = d2["matches"][0]
+    assert c["line"] == 1 and c["captures"] == {} and c["matched_tokens"] > c["pattern_tokens"]
+
+    write(os.path.join(env.root, "src/shape1.ts"), "const msg = \"anything\";\n")
+    write(os.path.join(env.root, "src/shape2.ts"), "let msg = \"anything\";\n")
+    qshape = os.path.join(env.base, "shape.pat")
+    write(qshape, "const $x = \"expected\" ;\n")
+    d3, _ = env.query_run(query_path=qshape, extra=["--mode", "pattern"])
+    env.compare_pattern(d3, query_path=qshape)
+    # Keywords match their own shape code (`let` does not match `const`),
+    # strings match STR shape, and literal identifier `msg` still matches raw.
+    assert sorted(m["path"] for m in d3["matches"]) == ["src/d.js", "src/shape1.ts"]
+    assert all(m["captures"] == {"x": "msg"} for m in d3["matches"])
+
+    write(os.path.join(env.root, "src/num.js"), "function f() { return 42; }\n")
+    qnum = os.path.join(env.base, "num.pat")
+    write(qnum, "return 123 ;\n")
+    d4, _ = env.query_run(query_path=qnum, extra=["--mode", "pattern"])
+    env.compare_pattern(d4, query_path=qnum)
+    assert [m["path"] for m in d4["matches"]] == ["src/num.js"]
+
+    write(os.path.join(env.root, "src/li1.js"), "function f(a,b){ return Math.min(a, b); }\n")
+    write(os.path.join(env.root, "src/li2.js"), "function f(a,b){ return Math.max(a, b); }\n")
+    qlit = os.path.join(env.base, "lit.pat")
+    write(qlit, "Math . min ( $a , $b )\n")
+    d5, _ = env.query_run(query_path=qlit, extra=["--mode", "pattern"])
+    env.compare_pattern(d5, query_path=qlit)
+    assert [m["path"] for m in d5["matches"]] == ["src/li1.js"], d5["matches"]
+    assert d5["matches"][0]["captures"] == {"a": "a", "b": "b"}
+    return "pattern matches across Python/shell/JS, ignores comments/strings, and uses raw/ID/NUM/STR shape rules"
+
+
+def test_pattern_bindings_wildcards_backtracking_and_reference():
+    env = Env()
+    write(os.path.join(env.root, "src/a.c"),
+          "void f(int a, int b) { pair(a, a); pair(a, b); }\n")
+    write(os.path.join(env.root, "src/b.c"),
+          "void g(int a, int b) { pair(a, b); pair(b, b); }\n")
+    write(os.path.join(env.root, "src/c.c"),
+          "void h(int a, int b) { pair(a, b); pair(c, c); }\n")
+    qsame = os.path.join(env.base, "same.pat")
+    write(qsame, "$fn ( $x , $x )\n")
+    d1, _ = env.query_run(query_path=qsame, extra=["--mode", "pattern"])
+    env.compare_pattern(d1, query_path=qsame)
+    by_path = {m["path"]: m for m in d1["matches"]}
+    assert set(by_path) == {"src/a.c", "src/b.c", "src/c.c"}
+    assert by_path["src/a.c"]["captures"] == {"fn": "pair", "x": "a"}
+    assert by_path["src/b.c"]["captures"] == {"fn": "pair", "x": "b"}
+    assert by_path["src/c.c"]["captures"] == {"fn": "pair", "x": "c"}
+    assert all(m["line"] == 1 and m["score"] == 1.0 for m in d1["matches"])
+
+    write(os.path.join(env.root, "src/w.ts"),
+          "alpha first beta second gamma; first second;\n")
+    qwild = os.path.join(env.base, "wild.pat")
+    write(qwild, "... first ... second ...\n")
+    d2, _ = env.query_run(query_path=qwild, extra=["--mode", "pattern"])
+    env.compare_pattern(d2, query_path=qwild)
+    assert [m["path"] for m in d2["matches"]] == ["src/w.ts"]
+    wm = d2["matches"][0]
+    assert d2["query"]["pattern_tokens"] == 2 and d2["query"]["wildcards"] == 1
+    assert wm["matched_tokens"] == 3 and wm["score"] == round(2 / 3, 4)
+    assert wm["captures"] == {}
+
+    write(os.path.join(env.root, "src/v.ts"),
+          "foo = bar;\nbaz = baz;\nqux = qux;\n")
+    qvar = os.path.join(env.base, "var.pat")
+    write(qvar, "$x = $x ;\n")
+    d3, _ = env.query_run(query_path=qvar, extra=["--mode", "pattern"])
+    env.compare_pattern(d3, query_path=qvar)
+    vm = {m["path"]: m for m in d3["matches"]}["src/v.ts"]
+    assert vm["captures"] == {"x": "baz"} and vm["line"] == 2
+
+    # Failed-state memoization must collapse repeated wildcard gaps over many
+    # identical tokens; without it this no-match search is combinatorial.
+    write(os.path.join(env.root, "src/rep.ts"), "a ; " * 400)
+    qrep = os.path.join(env.base, "rep.pat")
+    write(qrep, " ... ".join(["$v"] * 7) + " ... z ;\n")
+    d4, _ = env.run(["query", env.root, "--query", qrep, "--cache", env.cache,
+                     "--mode", "pattern", "--incremental", "--top", "1"], timeout=15)
+    assert d4["matches"] == [] and d4["stats"]["total_matches"] == 0
+    return "repeated metavariables backtrack/unbind; gaps normalize; failed-state memo avoids combinatorial gaps; ref agrees"
+
+
+def test_pattern_errors_schema_and_plugin_contract():
+    env = Env()
+    write(os.path.join(env.root, "src/r.js"), "function f() {\n  return x;\n}\n")
+    q = os.path.join(env.base, "one.pat")
+    write(q, "return\n")
+    doc, _ = env.query_run(query_path=q, extra=["--mode", "pattern"])
+    env.compare_pattern(doc, query_path=q)
+    assert doc["query"]["tokens"] == 1 and doc["query"]["pattern_tokens"] == 1
+    assert doc["query"]["wildcards"] == 0 and doc["query"]["variables"] == 0
+    assert set(doc) == {"schema", "ok", "mode", "query", "matches", "stats"}
+    assert set(doc["query"]) == {"path", "mode", "language", "tokens",
+                                 "pattern_tokens", "wildcards", "variables"}
+    assert set(doc["stats"]) == {
+        "root", "mode", "index", "index_bytes", "files", "dirs", "reused_files",
+        "updated_files", "added_files", "removed_files", "renamed_files",
+        "scanned", "total_matches", "returned", "elapsed_ms"}
+    for m in doc["matches"]:
+        assert set(m) == {"path", "mode", "kind", "language", "score", "line",
+                          "matched_tokens", "pattern_tokens", "captures", "explanation"}
+        assert m["mode"] == "pattern" and m["kind"] == "pattern"
+        assert m["line"] == 2 and m["matched_tokens"] == 1 and m["score"] == 1.0
+
+    q_any = os.path.join(env.base, "any.pat")
+    write(q_any, "$_\n")
+    d_any, _ = env.query_run(query_path=q_any, extra=["--mode", "pattern"])
+    env.compare_pattern(d_any, query_path=q_any)
+    assert d_any["query"]["tokens"] == 1 and d_any["query"]["pattern_tokens"] == 1
+    assert d_any["query"]["variables"] == 0
+    assert len(d_any["matches"]) == 1
+    am = d_any["matches"][0]
+    assert am["path"] == "src/r.js" and am["line"] == 1
+    assert am["matched_tokens"] == 1 and am["captures"] == {} and am["score"] == 1.0
+    assert am["explanation"] == "structural token-shape pattern match"
+
+    for name, text, code in [
+        ("dots.pat", "...\n", "pattern_empty"),
+        ("dots2.pat", "... ...\n", "pattern_empty"),
+        ("vars.pat", " ".join(f"$v{i}" for i in range(65)) + "\n", "pattern_too_complex"),
+        ("wild.pat", " ".join(["tok"] + ["...", "tok"] * 33) + "\n", "pattern_too_complex"),
+    ]:
+        bad = os.path.join(env.base, name)
+        write(bad, text)
+        err, rc = env.run(["query", env.root, "--query", bad, "--cache", env.cache,
+                           "--mode", "pattern"], expect_ok=False)
+        assert rc == 2 and err["ok"] is False, (name, err)
+        assert err["error"]["code"] == code, (name, err)
+
+    err, rc = env.run(["query", env.root, "--query", q, "--cache", env.cache,
+                       "--mode", "patternx"], expect_ok=False)
+    assert rc == 2 and err["error"]["code"] == "usage", err
+
+    plugin = open(os.path.join(HERE, "..", "opencode-plugin", "index.ts"),
+                  encoding="utf-8").read()
+    for needle in ('"pattern"', "captures", "pattern_tokens", "scope-aware", "recursive-function"):
+        assert needle in plugin, f"plugin missing {needle}"
+    return "one-token and $_ patterns allowed; schema stable; empty/complex errors; plugin exposes pattern mode"
+
+
+def test_pattern_live_scan_no_match_and_incremental():
+    env = Env()
+    write(os.path.join(env.root, "src/a.ts"), NOISE)
+    q = os.path.join(env.base, "live.pat")
+    write(q, "$x = $x ;\n")
+    d0, _ = env.query_run(query_path=q, extra=["--mode", "pattern"])
+    env.compare_pattern(d0, query_path=q)
+    assert d0["matches"] == [] and d0["stats"]["total_matches"] == 0
+    assert d0["stats"]["index"] == "rebuilt"
+
+    # In-place edit does not change the directory mtime: --trust loads the old
+    # index snapshot, but pattern scanning reads live indexed files.
+    write(os.path.join(env.root, "src/a.ts"), NOISE + "\nlet value = value;\n")
+    d1, _ = env.query_run(query_path=q, extra=["--mode", "pattern", "--trust"])
+    env.compare_pattern(d1, query_path=q)
+    assert d1["stats"]["index"] == "loaded"
+    assert len(d1["matches"]) == 1 and d1["matches"][0]["path"] == "src/a.ts"
+    assert d1["matches"][0]["captures"] == {"x": "value"}
+
+    write(os.path.join(env.root, "src/comment.ts"),
+          "// foo = foo ;\nconst s = \"bar = bar ;\";\n")
+    d2, _ = env.query_run(query_path=q, extra=["--mode", "pattern", "--incremental"])
+    env.compare_pattern(d2, query_path=q)
+    assert d2["stats"]["index"] == "updated" and d2["stats"]["files"] == 2
+    assert [m["path"] for m in d2["matches"]] == ["src/a.ts"]
+    return "pattern scans indexed files live; comments/strings ignored; incremental add handled"
+
+
 TESTS = [
     test_empty_dir,
     test_no_match,
@@ -1342,6 +1594,11 @@ TESTS = [
     test_corrupt_cache_validation_cycles_and_metadata,
     test_semantic_determinism_normalization_and_exact_threshold,
     test_cli_edge_validation_and_output_schema,
+    test_pattern_relational_recursion_and_scope_aware_gaps,
+    test_pattern_cross_language_and_shape_literals,
+    test_pattern_bindings_wildcards_backtracking_and_reference,
+    test_pattern_errors_schema_and_plugin_contract,
+    test_pattern_live_scan_no_match_and_incremental,
 ]
 
 

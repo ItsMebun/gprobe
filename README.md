@@ -1,8 +1,8 @@
 # gprobe
 
-**Query-by-example structural clone search plus a deterministic lexical-semantic mode, built in Goose and embedded as a typed OpenCode tool.**
+**Query-by-example structural clone search, relational shape patterns, and a deterministic lexical-semantic mode, built in Goose and embedded as a typed OpenCode tool.**
 
-`gprobe` takes a code block and finds files with the same **token structure** — exact copies, renamed copies, and close partial clones — ranked by shape and literal similarity. It also has `--mode semantic`, a deterministic lexical-term cosine similarity search over canonical identifier/keyword terms (**not** neural embeddings). It has a persistent versioned fingerprint index with incremental per-file metadata reuse, a language-aware heuristic lexer, and exposes results through the first-class OpenCode tool `gprobe_search`.
+`gprobe` takes a code block and finds files with the same **token structure** — exact copies, renamed copies, and close partial clones — ranked by shape and literal similarity. It also has `--mode pattern`, a language-agnostic relational token-shape pattern mode with metavariable captures and scope-aware gaps (for questions like “find recursive functions that call themselves”), and `--mode semantic`, a deterministic lexical-term cosine similarity search over canonical identifier/keyword terms (**not** neural embeddings). It has a persistent versioned fingerprint index with incremental per-file metadata reuse, a language-aware heuristic lexer, and exposes results through the first-class OpenCode tool `gprobe_search`.
 
 Example output from a small temporary demo tree with relative paths (current build, `elapsed_ms` varies per run; see [CLI usage](#cli-usage) for the full schema):
 
@@ -23,6 +23,7 @@ $ gprobe query tree --query query.ts --cache index.gpb --top 3
 - [Build from source](#build-from-source)
 - [Install](#install)
 - [CLI usage](#cli-usage)
+- [Pattern mode](#pattern-mode)
 - [Semantic mode](#semantic-mode)
 - [Incremental index updates](#incremental-index-updates)
 - [OpenCode integration](#opencode-integration)
@@ -68,9 +69,9 @@ Normal text search (`grep`, `ripgrep`) finds **literal strings**. If a function 
 | --- | --- | --- |
 | `ripgrep`, GNU `grep` | Literal/regex text search | Cannot find renamed copies from the original function alone |
 | Zoekt | Indexed substring/regex/symbol search | No token-shape clone ranking |
-| ast-grep, Comby | AST/delimiter template matching | Requires a pattern/template and language grammar; not ranked near-clone search |
+| ast-grep, Comby | AST/delimiter template matching | Requires a language grammar or supported template syntax and does not return ranked near-clone results; gprobe's pattern mode is a token-shape pattern over its heuristic lexer, not an AST matcher |
 | Siamese | Research code-clone search over normalized Java + Elasticsearch | Not a language-agnostic, self-contained Goose binary or typed OpenCode tool |
-| **gprobe** | Language-aware heuristic query-by-example structural clone search with persistent incremental index, plus deterministic lexical-semantic mode | Not a parser/compiler/AST matcher and not a neural embedding or program-semantics analyzer |
+| **gprobe** | Language-aware heuristic clone search with persistent incremental index, language-agnostic relational token-shape patterns, and deterministic lexical-semantic mode | Not a parser/compiler/AST matcher and not a neural embedding or program-semantics analyzer |
 
 See [Prior art and scope](#prior-art-and-scope) for an honest discussion of what is novel here.
 
@@ -78,15 +79,16 @@ See [Prior art and scope](#prior-art-and-scope) for an honest discussion of what
 
 ## Features
 
-- **Query by example** — pass a file or inline code snippet; queries need at least **4 tokens** (short snippets are supported).
-- **Three structural match classes** — `exact`, `renamed`, and `partial`; semantic mode returns `kind: "semantic"`.
+- **Query by example** — pass a file or inline code snippet; structural/semantic queries need at least **4 tokens** (short snippets are supported).
+- **Relational shape patterns** — `--mode pattern` matches a token-shape pattern across indexed files without an AST grammar: literal identifiers match raw bytes, keywords match their own keyword code, numbers/strings match `NUM`/`STR`, `$name` binds one identifier token with repeated-use equality, `$_` matches any one token, and `...` is a scope-aware gap. Returns `captures`, compactness `score`, and one match per file. Pattern queries need at least **1 non-wildcard token**.
+- **Three structural match classes** — `exact`, `renamed`, and `partial`; pattern mode returns `kind: "pattern"`; semantic mode returns `kind: "semantic"`.
 - **Language-aware heuristic lexer** — extension and interpreter-basename shebang detection select comment/string rules for Python, C, C++, Java, TypeScript, JavaScript, Rust, Go, shell, YAML, TOML, Ruby, and an unknown-language fallback. It is still a tokenizer, not a grammar-aware parser.
 - **Persistent fingerprint index (v3)** — `GPIDX003`, storing per-file metadata (size, mtime and ctime in ns, language, token count, fingerprint range) and per-file fingerprints so unchanged files can be reused without re-tokenization. Same-size + same-mtime in-place edits are detected through ctime changes.
 - **Incremental updates** — `gprobe index` defaults to a metadata diff; queries detect directory changes and update incrementally, while `--incremental` forces a per-file metadata diff even without directory mtime changes. `--full`/`--refresh` force full rebuilds.
 - **Rare-fingerprint filtering** — only fingerprints appearing in at most 128 indexed files are kept as index keys/postings.
 - **Exact verification** — KMP full normalized containment, else longest-common-substring DP over normalized tokens; raw-token agreement contributes to score and classification.
 - **Adaptive partial threshold** — `14` tokens for normal queries (`qlen >= 14`); `ceil(0.65 * qlen)` for short queries (`qlen < 14`), at least 3 at the 4-token floor.
-- **Ranked output** — structural `score = 0.70 * shape + 0.30 * exact`; semantic cosine score with `query_coverage` and shared canonical terms.
+- **Ranked output** — structural `score = 0.70 * shape + 0.30 * exact`; pattern `score = pattern_tokens / matched_tokens` (compactness); semantic cosine score with `query_coverage` and shared canonical terms.
 - **Structured JSON** with stable schema tags (`gprobe.result.v1`, `gprobe.index.v1`) and structured error codes.
 - **Cache validation** — directory manifest (mtime + ctime) + validated per-file metadata and acyclic posting chains; `--trust` skips directory validation for the fastest snapshot query but still rejects structurally corrupt caches.
 - **No external search process** — the hot path never invokes `rg`, `fd`, `grep`, or `find`. Only a small POSIX adapter for directory traversal/stat is written in C.
@@ -130,7 +132,17 @@ INDEXING / INCREMENTAL UPDATE (once per tree, or metadata diff)
    + hash table + postings)
 
 QUERY
-  tokenize + normalize + fingerprint the query (min 4 tokens)
+  tokenize + normalize the query (structural/semantic min 4 tokens;
+  pattern min 1 non-wildcard token, max 4000 tokens)
+       │
+       ├── mode=pattern ──► compile tokens into literal/segment pieces,
+       │                    `$name` bindings, `$_`, and `...` gaps
+       │                    (max 64 variables, 32 effective gaps)
+       │                    scan every indexed file live, tokenize it,
+       │                    DFS-match segments with exact binding equality
+       │                    and scope-aware gaps (a gap cannot close a
+       │                    delimiter opened before the gap); report one
+       │                    match per file with captures and compactness
        │
        ├── mode=semantic ──► extract canonical terms from identifiers
        │                     (weight 1.0) & keywords (0.15); fold static
@@ -274,6 +286,40 @@ Structural queries need at least **4 tokens** and at most **4000 tokens**. If no
 
 If at least one query fingerprint matches the index, only files in those postings are candidates. A clone sharing only query fingerprints that are all above `df = 128` can therefore be missed when other query fingerprints do match; this is the rare-fingerprint recall bound.
 
+### Relational shape pattern mode
+
+`--mode pattern` (or plugin `mode: "pattern"`) answers structural questions that query-by-example cannot express when you do not already have a complete example: recursion, matching call pairs, repeated identifiers, required control-flow tokens, or shapes that occur with varying interiors. It is a **token-shape pattern** over the same heuristic lexer, not an AST/grammar matcher.
+
+Pattern syntax over the query file's tokens:
+
+| Pattern token | Matches | Capture |
+| --- | --- | --- |
+| `...` (three consecutive `.` tokens) | zero or more tokens between segments; **scope-aware** (see below) | none |
+| `$name` (one identifier token starting with `$`) | one ordinary identifier (`ID`); repeated uses of the same name must match the same raw bytes | yes, under key `name` (without `$`) |
+| `$_` | any one token (including punctuation, keyword, number, string) | none |
+| keyword / number / string literal | keyword: the same keyword code; number: any `NUM`; string: any `STR` | none |
+| punctuation/operator literal | the same punctuation byte | none |
+| ordinary identifier literal | the same raw identifier bytes | none |
+
+Semantics and limits:
+
+- Leading/trailing `...` are redundant (matches may begin/end anywhere); consecutive `...` collapse into one gap. At least **1 non-wildcard token** is required (`pattern_empty` otherwise). Limits: at most 4000 query tokens, **64 metavariables**, and **32 effective wildcard gaps** (`pattern_too_complex`).
+- Implicit gaps are not allowed: every gap must be written as `...`. A gap between segments is **scope-aware** — it may not place the next segment after consuming a token that drops delimiter depth (`()`, `[]`, `{}`) below the depth at the start of that gap. This keeps a gap inside the delimiter scope where it began, so a body pattern like `{ ... $fn ( ... ) ... }` does not cross the enclosing `}` into a later function. The closing delimiter itself can still be matched by the next segment.
+- Matching is deterministic leftmost/non-greedy: the earliest start for the first segment, then the earliest compatible start for each following segment, with metavariable backtracking/unbinding on failure. Failed states are memoized by `(segment index, search start, equality class of each bound metavariable)`, so repeated wildcard gaps over repeated tokens do not backtrack combinatorially. Each file reports at most one match. `line` is the 1-based line of the first matched token; `matched_tokens` is the span including gap tokens; `pattern_tokens` is the number of non-wildcard pattern tokens; the compactness score is `pattern_tokens / matched_tokens`.
+- Pattern mode scans **every indexed file live** (it re-reads and re-tokenizes indexed files on each query, like semantic mode; comments/strings follow the file's language lexer). It does not use fingerprint postings. `--min-shape` and `--min-score` are ignored in pattern mode.
+- Because keywords are matched by their distinct keyword code, a pattern using `function` matches `function` declarations, not Python `def`; cross-language use works when the token shapes align (for example `for $x in $xs` matches Python and shell loops).
+
+Real example — find functions whose body calls themselves (the helper `caller` and non-recursive `square` are excluded because the gap cannot cross the function's closing `}`):
+
+```sh
+$ gprobe query tree --query rec.pat --cache index.gpb --mode pattern --top 3
+{"schema":"gprobe.result.v1","ok":true,"mode":"pattern","query":{"path":"rec.pat","mode":"pattern","language":"unknown","tokens":21,"pattern_tokens":9,"wildcards":4,"variables":1},"matches":[{"path":"src/rec.js","mode":"pattern","kind":"pattern","language":"javascript","score":0.3103,"line":1,"matched_tokens":29,"pattern_tokens":9,"captures":{"fn":"fact"},"explanation":"structural token-shape pattern match; captures: fn=fact"}],"stats":{"root":"tree","mode":"pattern","index":"rebuilt","index_bytes":782,"files":2,"dirs":2,"reused_files":0,"updated_files":0,"added_files":2,"removed_files":0,"renamed_files":0,"scanned":2,"total_matches":1,"returned":1,"elapsed_ms":19.777846}}
+```
+
+Pattern JSON is additive on `gprobe.result.v1`: top-level `mode: "pattern"`; `query` has `pattern_tokens`, `wildcards`, `variables`; each match has `mode`/`kind: "pattern"`, `language`, `score`, `line`, `matched_tokens`, `pattern_tokens`, `captures`, and `explanation`; `stats` adds `scanned`. The `GPIDX003` index format is unchanged.
+
+---
+
 ### Deterministic lexical-semantic mode
 
 `--mode semantic` (or plugin `mode: "semantic"`) is **not** neural embeddings, machine learning, an LLM, or a trained model. It is deterministic lexical similarity:
@@ -288,7 +334,7 @@ If at least one query fingerprint matches the index, only files in those posting
 5. Report matches with `score >= --min-score` (default `0.15`), sorted by score desc, dot product desc, file id asc. Each match includes `query_coverage` (fraction of query term weight shared), sorted canonical `shared_terms`, `shared_count`, and an `explanation` string.
 6. Semantic mode scans **every indexed file on every query** (no semantic vectors or postings are stored) and re-tokenizes each file. `stats.scanned` reports how many files were tokenized. It still uses the cached index to enumerate indexed files, but adds no semantic persistence.
 
-Semantic mode is deterministic and fast on small trees but O(indexed files × file size) on every query. A query made only of literals/numbers/punctuation has zero semantic terms and returns no matches. Common keywords and the fixed synonym table can create false positives; raise `--min-score` and/or lower `--top` for precision. `--min-shape` is ignored in semantic mode; `--min-score` is ignored in structural mode.
+Semantic mode is deterministic and fast on small trees but O(indexed files × file size) on every query. A query made only of literals/numbers/punctuation has zero semantic terms and returns no matches. Common keywords and the fixed synonym table can create false positives; raise `--min-score` and/or lower `--top` for precision. `--min-shape` and `--min-score` are ignored in pattern mode; `--min-shape` is ignored in semantic mode; `--min-score` is ignored in structural mode.
 
 ---
 
@@ -334,7 +380,7 @@ goose build gprobe.goose
 Current version output:
 
 ```text
-gprobe 1.2 (Goose structural clone search + lexical-semantic mode)
+gprobe 1.3 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode)
 ```
 
 `goose build` reads `gprobe.build`:
@@ -387,7 +433,7 @@ install -m 644 ./opencode-plugin/index.ts ~/.config/opencode/plugins/gprobe.ts
 gprobe index <root> [--cache <file>] [--incremental] [--full] [--refresh]
 gprobe query <root> --query <file> [--cache <file>] [--top N]
                     [--min-shape 0.65] [--min-score 0.15]
-                    [--mode structural|semantic]
+                    [--mode structural|pattern|semantic]
                     [--refresh] [--full] [--incremental] [--trust]
 gprobe version
 ```
@@ -398,11 +444,11 @@ There is no `--help` flag; `gprobe` with no arguments or `gprobe help` returns a
 | --- | --- | --- |
 | `<root>` | required | Directory to index or search. Trailing `/` characters are trimmed (except for `/` itself). |
 | `--cache <file>` | default cache path | Index file path. Default is `$GPROBE_CACHE_DIR` if set, else `$HOME/.cache/gprobe/gprobe-<16-hex>.gpb` (fallback `/tmp/gprobe-cache/...` if `HOME` is unavailable); the default directory is created automatically, while a custom `--cache` parent directory must already exist. |
-| `--query <file>` | required for `query` | Query code file: non-empty, ≤ 4 MiB, non-binary (NUL not in first 8192 bytes), 4–4000 tokens. Over 4 MiB / empty / >4000 tokens → `query_too_large`; <4 tokens → `query_too_short`. |
-| `--mode structural\|semantic` | `structural` | `structural` = token-shape clone search; `semantic` = deterministic canonical-term lexical cosine (not neural embeddings). |
+| `--query <file>` | required for `query` | Query code file: non-empty, ≤ 4 MiB, non-binary (NUL not in first 8192 bytes). Structural/semantic: 4–4000 tokens (<4 → `query_too_short`). Pattern: 1–4000 tokens with at least one non-wildcard token (`pattern_empty` / `pattern_too_complex`). Over 4 MiB / empty / >4000 tokens → `query_too_large`. |
+| `--mode structural\|pattern\|semantic` | `structural` | `structural` = token-shape clone search; `pattern` = language-agnostic relational token-shape pattern with captures and scope-aware gaps; `semantic` = deterministic canonical-term lexical cosine (not neural embeddings). |
 | `--top N` | `20` | Maximum matches returned (1–1000 for CLI; plugin caps 1–100). `stats.returned` reflects the cap; `stats.total_matches` counts all matches before the cap. |
-| `--min-shape F` | `0.65` | Structural mode: minimum `matched_tokens / query_tokens` for a match. Range 0.0–1.0. Ignored in semantic mode. |
-| `--min-score F` | `0.15` | Semantic mode: minimum cosine similarity score. Range 0.0–1.0. Ignored in structural mode. |
+| `--min-shape F` | `0.65` | Structural mode: minimum `matched_tokens / query_tokens` for a match. Range 0.0–1.0. Ignored in pattern and semantic modes. |
+| `--min-score F` | `0.15` | Semantic mode: minimum cosine similarity score. Range 0.0–1.0. Ignored in structural and pattern modes. |
 | `--refresh` | off | Force a full index rebuild before searching (`index`: mode `rebuilt`; `query`: `stats.index: "rebuilt"`). Alias of `--full` in effect. |
 | `--full` | off | Force a full index rebuild instead of reusing unchanged files. Same effect as `--refresh`; takes precedence if combined with `--incremental`. |
 | `--incremental` | off | Force a per-file metadata diff (path, size, mtime_ns, ctime_ns, language) and reuse unchanged files' tokens/fingerprints even when directory mtimes match. On `gprobe index` this is already the default behavior with a compatible cache; on `query` it detects in-place edits, including same-size + same-mtime writes whose ctime changed. Conflicts with `--trust`. |
@@ -455,6 +501,13 @@ $ gprobe index tree --cache index.gpb --incremental
 {"schema":"gprobe.index.v1","ok":true,"root":"tree","cache_path":"index.gpb","mode":"unchanged","dirs":2,"files":6,"tokens":285,"stored_fingerprints":45,"kept_fingerprints":15,"postings":45,"index_bytes":1587,"reused_files":6,"updated_files":0,"added_files":0,"removed_files":0,"renamed_files":0}
 ```
 
+Pattern mode (relational shape pattern with captures; the pattern file is `function $fn ( ... ) { ... $fn ( ... ) ... }`):
+
+```sh
+$ gprobe query tree --query rec.pat --cache index.gpb --mode pattern --top 3
+{"schema":"gprobe.result.v1","ok":true,"mode":"pattern","query":{"path":"rec.pat","mode":"pattern","language":"unknown","tokens":21,"pattern_tokens":9,"wildcards":4,"variables":1},"matches":[{"path":"src/rec.js","mode":"pattern","kind":"pattern","language":"javascript","score":0.3103,"line":1,"matched_tokens":29,"pattern_tokens":9,"captures":{"fn":"fact"},"explanation":"structural token-shape pattern match; captures: fn=fact"}],"stats":{"root":"tree","mode":"pattern","index":"rebuilt","index_bytes":782,"files":2,"dirs":2,"reused_files":0,"updated_files":0,"added_files":2,"removed_files":0,"renamed_files":0,"scanned":2,"total_matches":1,"returned":1,"elapsed_ms":19.777846}}
+```
+
 Semantic mode (deterministic canonical-term cosine; not embeddings):
 
 ```sh
@@ -483,7 +536,7 @@ Top-level fields:
 | --- | --- |
 | `schema` | `"gprobe.result.v1"` |
 | `ok` | `true` on success, `false` on error |
-| `mode` | `"structural"` or `"semantic"` (top level) |
+| `mode` | `"structural"`, `"pattern"`, or `"semantic"` (top level) |
 | `query` | Query metadata object |
 | `matches` | Array of ranked matches (empty array on success with none) |
 | `stats` | Index/search statistics |
@@ -493,16 +546,21 @@ Top-level fields:
 
 | Field | Mode | Description |
 | --- | --- | --- |
-| `path` | both | Query path string as supplied to `--query` |
-| `mode` | both | `"structural"` / `"semantic"` |
-| `language` | both | Detected query language string |
-| `tokens` | both | Normalized query token count (≥ 4) |
-| `fingerprints` | both | Winnowed query fingerprint count (0 for <14 tokens) |
+| `path` | all | Query path string as supplied to `--query` |
+| `mode` | all | `"structural"` / `"pattern"` / `"semantic"` |
+| `language` | all | Detected query language string |
+| `tokens` | all | Normalized query token count (≥ 4 for structural/semantic; ≥ 1 non-wildcard for pattern) |
+| `fingerprints` | structural, semantic | Winnowed query fingerprint count (0 for <14 tokens) |
 | `min_shape` | structural | Effective structural threshold |
+| `pattern_tokens` | pattern | Non-wildcard pattern token count |
+| `wildcards` | pattern | Effective wildcard gaps between segments |
+| `variables` | pattern | Distinct `$name` metavariables |
 | `terms` | semantic | Number of distinct canonical query terms |
 | `min_score` | semantic | Effective semantic threshold |
 
 Structural match fields: `path` (relative, `/` separators, no leading `./`), `mode` (`"structural"`), `kind` (`"exact"` | `"renamed"` | `"partial"`), `language` (indexed file language), `score`, `shape`, `exact`, `line` (1-based line of first matched candidate raw token), `matched_tokens` (run length), `query_tokens`.
+
+Pattern match fields: `path`, `mode` (`"pattern"`), `kind` (`"pattern"`), `language` (indexed file language), `score` (compactness `pattern_tokens / matched_tokens`), `line` (1-based line of first matched token), `matched_tokens` (span including gap tokens), `pattern_tokens`, `captures` (object keyed by variable name without `$`), `explanation` (`"structural token-shape pattern match"` plus optional captures).
 
 Semantic match fields: `path`, `mode` (`"semantic"`), `kind` (`"semantic"`), `language`, `score`, `query_coverage`, `shared_terms` (sorted canonical term names), `shared_count`, `explanation` (human-readable string starting `"cosine similarity over canonical identifier/keyword terms; shared: ..."`).
 
@@ -510,19 +568,19 @@ Semantic match fields: `path`, `mode` (`"semantic"`), `kind` (`"semantic"`), `la
 
 | Field | Modes | Description |
 | --- | --- | --- |
-| `root` | both | Root argument (trailing slashes trimmed) |
-| `mode` | both | `"structural"` / `"semantic"` |
-| `index` | both | `"rebuilt"` | `"updated"` | `"loaded"` |
-| `index_bytes` | both | Size of index file read |
-| `files` | both | Indexed file count |
-| `dirs` | both | Directory manifest entry count (includes root) |
-| `reused_files`, `updated_files`, `added_files`, `removed_files`, `renamed_files` | both | File accounting from the index action (full rebuild counts all indexed files as added, reuse 0; loaded reports reused = files) |
+| `root` | all | Root argument (trailing slashes trimmed) |
+| `mode` | all | `"structural"` / `"pattern"` / `"semantic"` |
+| `index` | all | `"rebuilt"` / `"updated"` / `"loaded"` |
+| `index_bytes` | all | Size of index file read |
+| `files` | all | Indexed file count |
+| `dirs` | all | Directory manifest entry count (includes root) |
+| `reused_files`, `updated_files`, `added_files`, `removed_files`, `renamed_files` | all | File accounting from the index action (full rebuild counts all indexed files as added, reuse 0; loaded reports reused = files) |
 | `candidates` | structural | Candidate files collected from postings or fallback |
 | `verified` | structural | Candidates successfully re-read and tokenized for verification |
-| `scanned` | semantic | Indexed files successfully re-read/tokenized in the semantic scan |
-| `total_matches` | both | Matches found before `--top` cap |
-| `returned` | both | Matches emitted after `--top` cap |
-| `elapsed_ms` | both | Wall-clock processing time in milliseconds |
+| `scanned` | pattern, semantic | Indexed files successfully re-read/tokenized in the live scan |
+| `total_matches` | all | Matches found before `--top` cap |
+| `returned` | all | Matches emitted after `--top` cap |
+| `elapsed_ms` | all | Wall-clock processing time in milliseconds |
 
 ### `gprobe index` result (`gprobe.index.v1`)
 
@@ -542,7 +600,7 @@ Errors exit with code `2` and emit JSON:
 {"schema":"gprobe.result.v1","ok":false,"error":{"code":"query_too_short","message":"query needs at least 4 tokens"}}
 ```
 
-Error codes: `usage`, `root_missing`, `query_read_failed`, `query_binary`, `query_too_large`, `query_too_short`, `cache_write_failed`, `cache_read_failed`, `cache_corrupt`.
+Error codes: `usage`, `root_missing`, `query_read_failed`, `query_binary`, `query_too_large`, `query_too_short`, `pattern_empty`, `pattern_too_complex`, `cache_write_failed`, `cache_read_failed`, `cache_corrupt`.
 
 ---
 
@@ -616,8 +674,8 @@ Binary resolution: plugin option `binary` (passed via `ctx.options`, e.g. `{ "bi
 | --- | --- | --- |
 | `root` | string | Directory to search; relative paths resolve from project directory; defaults to current project location |
 | `query_path` | string | Path to query code file; absolute or relative (checked relative to `root`, then project directory) |
-| `snippet` | string | Inline code used as the query (written to a temporary `query.txt` file, cleaned up after the call); must be non-empty; ≥4 tokens |
-| `mode` | `"structural"` \| `"semantic"` | Search mode; default `structural` (the plugin validates this enum before invocation) |
+| `snippet` | string | Inline code or pattern used as the query (written to a temporary `query.txt` file, cleaned up after the call); must be non-empty; ≥4 tokens for structural/semantic, ≥1 non-wildcard token for pattern |
+| `mode` | `"structural"` \| `"semantic"` \| `"pattern"` | Search mode; default `structural` (the plugin validates this enum before invocation). Pattern mode returns `captures`, `pattern_tokens`, `line`, `matched_tokens`, and `explanation` |
 | `refresh` | boolean | Force full rebuild before search; alias of `full` |
 | `full` | boolean | Force full index rebuild instead of reusing unchanged files; same effect as `refresh` |
 | `incremental` | boolean | Force metadata diff (size/mtime_ns/ctime_ns/language) even when directory metadata matches, reusing unchanged fingerprints; conflicts with `trust_index` |
@@ -635,6 +693,7 @@ The single-file global install at `~/.config/opencode/plugins/gprobe.ts` was ori
 ### When the agent should use it
 
 - Use `gprobe_search` in `structural` mode when you have a function or code block and want to find exact, renamed, or near-duplicate implementations, including across languages by token shape.
+- Use `gprobe_search` in `pattern` mode when you know the token shape or a relation but not a full example — recursive self-calls, repeated identifiers (`$fn ( $x , $x )`), required control-flow tokens with `...` gaps, or cross-language shapes. Remember it is a token-shape pattern, not an AST grammar, and it scans indexed files live.
 - Use `gprobe_search` in `semantic` mode when you want deterministic lexical/canonical-term similarity (for example renamed concepts with shared words/synonyms), accepting that it is not neural semantic understanding.
 - Use normal `grep`/regex for short phrases, exact identifiers, logs, and error messages; use longer queries/`min_score`/`min_shape` to reduce short-query false positives.
 
@@ -653,7 +712,7 @@ goose build gprobe.goose
 python3 tests/run_tests.py
 ```
 
-The suite has **32 tests** and compares output with `tests/ref_impl.py`, an independent brute-force Python implementation of the query semantics (including language-aware lexer rules, interpreter-basename shebangs, shell `#` word rules, adaptive partial floor, and deterministic semantic search with score snapping).
+The suite has **37 tests** and compares output with `tests/ref_impl.py`, an independent brute-force Python implementation of the query semantics (including language-aware lexer rules, interpreter-basename shebangs, shell `#` word rules, adaptive partial floor, deterministic semantic search with score snapping, and relational pattern compilation/matching).
 
 Coverage includes:
 
@@ -670,6 +729,7 @@ Coverage includes:
 - same-size + same-mtime in-place edit detected via `ctime_ns` by `index`/`--incremental`; default snapshot remains loaded without metadata diff
 - language-aware lexing: Python `#`, triple strings/docstrings, `//` floor division, strict interpreter-basename shebang detection; C preprocessor `#include`/`#define`, C++ detection; Go raw backtick strings, TS/JS template literals; shell `#` rules (`${#var}`, `foo#bar`) plus YAML/TOML/Ruby `#` comments and unknown fallback
 - short snippets 4–14 tokens indexed/found exactly, zero-fingerprint fallback, adaptive partial floor (`ceil(0.65q)`), short `.txt` plugin-like snippets
+- pattern mode: relational recursion with scope-aware gaps rejecting non-recursive/cross-function decoys; cross-language loops and shape rules (keywords/NUM/STR/literal identifiers); repeated `$name` equality with backtracking; failed-state memo regression for repeated wildcard gaps; `...` normalization; captures and compactness score; one-token and `$_` any-token patterns; `pattern_empty`/`pattern_too_complex`; live scan with `--trust` and `--incremental`; comments/strings ignored; independent reference agreement; plugin contract
 - semantic mode reference agreement, renamed/cross-language concept retrieval, short semantic snippet, deterministic ordering, normalization/shared-term checks, exact `score=1.0` accepted at `--min-score 1.0`, validation/errors
 - corrupt cache recovery: 2-node posting cycles, orphan postings, duplicate keys, empty-slot key pollution, invalid token/fingerprint/size/language fields, duplicate paths, old magic, and truncation boundaries all rebuild cleanly under `--trust` without hanging
 - duplicate occurrences and first-occurrence line numbers
@@ -685,7 +745,7 @@ The permission-denied test requires `setpriv` and a readable copy of the binary;
 
 Precomputed results are in `bench/results/` and summarized by `python3 bench/summarize.py`.
 
-**Provenance caveat:** the benchmark captures below are from the earlier 2026-12-22 `GPIDX001` build, before incremental metadata, language-aware lexing, short-snippet support, and semantic mode were added. They are retained as a historical baseline and were **not re-run** for this revision; the current build's performance was not re-measured here. The current build's index format (`GPIDX003`) is larger per directory/file record because it stores mtime_ns + ctime_ns metadata and all per-file fingerprints.
+**Provenance caveat:** the benchmark captures below are from the earlier 2026-12-22 `GPIDX001` build, before incremental metadata, language-aware lexing, short-snippet support, pattern mode, and semantic mode were added. They are retained as a historical baseline and were **not re-run** for this revision; the current build's performance was not re-measured here. The current build's index format (`GPIDX003`) is larger per directory/file record because it stores mtime_ns + ctime_ns metadata and all per-file fingerprints.
 
 ### Fixture
 
@@ -759,6 +819,7 @@ The loader bounds-checks every length/offset, requires the root string to match 
 ## Limitations
 
 - **Heuristic lexer, not a parser** — comments and strings follow the extension/shebang-selected rules above, not language grammars. `#` is a comment in Python/YAML/TOML/Ruby and unknown fallback; in shell it starts a comment only at start or after whitespace/operator (so `${#var}` and `foo#bar` are preserved); it is tokenized in C/C++/Java/TS/JS/Rust/Go. Shebang detection matches interpreter token basenames (with `env` option skipping), not arbitrary substrings. Regex literals, JS template interpolation, Python string prefixes, Java text blocks, and Rust raw strings are not parsed as such. Cross-language matches mean token-shape similarity, not semantic equivalence.
+- **Pattern mode is heuristic token matching, not AST matching** — keywords match their exact keyword code, so `function` does not match `def`; identifiers/strings/numbers/punctuation follow the heuristic lexer above; gaps are scope-aware over delimiter depth only (`()`, `[]`, `{}`), so unbalanced delimiters or non-delimiter scopes can produce false positives/negatives; matching is leftmost/non-greedy and reports at most one match per file; it scans every indexed file live (cost grows with indexed file bytes) and uses backtracking over gaps/metavariables with failed-state memoization; repeated wildcard gaps over repeated tokens collapse, but very large files or pathological patterns can still be slower than indexed modes. `--min-shape`/`--min-score` are ignored.
 - **Semantic mode is deterministic lexical similarity, not neural embeddings** — no trained model/vectors/IDF/stemming beyond a fixed 17-concept synonym table; ASCII identifier/keyword terms only; common keywords and shared synonyms can cause false positives; it scans every indexed file on every query; `--min-score` default 0.15 is permissive; queries without identifier/keyword terms return no matches. Raw cosine scores above `0.999999999` are snapped to `1.0` so identical vectors pass `--min-score 1.0` and scores never exceed 1.0.
 - **Minimum query size** — queries need at least **4 tokens**; 2–3 token queries return `query_too_short` (`query needs at least 4 tokens`). Files under 4 tokens are skipped. Partial matches need at least 14 contiguous normalized tokens for `qlen >= 14`, or `ceil(0.65 * qlen)` for short queries `< 14` (at least 3 at the 4-token floor), plus `shape >= --min-shape`.
 - **Short-query false positives and cost** — queries under 14 tokens produce zero fingerprints, triggering full-scan verification of every indexed file; tiny shapes like `ID = ID ;` can match many files. A 4-token demo query matched all 5 demo files before `--top`. Use longer snippets, stricter `--min-shape`, or inspect `matched_tokens`/`score`.
@@ -783,7 +844,9 @@ Clone detection and code-clone search are established research areas. In particu
 - Structural search tools include ast-grep, Comby, Semgrep, and Zoekt.
 - Deterministic lexical similarity (bag-of-words/TF cosine, identifier splitting, synonym folding) is also well-established; `gprobe`'s semantic mode explicitly does not claim neural embeddings or model training.
 
-A non-exhaustive public search on 2026-12-22 (GitHub repository search, Sourcegraph global code search, npm, crates.io) did not find this exact package — the Goose implementation, `gprobe.result.v1` contract, and OpenCode V2 `gprobe_search` integration. That check searched the then-current `GPIDX001` magic; it was not re-run for later `GPIDX002`/`GPIDX003` revisions or the new semantic mode. The general capability has prior art, and the name `gprobe` is used by unrelated projects. The defensible contribution is the **combination and embedding**: a language-aware heuristic, self-contained Goose binary with a custom compact rare-fingerprint index, incremental metadata reuse, deterministic lexical-semantic mode, and a typed OpenCode tool. This is not a claim of being first or unique in the world. Details are in [`docs/REPORT.md`](docs/REPORT.md#21b-public-uniqueness-check-2026-12-22).
+A non-exhaustive public search on 2026-12-22 (GitHub repository search, Sourcegraph global code search, npm, crates.io) did not find this exact package — the Goose implementation, `gprobe.result.v1` contract, and OpenCode V2 `gprobe_search` integration. That check searched the then-current `GPIDX001` magic; it was not re-run for later `GPIDX002`/`GPIDX003` revisions, the semantic mode, or the new relational pattern mode. Pattern matching with metavariables is established prior art (ast-grep, Comby); `gprobe`'s pattern mode is a token-shape/language-agnostic variant inside its heuristic-lexer structural retrieval tool, not an AST matcher. The general capability has prior art, and the name `gprobe` is used by unrelated projects.
+
+**What “unique” means here:** unique means the **exact public combination/implementation and interface** described in this repository — the Goose binary, `gprobe.result.v1` contract, validated `GPIDX003` rare-fingerprint index with incremental metadata reuse, heuristic lexer, relational token-shape pattern mode, deterministic lexical-semantic mode, and typed OpenCode V2 `gprobe_search` integration — was not found in the public sources checked. It does **not** mean the name, individual algorithms, clone search, pattern matching, or lexical similarity are unique or first-ever, and it is not a universal negative ("nobody ever built this"). Details are in [`docs/REPORT.md`](docs/REPORT.md#21b-public-uniqueness-check-2026-12-22).
 
 ---
 
@@ -802,8 +865,8 @@ A non-exhaustive public search on 2026-12-22 (GitHub repository search, Sourcegr
 ├── opencode-plugin/
 │   └── index.ts              # OpenCode V2 typed `gprobe_search` tool
 ├── tests/
-│   ├── run_tests.py          # 32 correctness tests
-│   └── ref_impl.py           # Independent brute-force structural + semantic reference
+│   ├── run_tests.py          # 37 correctness tests
+│   └── ref_impl.py           # Independent brute-force structural + pattern + semantic reference
 ├── bench/
 │   ├── gen_fixture.py        # Synthetic 30k-file corpus generator
 │   ├── query.ts              # Exact query example

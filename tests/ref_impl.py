@@ -449,3 +449,169 @@ def semantic_search(root, query_path, min_score=MIN_SCORE):
         })
     out.sort(key=lambda m: (-m["score"], -m["dot"], m["path"]))
     return out
+
+
+# --- relational token-shape pattern reference --------------------------------
+
+def compile_pattern(data, lang=LANG_UNKNOWN):
+    """Mirror gprobe compile_pattern; returns plan dict or string error."""
+    toks = tokenize(data, lang)
+    if toks is None:
+        return "too_large"
+    elems = []
+    var_names = []
+    i = 0
+    while i < len(toks):
+        code, raw = toks[i]
+        if (raw == b"." and i + 2 < len(toks) and
+                toks[i + 1][1] == b"." and toks[i + 2][1] == b"."):
+            elems.append({"kind": "wild"})
+            i += 3
+            continue
+        if len(raw) > 1 and raw[:1] == b"$":
+            if raw == b"$_":
+                elems.append({"kind": "any"})
+                i += 1
+                continue
+            name = raw[1:]
+            if name not in var_names:
+                if len(var_names) >= 64:
+                    return "too_many_vars"
+                var_names.append(name)
+            elems.append({"kind": "bind", "var": var_names.index(name)})
+            i += 1
+            continue
+        elems.append({"kind": "lit", "code": code, "raw": raw})
+        i += 1
+    seg_off, seg_len = [], []
+    i = 0
+    while i < len(elems) and elems[i]["kind"] == "wild":
+        i += 1
+    saw_wild = False
+    wildcards = 0
+    while i < len(elems):
+        if elems[i]["kind"] == "wild":
+            saw_wild = True
+            i += 1
+            continue
+        if saw_wild:
+            if seg_off:
+                wildcards += 1
+            saw_wild = False
+        start = i
+        while i < len(elems) and elems[i]["kind"] != "wild":
+            i += 1
+        seg_off.append(start)
+        seg_len.append(i - start)
+    if not seg_off:
+        return "empty"
+    if wildcards > 32:
+        return "too_many_wildcards"
+    return {
+        "elems": elems, "seg_off": seg_off, "seg_len": seg_len,
+        "var_names": var_names, "nonwild": sum(seg_len), "wildcards": wildcards,
+    }
+
+
+def _depth_delta(code):
+    if code in (512 + 40, 512 + 91, 512 + 123):
+        return 1
+    if code in (512 + 41, 512 + 93, 512 + 125):
+        return -1
+    return 0
+
+
+def _pat_elem_match(e, ctoks, ci, bindings, new_ids):
+    code, raw = ctoks[ci]
+    if e["kind"] == "any":
+        return True
+    if e["kind"] == "bind":
+        if code != 1:
+            return False
+        vid = e["var"]
+        if vid in bindings:
+            return bindings[vid] == raw
+        bindings[vid] = raw
+        new_ids.append(vid)
+        return True
+    if e["code"] == 1:
+        return code == 1 and raw == e["raw"]
+    return code == e["code"]
+
+
+def _pat_segment_match(plan, seg_i, start, ctoks, bindings, new_ids):
+    eo, el = plan["seg_off"][seg_i], plan["seg_len"][seg_i]
+    if start < 0 or start + el > len(ctoks):
+        return False
+    for k in range(el):
+        if not _pat_elem_match(plan["elems"][eo + k], ctoks, start + k,
+                               bindings, new_ids):
+            for vid in new_ids:
+                bindings.pop(vid, None)
+            return False
+    return True
+
+
+def pattern_search(root, query_path):
+    qdata = open(query_path, "rb").read()
+    qlang = detect_language(query_path)
+    if qlang == LANG_UNKNOWN:
+        qlang = detect_shebang_language(qdata)
+    plan = compile_pattern(qdata, qlang)
+    if isinstance(plan, str):
+        return None
+    nseg = len(plan["seg_off"])
+    suffix_min = [0] * nseg
+    acc = 0
+    for si in range(nseg - 1, -1, -1):
+        acc += plan["seg_len"][si]
+        suffix_min[si] = acc
+
+    def find_from(seg_i, frm, ctoks, pref, bindings):
+        seg_len = plan["seg_len"][seg_i]
+        max_start = len(ctoks) - suffix_min[seg_i]
+        if max_start < frm:
+            return None
+        base = pref[frm]
+        for start in range(frm, max_start + 1):
+            if seg_i > 0 and pref[start] < base:
+                break
+            new_ids = []
+            if _pat_segment_match(plan, seg_i, start, ctoks, bindings, new_ids):
+                nxt = start + seg_len
+                if seg_i + 1 >= nseg:
+                    return (start, nxt)
+                got = find_from(seg_i + 1, nxt, ctoks, pref, bindings)
+                if got is not None:
+                    return (start, got[1]) if seg_i == 0 else got
+                for vid in new_ids:
+                    bindings.pop(vid, None)
+        return None
+
+    out = []
+    for p, data, lang in iter_indexable_files(root):
+        ctoks = tokenize(data, lang)
+        if ctoks is None or len(ctoks) < MIN_FILE_TOKENS:
+            continue
+        if len(ctoks) < plan["nonwild"]:
+            continue
+        pref = [0]
+        for code, _ in ctoks:
+            pref.append(pref[-1] + _depth_delta(code))
+        bindings = {}
+        got = find_from(0, 0, ctoks, pref, bindings)
+        if got is None:
+            continue
+        start, end = got
+        span = end - start
+        rel = os.path.relpath(p, root).replace(os.sep, "/")
+        out.append({
+            "path": rel,
+            "run": span,
+            "score": plan["nonwild"] / span,
+            "captures": {plan["var_names"][vid].decode("ascii", "ignore"):
+                         raw.decode("ascii", "ignore")
+                         for vid, raw in bindings.items()},
+        })
+    out.sort(key=lambda m: (-m["score"], m["run"], m["path"]))
+    return out

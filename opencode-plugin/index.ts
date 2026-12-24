@@ -15,8 +15,8 @@ import { join, resolve, isAbsolute } from "node:path"
 
 interface GprobeMatch {
   path: string
-  mode?: "structural" | "semantic"
-  kind: "exact" | "renamed" | "partial" | "semantic"
+  mode?: "structural" | "semantic" | "pattern"
+  kind: "exact" | "renamed" | "partial" | "semantic" | "pattern"
   language?: string
   score: number
   // structural fields
@@ -25,7 +25,10 @@ interface GprobeMatch {
   line?: number
   matched_tokens?: number
   query_tokens?: number
-  // semantic fields (deterministic lexical-semantic mode)
+  // pattern fields
+  pattern_tokens?: number
+  captures?: Record<string, string>
+  // semantic/pattern explanation
   query_coverage?: number
   shared_terms?: string[]
   shared_count?: number
@@ -35,17 +38,20 @@ interface GprobeMatch {
 interface GprobeResult {
   schema: "gprobe.result.v1"
   ok: boolean
-  mode?: "structural" | "semantic"
+  mode?: "structural" | "semantic" | "pattern"
   error?: { code: string; message: string }
   query?: {
     path: string
-    mode?: "structural" | "semantic"
+    mode?: "structural" | "semantic" | "pattern"
     language?: string
     tokens: number
-    fingerprints: number
+    fingerprints?: number
     terms?: number
     min_shape?: number
     min_score?: number
+    pattern_tokens?: number
+    wildcards?: number
+    variables?: number
   }
   matches?: GprobeMatch[]
   stats?: Record<string, unknown>
@@ -55,7 +61,7 @@ interface SearchInput {
   root?: string
   query_path?: string
   snippet?: string
-  mode?: "structural" | "semantic"
+  mode?: "structural" | "semantic" | "pattern"
   refresh?: boolean
   full?: boolean
   incremental?: boolean
@@ -116,22 +122,30 @@ export default Plugin.define({
     await ctx.tool.transform((editor) => {
       editor.namespace({
         name: "gprobe",
-        description: "Query-by-example structural clone search powered by the Goose binary gprobe",
+        description: "Structural retrieval engine powered by the Goose binary gprobe: clone search, relational shape patterns, and deterministic lexical-semantic search",
       })
       editor.add({
         name: "search",
         description:
-          "Search a code tree by example for structural clones or lexically-semantic matches. " +
+          "Search a code tree by example, by structural pattern, or by lexical semantics. " +
           "Default mode=structural finds exact copies, identifier-renamed copies, and close partial " +
           "token-shape clones ranked by shape and literal-token similarity. mode=semantic uses " +
           "deterministic canonical-term cosine similarity (camelCase/snake_case word splitting plus " +
           "a small static synonym table; NOT neural embeddings) and scans every indexed file, " +
-          "returning score, shared_terms and an explanation. Use this tool when you have a function, " +
-          "block, or short snippet (>=4 tokens) and want near-duplicates or renamed implementations; " +
-          "use native grep for exact text/regex queries. Returns typed JSON (schema gprobe.result.v1) " +
-          "with mode, per-match scores/metadata, and index/verification stats. The index persists in " +
-          "~/.cache/gprobe and updates incrementally by default when directory metadata changes; " +
-          "incremental=true performs a metadata diff (size/mtime_ns/ctime_ns/language) even without directory changes, " +
+          "returning score, shared_terms and an explanation. mode=pattern retrieves code matching " +
+          "a language-agnostic token-shape pattern without an example clone or AST grammar: " +
+          "keywords match their own keyword code, punctuation matches bytes, numbers/strings match " +
+          "NUM/STR shape, literal identifiers match raw bytes, $name binds one identifier token (repeated names must match the same raw " +
+          "bytes), $_ matches one arbitrary token, and ... matches a scope-aware gap of zero or more " +
+          "tokens that cannot close a delimiter open at the gap start. Example recursive-function " +
+          "pattern: function $fn ( ... ) { ... $fn ( ... ) ... }. Pattern results scan every indexed " +
+          "file and return line, matched_tokens, compactness score, captures and an explanation. " +
+          "Use structural/semantic when you have an example snippet (>=4 tokens); use pattern when " +
+          "you know the desired token shape or relational structure; use native grep for exact " +
+          "text/regex queries. Returns typed JSON (schema gprobe.result.v1) with mode, per-match " +
+          "scores/metadata, and index/verification stats. The index persists in ~/.cache/gprobe and " +
+          "updates incrementally by default when directory metadata changes; incremental=true " +
+          "performs a metadata diff (size/mtime_ns/ctime_ns/language) even without directory changes, " +
           "full=true/refresh=true forces a full rebuild, and trust_index=true skips validation for " +
           "the fastest snapshot query.",
         input: {
@@ -150,13 +164,13 @@ export default Plugin.define({
             snippet: {
               type: "string",
               description:
-                "Inline code snippet to use as the query block instead of query_path (written to a temporary file; >=4 tokens).",
+                "Inline code snippet or pattern to use as the query instead of query_path (written to a temporary file; >=4 tokens for structural/semantic, >=1 non-wildcard token for pattern).",
             },
             mode: {
               type: "string",
-              enum: ["structural", "semantic"],
+              enum: ["structural", "semantic", "pattern"],
               description:
-                "Search mode: structural (default; token-shape fingerprints) or semantic (deterministic lexical-semantic canonical-term cosine over indexed files, not neural embeddings).",
+                "Search mode: structural (default; token-shape clone fingerprints), semantic (deterministic lexical-semantic canonical-term cosine over indexed files, not neural embeddings), or pattern (relational token-shape pattern with $name captures, $_ any-token and ... scope-aware gaps).",
             },
             refresh: {
               type: "boolean",
@@ -189,14 +203,14 @@ export default Plugin.define({
               minimum: 0,
               maximum: 1,
               description:
-                "Structural mode only: minimum fraction of query tokens that the best contiguous structural match must cover (default 0.65).",
+                "Structural mode only: minimum fraction of query tokens that the best contiguous structural match must cover (default 0.65). Ignored in pattern and semantic modes.",
             },
             min_score: {
               type: "number",
               minimum: 0,
               maximum: 1,
               description:
-                "Semantic mode only: minimum cosine similarity score for a match (default 0.15).",
+                "Semantic mode only: minimum cosine similarity score for a match (default 0.15). Ignored in structural and pattern modes.",
             },
           },
           additionalProperties: false,
@@ -221,8 +235,9 @@ export default Plugin.define({
           if (input.query_path && input.snippet) {
             return fail("ambiguous_query", "Provide only one of query_path or snippet.")
           }
-          if (input.mode !== undefined && input.mode !== "structural" && input.mode !== "semantic") {
-            return fail("invalid_mode", "mode must be structural or semantic.")
+          if (input.mode !== undefined && input.mode !== "structural" &&
+              input.mode !== "semantic" && input.mode !== "pattern") {
+            return fail("invalid_mode", "mode must be structural, semantic, or pattern.")
           }
           if (input.incremental && input.trust_index) {
             return fail("invalid_options", "incremental and trust_index cannot be combined.")

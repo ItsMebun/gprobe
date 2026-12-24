@@ -1916,6 +1916,448 @@ fn run_semantic(ld: Loaded&, root: const u8[:],
 }
 
 // ---------------------------------------------------------------------------
+// relational shape pattern mode
+//
+// Query files are compiled into token-shape pattern elements.  Literal
+// keywords/punctuation match by shape, numbers/strings match by shape,
+// literal identifiers match raw bytes, `$name` binds one identifier token
+// (repeated names must match the same raw bytes), `$_` matches one arbitrary
+// token, and `...` matches any gap of zero or more tokens.  Matching is a
+// deterministic token-level search over every indexed file; no AST grammar
+// is required, so the same pattern vocabulary works across languages.
+// ---------------------------------------------------------------------------
+
+struct PatElem {
+    kind: i32,
+    code: u32,
+    off: i64,
+    len: i64,
+    var_id: i32,
+}
+
+root struct PatPlan {
+    elems: PatElem[>..] = [],
+    seg_off: i64[>..] = [],
+    seg_len: i64[>..] = [],
+    var_off: i64[>..] = [],
+    var_len: i64[>..] = [],
+    nonwild: i64 = 0,
+    wildcards: i64 = 0,
+}
+
+struct PatMatch {
+    fid: i32,
+    line: i32,
+    run: i32,
+    ptokens: i32,
+    poff: i64,
+    plen: i64,
+    cap_base: i32,
+    score: f64,
+}
+
+root struct PatOut {
+    matches: PatMatch[>..] = [],
+    m_rel: u8[>..] = [],
+    cap_off: i64[>..] = [],
+    cap_len: i64[>..] = [],
+    cap_arena: u8[>..] = [],
+}
+
+// Failed-state memo for the pattern matcher.  Key = (segment index, minimum
+// start, bound variable value classes).  Without this, a pattern with several
+// wildcard gaps over repeated tokens can backtrack combinatorially.
+root struct PatMemo {
+    cap: i64 = 0,
+    nvars: i64 = 0,
+    head: i32[>..] = [],
+    next: i32[>..] = [],
+    mseg: i32[>..] = [],
+    mfrom: i32[>..] = [],
+    binds: i32[>..] = [],
+}
+
+fn byte_eq(a: const u8[:], aoff: i64, alen: i64,
+           b: const u8[:], boff: i64, blen: i64) -> bool {
+    if alen != blen { return false; }
+    var i: i64 = 0;
+    while i < alen {
+        if a[aoff + i] != b[boff + i] { return false; }
+        i++;
+    }
+    return true;
+}
+
+fn compile_pattern(plan: PatPlan&, qtext: const u8[:], qnorm: const u32[:],
+                   qroff: const i32[:], qrlen: const i32[:]) -> i32 {
+    var ti: i64 = 0;
+    while ti < qnorm.len {
+        let off = qroff[ti] as i64;
+        let len = qrlen[ti] as i64;
+        if len == 1 && qtext[off] == '.' && ti + 2 < qnorm.len &&
+           qrlen[ti + 1] == 1 && qtext[qroff[ti + 1] as i64] == '.' &&
+           qrlen[ti + 2] == 1 && qtext[qroff[ti + 2] as i64] == '.' {
+            plan.elems.push(PatElem { kind: 1, code: 0, off: 0, len: 0, var_id: -1 });
+            ti += 3;
+            continue;
+        }
+        if len > 1 && qtext[off] == '$' {
+            if len == 2 && qtext[off + 1] == '_' {
+                plan.elems.push(PatElem { kind: 3, code: 0, off: off, len: len, var_id: -1 });
+                ti += 1;
+                continue;
+            }
+            let noff = off + 1;
+            let nlen = len - 1;
+            var vid: i32 = -1;
+            for vi in 0..plan.var_off.len {
+                if byte_eq(qtext, plan.var_off[vi], plan.var_len[vi], qtext, noff, nlen) {
+                    vid = vi as i32;
+                    break;
+                }
+            }
+            if vid < 0 {
+                if plan.var_off.len >= 64 { return 2; }
+                vid = plan.var_off.len as i32;
+                plan.var_off.push(noff);
+                plan.var_len.push(nlen);
+            }
+            plan.elems.push(PatElem { kind: 2, code: 0, off: noff, len: nlen, var_id: vid });
+            ti += 1;
+            continue;
+        }
+        plan.elems.push(PatElem { kind: 0, code: qnorm[ti], off: off, len: len, var_id: -1 });
+        ti += 1;
+    }
+
+    // Build maximal contiguous token runs (segments).  Leading/trailing `...`
+    // are redundant because matches may start/end anywhere; consecutive
+    // wildcards collapse into one gap.
+    var i: i64 = 0;
+    while i < plan.elems.len && plan.elems[i].kind == 1 { i++; }
+    var saw_wild = false;
+    while i < plan.elems.len {
+        let e = plan.elems[i];
+        if e.kind == 1 {
+            saw_wild = true;
+            i++;
+            continue;
+        }
+        if saw_wild {
+            if plan.seg_off.len > 0 { plan.wildcards += 1; }
+            saw_wild = false;
+        }
+        let start = i;
+        while i < plan.elems.len {
+            let x = plan.elems[i];
+            if x.kind == 1 { break; }
+            i++;
+        }
+        plan.seg_off.push(start);
+        plan.seg_len.push(i - start);
+        plan.nonwild += i - start;
+    }
+    if plan.seg_off.len == 0 { return 1; }
+    if plan.wildcards > 32 { return 3; }
+    return 0;
+}
+
+fn depth_delta(code: u32) -> i64 {
+    if code == 512 + 40 || code == 512 + 91 || code == 512 + 123 { return 1; }
+    if code == 512 + 41 || code == 512 + 93 || code == 512 + 125 { return -1; }
+    return 0;
+}
+
+fn pat_memo_init(m: PatMemo&, nvars: i64, ntokens: i64) {
+    m.nvars = nvars;
+    var cap: i64 = 256;
+    let want = ntokens * 2;
+    while cap < want && cap < 65536 { cap = cap * 2; }
+    m.cap = cap;
+    for i in 0..cap { m.head.push(-1); }
+}
+
+fn pat_memo_hash(seg_i: i64, from: i64, b_cls: const i32[:], nvars: i64) -> u64 {
+    var h: u64 = mix64((seg_i as u64) * 0x9E3779B97F4A7C15 + (from as u64));
+    for vi in 0..nvars {
+        let v = (b_cls[vi] as i64 + 1) as u64;
+        h = mix64(h ^ (v * 0xBF58476D1CE4E5B9 + (vi as u64)));
+    }
+    return h;
+}
+
+fn pat_memo_has(m: PatMemo&, seg_i: i64, from: i64,
+                b_cls: const i32[:], nvars: i64) -> bool {
+    if m.cap <= 0 { return false; }
+    let h = pat_memo_hash(seg_i, from, b_cls, nvars);
+    var e = m.head[(h & ((m.cap - 1) as u64)) as i64];
+    while e >= 0 {
+        let ei = e as i64;
+        if (m.mseg[ei] as i64) == seg_i && (m.mfrom[ei] as i64) == from {
+            var same = true;
+            let base = ei * nvars;
+            for vi in 0..nvars {
+                if m.binds[base + vi] != b_cls[vi] {
+                    same = false;
+                    break;
+                }
+            }
+            if same { return true; }
+        }
+        e = m.next[ei];
+    }
+    return false;
+}
+
+fn pat_memo_add(m: PatMemo&, seg_i: i64, from: i64,
+                b_cls: const i32[:], nvars: i64) {
+    if m.cap <= 0 || m.mseg.len >= 131072 { return; }
+    let h = pat_memo_hash(seg_i, from, b_cls, nvars);
+    let bi = (h & ((m.cap - 1) as u64)) as i64;
+    let idx = m.mseg.len as i32;
+    m.mseg.push(seg_i as i32);
+    m.mfrom.push(from as i32);
+    for vi in 0..nvars { m.binds.push(b_cls[vi]); }
+    m.next.push(m.head[bi]);
+    m.head[bi] = idx;
+}
+
+fn pat_elem_matches(e: PatElem, qtext: const u8[:], ctext: const u8[:],
+                    cnorm: const u32[:], croff: const i32[:], crlen: const i32[:],
+                    ci: i64, id_class: const i32[:],
+                    b_off: i64[>..]&, b_len: i64[>..]&,
+                    b_cls: i32[>..]&, new_ids: i32[64]&, nnew: i64&) -> bool {
+    if e.kind == 3 { return true; }
+    let ccode = cnorm[ci];
+    if e.kind == 2 {
+        if ccode != 1 { return false; }
+        let vid = e.var_id as i64;
+        let co = croff[ci] as i64;
+        let cl = crlen[ci] as i64;
+        let cid = id_class[ci];
+        if cid < 0 { return false; }
+        let ckey = cid + 1;
+        if b_cls[vid] != 0 {
+            return b_cls[vid] == ckey;
+        }
+        b_cls[vid] = ckey;
+        b_off[vid] = co;
+        b_len[vid] = cl;
+        if nnew < 64 {
+            new_ids[nnew] = e.var_id;
+            nnew += 1;
+        }
+        return true;
+    }
+    if e.code == 1 {
+        if ccode != 1 { return false; }
+        return byte_eq(qtext, e.off, e.len, ctext, croff[ci] as i64, crlen[ci] as i64);
+    }
+    return ccode == e.code;
+}
+
+fn pat_segment_at(plan: PatPlan&, seg_i: i64, start: i64,
+                  qtext: const u8[:], ctext: const u8[:],
+                  cnorm: const u32[:], croff: const i32[:], crlen: const i32[:],
+                  id_class: const i32[:],
+                  b_off: i64[>..]&, b_len: i64[>..]&, b_cls: i32[>..]&,
+                  new_ids: i32[64]&, nnew: i64&) -> bool {
+    let eo = plan.seg_off[seg_i];
+    let el = plan.seg_len[seg_i];
+    if start < 0 || start + el > cnorm.len { return false; }
+    for k in 0..el {
+        let e = plan.elems[eo + k];
+        if !pat_elem_matches(e, qtext, ctext, cnorm, croff, crlen, start + k,
+                             id_class, b_off, b_len, b_cls, new_ids, nnew) {
+            var r: i64 = 0;
+            while r < nnew {
+                b_cls[new_ids[r] as i64] = 0;
+                r++;
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+recursive fn pat_try_from(plan: PatPlan&, seg_i: i64, from: i64,
+                          suffix_min: const i64[:],
+                          qtext: const u8[:], ctext: const u8[:],
+                          cnorm: const u32[:], croff: const i32[:], crlen: const i32[:],
+                          pref: const i64[:], id_class: const i32[:],
+                          b_off: i64[>..]&, b_len: i64[>..]&, b_cls: i32[>..]&,
+                          memo: PatMemo&, nvars: i64,
+                          out_start: i64&, out_end: i64&) -> bool {
+    let nseg = plan.seg_off.len;
+    let seg_len = plan.seg_len[seg_i];
+    let max_start = cnorm.len - suffix_min[seg_i];
+    if max_start < from { return false; }
+    if pat_memo_has(memo, seg_i, from, b_cls, nvars) { return false; }
+    var new_ids: i32[64] = [0; 64];
+    let base = pref[from];
+    var start = from;
+    while start <= max_start {
+        // For gaps after the first run, `...` is scope-aware: it cannot
+        // consume a token that drops delimiter depth below the depth at the
+        // start of the gap.  A closing delimiter can still be matched by the
+        // next pattern segment at `start`.
+        if seg_i > 0 && pref[start] < base { break; }
+        var nnew: i64 = 0;
+        if pat_segment_at(plan, seg_i, start, qtext, ctext, cnorm, croff, crlen,
+                          id_class, b_off, b_len, b_cls, new_ids, nnew) {
+            let next = start + seg_len;
+            if seg_i + 1 >= nseg {
+                if seg_i == 0 { out_start = start; }
+                out_end = next;
+                return true;
+            }
+            if pat_try_from(plan, seg_i + 1, next, suffix_min, qtext, ctext,
+                            cnorm, croff, crlen, pref, id_class,
+                            b_off, b_len, b_cls, memo, nvars,
+                            out_start, out_end) {
+                if seg_i == 0 { out_start = start; }
+                return true;
+            }
+            var r: i64 = 0;
+            while r < nnew {
+                b_cls[new_ids[r] as i64] = 0;
+                r++;
+            }
+        }
+        start++;
+    }
+    pat_memo_add(memo, seg_i, from, b_cls, nvars);
+    return false;
+}
+
+fn run_pattern(ld: Loaded&, root: const u8[:],
+               kw: dictionary<const u8[:], u32>&, plan: PatPlan&,
+               qtext: const u8[:], pat: PatOut&, scanned_out: i64&) {
+    var suffix_min: i64[>..] = [];
+    for i in 0..plan.seg_off.len { suffix_min.push(0); }
+    var acc: i64 = 0;
+    var si = plan.seg_off.len;
+    while si > 0 {
+        si--;
+        acc += plan.seg_len[si];
+        suffix_min[si] = acc;
+    }
+    let nvars = plan.var_off.len;
+    var scanned: i64 = 0;
+    for fid in 0..ld.n_files {
+        if (ld.file_tokens[fid] as i64) < plan.nonwild { continue; }
+        let dir_id = ld.file_dir[fid] as i64;
+        let ro = ld.dir_off[dir_id];
+        let rl = ld.dir_len[dir_id];
+        let no = ld.file_noff[fid];
+        let nl = ld.file_nlen[fid];
+        var path: u8[>..] = [];
+        path.append(root);
+        if rl > 0 {
+            path.push('/');
+            path.append(ld.relbuf[ro..ro + rl]);
+        }
+        path.push('/');
+        path.append(ld.file_name[no..no + nl]);
+        var text: u8[>..] = [];
+        if !read_file(path, text) { continue; }
+        if text.len == 0 || text.len > MAX_FILE_BYTES { continue; }
+        if binary_like(text) { continue; }
+        let lang = ld.file_lang[fid];
+        var cnorm: u32[>..] = [];
+        var croff: i32[>..] = [];
+        var crlen: i32[>..] = [];
+        let cnt = tokenize(text, lang, kw, cnorm, croff, crlen, MAX_FILE_TOKENS);
+        if cnt < 0 || cnorm.len == 0 { continue; }
+        scanned += 1;
+        if (cnorm.len as i64) < plan.nonwild { continue; }
+
+        var pref: i64[>..] = [];
+        pref.push(0);
+        for ci in 0..cnorm.len {
+            pref.push(pref[ci] + depth_delta(cnorm[ci]));
+        }
+        // Canonical exact equality classes for ID tokens.  Hash collisions are
+        // resolved with byte comparison against the chain representative.
+        var id_class: i32[>..] = [];
+        for ci in 0..cnorm.len { id_class.push(-1); }
+        var cls_head = dictionary<u64, i32> {};
+        var cls_pos: i32[>..] = [];
+        var cls_next: i32[>..] = [];
+        for ci in 0..cnorm.len {
+            if cnorm[ci] != 1 { continue; }
+            let tokoff = croff[ci] as i64;
+            let toklen = crlen[ci] as i64;
+            let th = fnv64(text[tokoff..tokoff + toklen]);
+            let oh = cls_head.get(th);
+            var old_head: i32 = 0;
+            if oh { old_head = oh; }
+            var cur = old_head;
+            var found: i32 = -1;
+            while cur != 0 {
+                let ki = (cur - 1) as i64;
+                let ppos = cls_pos[ki] as i64;
+                if byte_eq(text, croff[ppos] as i64, crlen[ppos] as i64,
+                           text, tokoff, toklen) {
+                    found = (cur - 1) as i32;
+                    break;
+                }
+                cur = cls_next[ki];
+            }
+            if found < 0 {
+                found = cls_pos.len as i32;
+                cls_pos.push(ci as i32);
+                cls_next.push(old_head);
+                cls_head.insert(th, found + 1);
+            }
+            id_class[ci] = found;
+        }
+        var b_off: i64[>..] = [];
+        var b_len: i64[>..] = [];
+        var b_cls: i32[>..] = [];
+        for vi in 0..nvars {
+            b_off.push(0);
+            b_len.push(0);
+            b_cls.push(0);
+        }
+        var memo = PatMemo { .. };
+        pat_memo_init(memo, nvars, cnorm.len);
+        var out_start: i64 = 0;
+        var out_end: i64 = 0;
+        if !pat_try_from(plan, 0, 0, suffix_min, qtext, text, cnorm, croff, crlen,
+                         pref, id_class, b_off, b_len, b_cls, memo, nvars,
+                         out_start, out_end) {
+            continue;
+        }
+        let span = out_end - out_start;
+        if span <= 0 { continue; }
+        let line = line_of(text, croff[out_start] as i64);
+        let poff = pat.m_rel.len;
+        if rl > 0 {
+            pat.m_rel.append(ld.relbuf[ro..ro + rl]);
+            pat.m_rel.push('/');
+        }
+        pat.m_rel.append(ld.file_name[no..no + nl]);
+        let plen = pat.m_rel.len - poff;
+        let cap_base = pat.cap_off.len as i32;
+        for vi in 0..nvars {
+            let bo = b_off[vi];
+            let bl = b_len[vi];
+            pat.cap_off.push(pat.cap_arena.len);
+            pat.cap_len.push(bl);
+            pat.cap_arena.append(text[bo..bo + bl]);
+        }
+        let score = (plan.nonwild as f64) / (span as f64);
+        pat.matches.push(PatMatch {
+            fid: fid as i32, line: line as i32, run: span as i32,
+            ptokens: plan.nonwild as i32, poff: poff, plen: plen,
+            cap_base: cap_base, score: score,
+        });
+    }
+    scanned_out = scanned;
+}
+
+// ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
 
@@ -1984,7 +2426,7 @@ fn main() {
     if a.len < 2 { emit_error("usage", "usage: gprobe index|query <root> ..."); }
     let cmd = a[1];
     if cmd == "version" {
-        print("gprobe 1.2 (Goose structural clone search + lexical-semantic mode)");
+        print("gprobe 1.3 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode)");
         return;
     }
     if cmd != "index" && cmd != "query" {
@@ -2058,10 +2500,11 @@ fn main() {
             min_score = r;
             i += 2;
         } else if arg == "--mode" && i + 1 < a.len {
-            if a[i + 1] == "structural" || a[i + 1] == "semantic" {
+            if a[i + 1] == "structural" || a[i + 1] == "semantic" ||
+               a[i + 1] == "pattern" {
                 mode_arg = a[i + 1];
             } else {
-                emit_error("usage", "--mode expects structural or semantic");
+                emit_error("usage", "--mode expects structural, semantic, or pattern");
             }
             i += 2;
         } else if arg == "--refresh" {
@@ -2170,12 +2613,26 @@ fn main() {
     var qrlen: i32[>..] = [];
     let qnt = tokenize(qtext, qlang, kw, qnorm, qroff, qrlen, MAX_QUERY_TOKENS);
     if qnt < 0 { emit_error("query_too_large", "query exceeds 4000 tokens"); }
-    if qnt < MIN_QUERY_TOKENS {
+    let pattern = mode_arg == "pattern";
+    if !pattern && qnt < MIN_QUERY_TOKENS {
         emit_error("query_too_short", "query needs at least 4 tokens");
     }
     var qfps: u64[>..] = [];
     fingerprints(qnorm, qfps);
     let semantic = mode_arg == "semantic";
+    var pat_plan = PatPlan { .. };
+    if pattern {
+        let perr = compile_pattern(pat_plan, qtext, qnorm, qroff, qrlen);
+        if perr == 1 {
+            emit_error("pattern_empty", "pattern needs at least one non-wildcard token");
+        }
+        if perr == 2 {
+            emit_error("pattern_too_complex", "pattern supports at most 64 metavariables");
+        }
+        if perr == 3 {
+            emit_error("pattern_too_complex", "pattern supports at most 32 wildcard gaps");
+        }
+    }
 
     // Load any compatible old index, then choose an index action.
     var old_ld = Loaded { .. };
@@ -2232,6 +2689,101 @@ fn main() {
     if !read_file(cache_path, data2) { emit_error("cache_read_failed", "cannot read index cache"); }
     let index_bytes = data2.len;
     if !parse_index(data2, root, ld) { emit_error("cache_corrupt", "index cache failed validation"); }
+
+    if pattern {
+        var pat = PatOut { .. };
+        var scanned: i64 = 0;
+        run_pattern(ld, root, kw, pat_plan, qtext, pat, scanned);
+        sort(pat.matches) { a, b =>
+            if a.score != b.score { a.score > b.score }
+            else if a.run != b.run { a.run < b.run }
+            else { a.fid < b.fid }
+        };
+        let elapsed_ms = ((clock_ns() - t0) as f64) / 1000000.0;
+        var out: u8[>..] = [];
+        var w = json::Writer { out: out, .. };
+        w.write_object() {
+            w.write_key("schema"); w.write_string("gprobe.result.v1");
+            w.write_key("ok"); w.write_bool(true);
+            w.write_key("mode"); w.write_string("pattern");
+            w.write_key("query"); w.write_object() {
+                w.write_key("path"); w.write_string(qpath);
+                w.write_key("mode"); w.write_string("pattern");
+                w.write_key("language"); w.write_string(lang_name(qlang));
+                w.write_key("tokens"); w.write_int(qnt);
+                w.write_key("pattern_tokens"); w.write_int(pat_plan.nonwild);
+                w.write_key("wildcards"); w.write_int(pat_plan.wildcards);
+                w.write_key("variables"); w.write_int(pat_plan.var_off.len);
+            };
+            w.write_key("matches"); w.write_array() {
+                let limit = min(top, pat.matches.len);
+                for mi in 0..limit {
+                    let m = pat.matches[mi];
+                    w.write_object() {
+                        w.write_key("path");
+                        w.write_string(pat.m_rel[m.poff..m.poff + m.plen]);
+                        w.write_key("mode"); w.write_string("pattern");
+                        w.write_key("kind"); w.write_string("pattern");
+                        w.write_key("language");
+                        w.write_string(lang_name(ld.file_lang[m.fid]));
+                        w.write_key("score"); w.write_number(round4(m.score));
+                        w.write_key("line"); w.write_int(m.line);
+                        w.write_key("matched_tokens"); w.write_int(m.run);
+                        w.write_key("pattern_tokens"); w.write_int(m.ptokens);
+                        w.write_key("captures"); w.write_object() {
+                            for vi in 0..pat_plan.var_off.len {
+                                let vo = pat_plan.var_off[vi];
+                                let vl = pat_plan.var_len[vi];
+                                let ci = (m.cap_base as i64) + vi;
+                                let co = pat.cap_off[ci];
+                                let cl = pat.cap_len[ci];
+                                w.write_key(qtext[vo..vo + vl]);
+                                w.write_string(pat.cap_arena[co..co + cl]);
+                            }
+                        };
+                        w.write_key("explanation");
+                        var expl: u8[>..] = [];
+                        expl.append("structural token-shape pattern match");
+                        if pat_plan.var_off.len > 0 {
+                            expl.append("; captures: ");
+                            for vi in 0..pat_plan.var_off.len {
+                                if vi > 0 { expl.append(", "); }
+                                let vo = pat_plan.var_off[vi];
+                                let vl = pat_plan.var_len[vi];
+                                let ci = (m.cap_base as i64) + vi;
+                                let co = pat.cap_off[ci];
+                                let cl = pat.cap_len[ci];
+                                expl.append(qtext[vo..vo + vl]);
+                                expl.append("=");
+                                expl.append(pat.cap_arena[co..co + cl]);
+                            }
+                        }
+                        w.write_string(expl);
+                    };
+                }
+            };
+            w.write_key("stats"); w.write_object() {
+                w.write_key("root"); w.write_string(root);
+                w.write_key("mode"); w.write_string("pattern");
+                w.write_key("index"); w.write_string(status);
+                w.write_key("index_bytes"); w.write_int(index_bytes);
+                w.write_key("files"); w.write_int(ld.n_files);
+                w.write_key("dirs"); w.write_int(ld.dir_mtime.len);
+                w.write_key("reused_files"); w.write_int(st_reused);
+                w.write_key("updated_files"); w.write_int(st_updated);
+                w.write_key("added_files"); w.write_int(st_added);
+                w.write_key("removed_files"); w.write_int(st_removed);
+                w.write_key("renamed_files"); w.write_int(st_renamed);
+                w.write_key("scanned"); w.write_int(scanned);
+                w.write_key("total_matches"); w.write_int(pat.matches.len);
+                w.write_key("returned"); w.write_int(min(top, pat.matches.len));
+                w.write_key("elapsed_ms"); w.write_number(elapsed_ms);
+            };
+        };
+        out.push('\n');
+        write_stdout(out);
+        return;
+    }
 
     if semantic {
         var syn = dictionary<u64, i32> {};
