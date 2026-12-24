@@ -38,6 +38,12 @@ let MIN_FILE_TOKENS = 4;
 let MIN_PARTIAL_TOKENS = 14;
 let INDEX_VERSION = 3;
 let INDEX_MAGIC = "GPIDX003";
+let BLOOM_MAGIC = "GPBLM005";
+let BLOOM_TOKEN_BITS = 4096;
+let BLOOM_WORD_BITS = 4096;
+let BLOOM_TOKEN_BYTES = 512;
+let BLOOM_WORD_BYTES = 512;
+let BLOOM_BYTES = 1024;
 let MIN_SCORE = 0.15;
 let SEM_KEYWORD_WEIGHT = 0.15;
 let SEM_ID_WEIGHT = 1.0;
@@ -308,6 +314,253 @@ fn rd_i64(d: const u8[:], p: i64) -> i64 {
     return rd_u64(d, p) as i64;
 }
 
+// Advisory per-file bloom sidecar (cache_path + ".bloom") used as a sound
+// preflight for live-scanned pattern/semantic queries.  It never replaces
+// correctness: entries are used only when lstat metadata matches the index,
+// otherwise the file is read live as before.  Bytes 0..511 are a 4096-bit
+// two-hash bloom of exact raw tokens (pattern anchors); bytes 512..1023 are a
+// 4096-bit two-hash bloom of canonical identifier/keyword terms (semantic).
+// The raw sidecar is kept in place and indexed by offsets (zero-copy).
+root struct BloomCache {
+    raw: u8[>..] = [],
+    path_off: i64[>..] = [],
+    path_len: i64[>..] = [],
+    b_off: i64[>..] = [],
+    b_size: i64[>..] = [],
+    b_mtime: i64[>..] = [],
+    b_ctime: i64[>..] = [],
+    fullbuf: u8[>..] = [],
+    full_off: i64[>..] = [],
+    full_len: i64[>..] = [],
+    ok: bool = false,
+}
+
+fn bloom_sidecar_path(cache_path: const u8[:]) -> u8[>..] {
+    var p: u8[>..] = [];
+    p.append(cache_path);
+    p.append(".bloom");
+    return p;
+}
+
+fn bloom_h2(h: u64) -> u64 {
+    return mix64(h ^ 0x9E3779B97F4A7C15);
+}
+
+// Two bit positions per key on a 4096-bit region: with ~180 words per file
+// this cuts the per-term false-positive rate from ~4% to under 1%.
+fn bloom_mark(b: u8[1024]&, base: i64, bits: i64, h: u64) {
+    let bit1 = (h & ((bits - 1) as u64)) as i64;
+    let i1 = base + (bit1 >> 3);
+    b[i1] = b[i1] | ((1 << (bit1 & 7)) as u8);
+    let h2 = bloom_h2(h);
+    let bit2 = (h2 & ((bits - 1) as u64)) as i64;
+    let i2 = base + (bit2 >> 3);
+    b[i2] = b[i2] | ((1 << (bit2 & 7)) as u8);
+}
+
+fn bloom_probe(data: const u8[:], base: i64, bits: i64, h: u64) -> bool {
+    let bit1 = (h & ((bits - 1) as u64)) as i64;
+    let i1 = base + (bit1 >> 3);
+    if (data[i1] & ((1 << (bit1 & 7)) as u8)) == 0 { return false; }
+    let h2 = bloom_h2(h);
+    let bit2 = (h2 & ((bits - 1) as u64)) as i64;
+    let i2 = base + (bit2 >> 3);
+    return (data[i2] & ((1 << (bit2 & 7)) as u8)) != 0;
+}
+
+fn bloom_set_token(b: u8[1024]&, h: u64) {
+    bloom_mark(b, 0, BLOOM_TOKEN_BITS, h);
+}
+
+// Words are stored under their canonical term hash (the same mapping as
+// extract_terms via the synonym table), so semantic queries can probe for a
+// handful of canonical query terms instead of the union of all aliases.
+fn bloom_set_word(b: u8[1024]&, syn: dictionary<u64, i32>&,
+                  word: const u8[:]) {
+    if word.len < 2 || word.len > 64 { return; }
+    let wh = fnv64(word);
+    var h = wh;
+    let cid = syn.get(wh);
+    if cid {
+        let cn = syn_name(cid);
+        h = fnv64(cn);
+    }
+    bloom_mark(b, BLOOM_TOKEN_BYTES, BLOOM_WORD_BITS, h);
+}
+
+fn bloom_build_file(text: const u8[:], norm: const u32[:],
+                    roff: const i32[:], rlen: const i32[:],
+                    syn: dictionary<u64, i32>&, b: u8[1024]&) {
+    for ti in 0..norm.len {
+        let off = roff[ti] as i64;
+        let len = rlen[ti] as i64;
+        bloom_set_token(b, fnv64(text[off..off + len]));
+        let code = norm[ti];
+        if !(code == 1 || (code >= 100 && code <= 183)) { continue; }
+        // Mirror extract_terms word splitting so only identifier/keyword
+        // derived canonical terms occupy the semantic bloom region (comments
+        // and string literals cannot contribute to semantic scores).
+        var wb: u8[64] = [0; 64];
+        var wlen: i64 = 0;
+        var k: i64 = 0;
+        while k < len {
+            let c = text[off + k];
+            if !is_ascii_alpha(c) {
+                if wlen > 0 {
+                    bloom_set_word(b, syn, wb[..wlen]);
+                    wlen = 0;
+                }
+                k++;
+                continue;
+            }
+            if wlen > 0 && c >= 'A' && c <= 'Z' {
+                let prev = text[off + k - 1];
+                let prev_lower = (prev >= 'a' && prev <= 'z') ||
+                                 (prev >= '0' && prev <= '9');
+                let prev_upper = prev >= 'A' && prev <= 'Z';
+                var next_lower = false;
+                if k + 1 < len {
+                    let nb = text[off + k + 1];
+                    next_lower = nb >= 'a' && nb <= 'z';
+                }
+                if prev_lower || (prev_upper && next_lower) {
+                    bloom_set_word(b, syn, wb[..wlen]);
+                    wlen = 0;
+                }
+            }
+            if wlen >= 64 {
+                bloom_set_word(b, syn, wb[..wlen]);
+                wlen = 0;
+            }
+            wb[wlen] = lower_byte(c);
+            wlen++;
+            k++;
+        }
+        if wlen > 0 { bloom_set_word(b, syn, wb[..wlen]); }
+    }
+}
+
+fn load_bloom_cache(cache_path: const u8[:], root: const u8[:],
+                    bc: BloomCache&) -> bool {
+    let sp = bloom_sidecar_path(cache_path);
+    if !read_file(sp, bc.raw) { return false; }
+    let n = bc.raw.len;
+    if n < 28 { return false; }
+    for i in 0..8 {
+        if bc.raw[i] != BLOOM_MAGIC[i] { return false; }
+    }
+    let payload = n - 8;
+    if fnv64(bc.raw[..payload]) != rd_u64(bc.raw, payload) { return false; }
+    var p: i64 = 8;
+    let rl = rd_u32(bc.raw, p) as i64;
+    p += 4;
+    if rl != root.len || p + rl + 4 > payload { return false; }
+    if bc.raw[p..p + rl] != root { return false; }
+    p += rl;
+    let nf = rd_u32(bc.raw, p) as i64;
+    p += 4;
+    if nf < 0 || nf > 20000000 { return false; }
+    for e in 0..nf {
+        if p + 4 > payload { return false; }
+        let pl = rd_u32(bc.raw, p) as i64;
+        p += 4;
+        if pl <= 0 || p + pl + 24 + BLOOM_BYTES > payload { return false; }
+        if !utf8_valid(bc.raw[p..p + pl]) { return false; }
+        bc.path_off.push(p);
+        bc.path_len.push(pl);
+        p += pl;
+        bc.b_size.push(rd_i64(bc.raw, p)); p += 8;
+        bc.b_mtime.push(rd_i64(bc.raw, p)); p += 8;
+        bc.b_ctime.push(rd_i64(bc.raw, p)); p += 8;
+        bc.b_off.push(p);
+        p += BLOOM_BYTES;
+    }
+    if p != payload { return false; }
+    bc.ok = true;
+    return true;
+}
+
+// Build the lookup map keyed by full path (root + "/" + relative path), so
+// callers can probe with the path they already constructed for the file.
+fn bloom_map_build(bc: BloomCache&, root: const u8[:],
+                   map: dictionary<const u8[:], i64>&) {
+    if !bc.ok { return; }
+    for i in 0..bc.path_off.len {
+        let o = bc.path_off[i];
+        let l = bc.path_len[i];
+        bc.full_off.push(bc.fullbuf.len);
+        bc.full_len.push(root.len + 1 + l);
+        bc.fullbuf.append(root);
+        bc.fullbuf.push('/');
+        for k in 0..l { bc.fullbuf.push(bc.raw[o + k]); }
+    }
+    for i in 0..bc.full_off.len {
+        let o = bc.full_off[i];
+        let l = bc.full_len[i];
+        map.insert(bc.fullbuf[o..o + l], i);
+    }
+}
+
+fn bloom_tokens_may_match(data: const u8[:], base: i64,
+                          hashes: const u64[:]) -> bool {
+    for hi in 0..hashes.len {
+        if !bloom_probe(data, base, BLOOM_TOKEN_BITS, hashes[hi]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn bloom_words_may_match(data: const u8[:], base: i64,
+                         hashes: const u64[:]) -> bool {
+    for hi in 0..hashes.len {
+        if bloom_probe(data, base + BLOOM_TOKEN_BYTES, BLOOM_WORD_BITS,
+                       hashes[hi]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Return true only when the bloom sidecar proves no match and a live lstat
+// confirms the file is still byte-identical to the indexed snapshot (same
+// size, mtime and ctime).  Positive bloom probes and any metadata mismatch
+// return false so the caller reads and scans the live file.  This keeps the
+// live-scan contract intact while avoiding stat calls for bloom candidates
+// and avoiding content reads for definite non-candidates.
+fn bloom_preflight_skip(bc: BloomCache&, bmap: dictionary<const u8[:], i64>&,
+                        path: const u8[:], fid: i64,
+                        ld: Loaded&, hashes: const u64[:],
+                        tokens: bool) -> bool {
+    if !bc.ok || hashes.len == 0 { return false; }
+    let eopt = bmap.get(path);
+    if !eopt { return false; }
+    let bi = eopt;
+    let isz = ld.file_size[fid];
+    let imt = ld.file_mtime[fid];
+    let ict = ld.file_ctime[fid];
+    if bc.b_size[bi] != isz || bc.b_mtime[bi] != imt ||
+       bc.b_ctime[bi] != ict {
+        return false;
+    }
+    var maybe = false;
+    if tokens {
+        maybe = bloom_tokens_may_match(bc.raw, bc.b_off[bi], hashes);
+    } else {
+        maybe = bloom_words_may_match(bc.raw, bc.b_off[bi], hashes);
+    }
+    if maybe { return false; }
+    var lsz: i64 = 0;
+    var lmt: i64 = 0;
+    var lct: i64 = 0;
+    var lk: i32 = 0;
+    var le: i32 = 0;
+    if gs_lstat(path, lsz, lmt, lct, lk, le) != 0 || lk != 0 {
+        return false;
+    }
+    return lsz == isz && lmt == imt && lct == ict;
+}
+
 fn append_hex64(out: u8[>..]&, v: u64) {
     let digits = "0123456789abcdef";
     var shift = 60;
@@ -500,6 +753,8 @@ root struct Idx {
     file_fp_off: i64[>..] = [],
     file_fp_len: i32[>..] = [],
     fps_all: u64[>..] = [],
+    file_bloom_ok: i32[>..] = [],
+    blooms_all: u8[>..] = [],
     pathbuf: u8[>..] = [],
 }
 
@@ -802,6 +1057,44 @@ fn finalize_index(root: const u8[:], st: Idx&, cache_path: const u8[:],
     }
     let nbytes = out.len as i64;
     let ok = write_file_atomic(cache_path, out);
+    // Best-effort advisory bloom sidecar, keyed by relative path + metadata.
+    // Only publish it alongside a successfully written index so a failed
+    // index write cannot leave a newer sidecar beside an older cache.
+    if ok {
+    var bcount: i64 = 0;
+    for i in 0..nfiles {
+        if st.file_bloom_ok[i] != 0 { bcount += 1; }
+    }
+    var bo: u8[>..] = [];
+    bo.append(BLOOM_MAGIC);
+    append_u32(bo, root.len as u32);
+    bo.append(root);
+    append_u32(bo, bcount as u32);
+    for i in 0..nfiles {
+        if st.file_bloom_ok[i] == 0 { continue; }
+        let d = st.file_dir[i] as i64;
+        let rl = st.dir_len[d];
+        let ro = st.dir_off[d];
+        let no = st.file_noff[i];
+        let nl = st.file_nlen[i];
+        var rel: u8[>..] = [];
+        if rl > 0 {
+            rel.append(st.relbuf[ro..ro + rl]);
+            rel.push('/');
+        }
+        rel.append(st.file_name[no..no + nl]);
+        append_u32(bo, rel.len as u32);
+        bo.append(rel);
+        append_i64(bo, st.file_size[i]);
+        append_i64(bo, st.file_mtime[i]);
+        append_i64(bo, st.file_ctime[i]);
+        let bof = i * BLOOM_BYTES;
+        bo.append(st.blooms_all[bof..bof + BLOOM_BYTES]);
+    }
+    append_u64(bo, fnv64(bo));
+    let bp = bloom_sidecar_path(cache_path);
+    write_file_atomic(bp, bo);
+    }
     let sum = BuildSummary {
         dirs: ndirs, files: nfiles, tokens: tokens_total, stored_fps: stored_fps,
         kept_keys: kept, postings: p_fid.len as i64, bytes: nbytes,
@@ -814,6 +1107,9 @@ fn finalize_index(root: const u8[:], st: Idx&, cache_path: const u8[:],
 fn build_from_scan(root: const u8[:], kw: dictionary<const u8[:], u32>&,
                    old: Loaded&, have_old: bool, sc: Scan&,
                    cache_path: const u8[:]) -> BuildSummary, bool {
+    var syn = dictionary<u64, i32> {};
+    var syn_alias = SynTable { .. };
+    build_synonyms(syn, syn_alias);
     var st = Idx { .. };
     for i in 0..sc.dir_mtime.len {
         st.dir_mtime.push(sc.dir_mtime[i]);
@@ -911,6 +1207,11 @@ fn build_from_scan(root: const u8[:], kw: dictionary<const u8[:], u32>&,
     var updated_n: i64 = 0;
     var added_n: i64 = 0;
 
+    var old_bc = BloomCache { .. };
+    load_bloom_cache(cache_path, root, old_bc);
+    var old_bc_map = dictionary<const u8[:], i64> {};
+    bloom_map_build(old_bc, root, old_bc_map);
+
     // Pass 3: reuse fingerprinted records or tokenize changed/new files.
     for j in 0..ncur {
         let act = action[j];
@@ -933,6 +1234,53 @@ fn build_from_scan(root: const u8[:], kw: dictionary<const u8[:], u32>&,
             let fl = old.file_fp_len[fid];
             st.file_fp_len.push(fl);
             for k in 0..fl { st.fps_all.push(old.fps_all[fo + k]); }
+            var bloombuf: u8[1024] = [0; 1024];
+            var bloom_ok: i32 = 0;
+            var rpath: u8[>..] = [];
+            rpath.append(root);
+            rpath.push('/');
+            let rbo2 = sc.cf_reloff[j];
+            let rbl2 = sc.cf_rellen[j];
+            rpath.append(sc.cf_relbuf[rbo2..rbo2 + rbl2]);
+            if act == 1 && old_bc.ok {
+                let b_opt = old_bc_map.get(rpath);
+                if b_opt {
+                    let bi = b_opt;
+                    if old_bc.b_size[bi] == old.file_size[fid] &&
+                       old_bc.b_mtime[bi] == old.file_mtime[fid] &&
+                       old_bc.b_ctime[bi] == old.file_ctime[fid] {
+                        let boff = old_bc.b_off[bi];
+                        for q in 0..BLOOM_BYTES {
+                            bloombuf[q] = old_bc.raw[boff + q];
+                        }
+                        bloom_ok = 1;
+                    }
+                }
+            }
+            // One-time migration: an older cache without a matching sidecar
+            // still reuses its fingerprints, but the advisory bloom must be
+            // rebuilt from the live file so later queries can use it.  The
+            // file metadata was already verified unchanged above.
+            if bloom_ok == 0 {
+                var rtext: u8[>..] = [];
+                if read_file(rpath, rtext) && rtext.len > 0 &&
+                   rtext.len <= MAX_FILE_BYTES && !binary_like(rtext) {
+                    let rlang = sc.cf_lang[j];
+                    var rnorm: u32[>..] = [];
+                    var rroff: i32[>..] = [];
+                    var rrlen: i32[>..] = [];
+                    let rnt = tokenize(rtext, rlang, kw, rnorm, rroff, rrlen,
+                                       MAX_FILE_TOKENS);
+                    if rnt >= 0 && rnorm.len > 0 {
+                        var rb: u8[1024] = [0; 1024];
+                        bloom_build_file(rtext, rnorm, rroff, rrlen, syn, rb);
+                        for q in 0..BLOOM_BYTES { bloombuf[q] = rb[q]; }
+                        bloom_ok = 1;
+                    }
+                }
+            }
+            st.file_bloom_ok.push(bloom_ok);
+            for q in 0..BLOOM_BYTES { st.blooms_all.push(bloombuf[q]); }
             if act == 1 { reused_n += 1; } else { renamed_n += 1; }
             continue;
         }
@@ -969,6 +1317,10 @@ fn build_from_scan(root: const u8[:], kw: dictionary<const u8[:], u32>&,
         st.file_fp_off.push(st.fps_all.len);
         st.file_fp_len.push(fps.len as i32);
         for f in fps { st.fps_all.push(f); }
+        var bloombuf: u8[1024] = [0; 1024];
+        bloom_build_file(text, norm, roff, rlen, syn, bloombuf);
+        st.file_bloom_ok.push(1);
+        for q in 0..BLOOM_BYTES { st.blooms_all.push(bloombuf[q]); }
         if act == 2 {
             updated_n += 1;
             if match_old[j] >= 0 { old_updated[match_old[j]] = true; }
@@ -1598,80 +1950,93 @@ fn syn_name(id: i32) -> const u8[:] {
     return "unknown";
 }
 
-fn syn_put(syn: dictionary<u64, i32>&, word: const u8[:], id: i32) {
-    syn.insert(fnv64(word), id);
+root struct SynTable {
+    offs: i64[>..] = [],
+    lens: i64[>..] = [],
+    ids: i32[>..] = [],
+    arena: u8[>..] = [],
 }
 
-fn build_synonyms(syn: dictionary<u64, i32>&) {
-    syn_put(syn, "compute", 1); syn_put(syn, "computes", 1);
-    syn_put(syn, "computed", 1); syn_put(syn, "computing", 1);
-    syn_put(syn, "calculate", 1); syn_put(syn, "calculates", 1);
-    syn_put(syn, "calculated", 1); syn_put(syn, "calculating", 1);
-    syn_put(syn, "calc", 1); syn_put(syn, "evaluate", 1); syn_put(syn, "eval", 1);
-    syn_put(syn, "retry", 2); syn_put(syn, "retries", 2);
-    syn_put(syn, "retried", 2); syn_put(syn, "retrying", 2);
-    syn_put(syn, "attempt", 2); syn_put(syn, "attempts", 2);
-    syn_put(syn, "attempted", 2); syn_put(syn, "tries", 2);
-    syn_put(syn, "backoff", 3); syn_put(syn, "delay", 3);
-    syn_put(syn, "delays", 3); syn_put(syn, "delayed", 3);
-    syn_put(syn, "wait", 3); syn_put(syn, "waits", 3);
-    syn_put(syn, "waiting", 3); syn_put(syn, "sleep", 3);
-    syn_put(syn, "sleeps", 3); syn_put(syn, "pause", 3);
-    syn_put(syn, "pauses", 3); syn_put(syn, "timeout", 3);
-    syn_put(syn, "timeouts", 3);
-    syn_put(syn, "window", 4); syn_put(syn, "windows", 4);
-    syn_put(syn, "interval", 4); syn_put(syn, "intervals", 4);
-    syn_put(syn, "span", 4); syn_put(syn, "period", 4); syn_put(syn, "duration", 4);
-    syn_put(syn, "get", 5); syn_put(syn, "gets", 5); syn_put(syn, "getting", 5);
-    syn_put(syn, "fetch", 5); syn_put(syn, "fetches", 5);
-    syn_put(syn, "load", 5); syn_put(syn, "loads", 5);
-    syn_put(syn, "read", 5); syn_put(syn, "reads", 5);
-    syn_put(syn, "retrieve", 5); syn_put(syn, "retrieves", 5);
-    syn_put(syn, "set", 6); syn_put(syn, "sets", 6); syn_put(syn, "setting", 6);
-    syn_put(syn, "put", 6); syn_put(syn, "puts", 6);
-    syn_put(syn, "store", 6); syn_put(syn, "stores", 6);
-    syn_put(syn, "write", 6); syn_put(syn, "writes", 6);
-    syn_put(syn, "assign", 6); syn_put(syn, "assigns", 6);
-    syn_put(syn, "create", 7); syn_put(syn, "creates", 7);
-    syn_put(syn, "created", 7); syn_put(syn, "make", 7); syn_put(syn, "makes", 7);
-    syn_put(syn, "build", 7); syn_put(syn, "builds", 7);
-    syn_put(syn, "construct", 7); syn_put(syn, "init", 7); syn_put(syn, "initialize", 7);
-    syn_put(syn, "delete", 8); syn_put(syn, "deletes", 8);
-    syn_put(syn, "deleted", 8); syn_put(syn, "remove", 8);
-    syn_put(syn, "removes", 8); syn_put(syn, "removed", 8);
-    syn_put(syn, "erase", 8); syn_put(syn, "destroy", 8); syn_put(syn, "drop", 8);
-    syn_put(syn, "size", 9); syn_put(syn, "sizes", 9);
-    syn_put(syn, "length", 9); syn_put(syn, "lengths", 9);
-    syn_put(syn, "len", 9); syn_put(syn, "count", 9); syn_put(syn, "counts", 9);
-    syn_put(syn, "capacity", 9);
-    syn_put(syn, "error", 10); syn_put(syn, "errors", 10); syn_put(syn, "err", 10);
-    syn_put(syn, "failure", 10); syn_put(syn, "failures", 10);
-    syn_put(syn, "fault", 10); syn_put(syn, "exception", 10); syn_put(syn, "exceptions", 10);
-    syn_put(syn, "check", 11); syn_put(syn, "checks", 11);
-    syn_put(syn, "validate", 11); syn_put(syn, "validates", 11);
-    syn_put(syn, "validation", 11); syn_put(syn, "verify", 11);
-    syn_put(syn, "verifies", 11); syn_put(syn, "test", 11); syn_put(syn, "tests", 11);
-    syn_put(syn, "find", 12); syn_put(syn, "finds", 12);
-    syn_put(syn, "search", 12); syn_put(syn, "searches", 12);
-    syn_put(syn, "lookup", 12); syn_put(syn, "locate", 12);
-    syn_put(syn, "result", 13); syn_put(syn, "results", 13);
-    syn_put(syn, "output", 13); syn_put(syn, "outputs", 13);
-    syn_put(syn, "input", 14); syn_put(syn, "inputs", 14);
-    syn_put(syn, "arg", 14); syn_put(syn, "args", 14);
-    syn_put(syn, "argument", 14); syn_put(syn, "arguments", 14);
-    syn_put(syn, "param", 14); syn_put(syn, "params", 14);
-    syn_put(syn, "parameter", 14); syn_put(syn, "parameters", 14);
-    syn_put(syn, "list", 15); syn_put(syn, "lists", 15);
-    syn_put(syn, "array", 15); syn_put(syn, "arrays", 15);
-    syn_put(syn, "item", 15); syn_put(syn, "items", 15);
-    syn_put(syn, "vector", 15); syn_put(syn, "collection", 15);
-    syn_put(syn, "start", 16); syn_put(syn, "starts", 16);
-    syn_put(syn, "begin", 16); syn_put(syn, "begins", 16);
-    syn_put(syn, "open", 16); syn_put(syn, "opens", 16);
-    syn_put(syn, "end", 17); syn_put(syn, "ends", 17);
-    syn_put(syn, "finish", 17); syn_put(syn, "finishes", 17);
-    syn_put(syn, "stop", 17); syn_put(syn, "stops", 17);
-    syn_put(syn, "close", 17); syn_put(syn, "closes", 17);
+fn syn_put(syn: dictionary<u64, i32>&, aliases: SynTable&,
+           word: const u8[:], id: i32) {
+    syn.insert(fnv64(word), id);
+    let off = aliases.arena.len;
+    aliases.arena.append(word);
+    aliases.offs.push(off);
+    aliases.lens.push(word.len);
+    aliases.ids.push(id);
+}
+
+fn build_synonyms(syn: dictionary<u64, i32>&, aliases: SynTable&) {
+    syn_put(syn, aliases, "compute", 1); syn_put(syn, aliases, "computes", 1);
+    syn_put(syn, aliases, "computed", 1); syn_put(syn, aliases, "computing", 1);
+    syn_put(syn, aliases, "calculate", 1); syn_put(syn, aliases, "calculates", 1);
+    syn_put(syn, aliases, "calculated", 1); syn_put(syn, aliases, "calculating", 1);
+    syn_put(syn, aliases, "calc", 1); syn_put(syn, aliases, "evaluate", 1); syn_put(syn, aliases, "eval", 1);
+    syn_put(syn, aliases, "retry", 2); syn_put(syn, aliases, "retries", 2);
+    syn_put(syn, aliases, "retried", 2); syn_put(syn, aliases, "retrying", 2);
+    syn_put(syn, aliases, "attempt", 2); syn_put(syn, aliases, "attempts", 2);
+    syn_put(syn, aliases, "attempted", 2); syn_put(syn, aliases, "tries", 2);
+    syn_put(syn, aliases, "backoff", 3); syn_put(syn, aliases, "delay", 3);
+    syn_put(syn, aliases, "delays", 3); syn_put(syn, aliases, "delayed", 3);
+    syn_put(syn, aliases, "wait", 3); syn_put(syn, aliases, "waits", 3);
+    syn_put(syn, aliases, "waiting", 3); syn_put(syn, aliases, "sleep", 3);
+    syn_put(syn, aliases, "sleeps", 3); syn_put(syn, aliases, "pause", 3);
+    syn_put(syn, aliases, "pauses", 3); syn_put(syn, aliases, "timeout", 3);
+    syn_put(syn, aliases, "timeouts", 3);
+    syn_put(syn, aliases, "window", 4); syn_put(syn, aliases, "windows", 4);
+    syn_put(syn, aliases, "interval", 4); syn_put(syn, aliases, "intervals", 4);
+    syn_put(syn, aliases, "span", 4); syn_put(syn, aliases, "period", 4); syn_put(syn, aliases, "duration", 4);
+    syn_put(syn, aliases, "get", 5); syn_put(syn, aliases, "gets", 5); syn_put(syn, aliases, "getting", 5);
+    syn_put(syn, aliases, "fetch", 5); syn_put(syn, aliases, "fetches", 5);
+    syn_put(syn, aliases, "load", 5); syn_put(syn, aliases, "loads", 5);
+    syn_put(syn, aliases, "read", 5); syn_put(syn, aliases, "reads", 5);
+    syn_put(syn, aliases, "retrieve", 5); syn_put(syn, aliases, "retrieves", 5);
+    syn_put(syn, aliases, "set", 6); syn_put(syn, aliases, "sets", 6); syn_put(syn, aliases, "setting", 6);
+    syn_put(syn, aliases, "put", 6); syn_put(syn, aliases, "puts", 6);
+    syn_put(syn, aliases, "store", 6); syn_put(syn, aliases, "stores", 6);
+    syn_put(syn, aliases, "write", 6); syn_put(syn, aliases, "writes", 6);
+    syn_put(syn, aliases, "assign", 6); syn_put(syn, aliases, "assigns", 6);
+    syn_put(syn, aliases, "create", 7); syn_put(syn, aliases, "creates", 7);
+    syn_put(syn, aliases, "created", 7); syn_put(syn, aliases, "make", 7); syn_put(syn, aliases, "makes", 7);
+    syn_put(syn, aliases, "build", 7); syn_put(syn, aliases, "builds", 7);
+    syn_put(syn, aliases, "construct", 7); syn_put(syn, aliases, "init", 7); syn_put(syn, aliases, "initialize", 7);
+    syn_put(syn, aliases, "delete", 8); syn_put(syn, aliases, "deletes", 8);
+    syn_put(syn, aliases, "deleted", 8); syn_put(syn, aliases, "remove", 8);
+    syn_put(syn, aliases, "removes", 8); syn_put(syn, aliases, "removed", 8);
+    syn_put(syn, aliases, "erase", 8); syn_put(syn, aliases, "destroy", 8); syn_put(syn, aliases, "drop", 8);
+    syn_put(syn, aliases, "size", 9); syn_put(syn, aliases, "sizes", 9);
+    syn_put(syn, aliases, "length", 9); syn_put(syn, aliases, "lengths", 9);
+    syn_put(syn, aliases, "len", 9); syn_put(syn, aliases, "count", 9); syn_put(syn, aliases, "counts", 9);
+    syn_put(syn, aliases, "capacity", 9);
+    syn_put(syn, aliases, "error", 10); syn_put(syn, aliases, "errors", 10); syn_put(syn, aliases, "err", 10);
+    syn_put(syn, aliases, "failure", 10); syn_put(syn, aliases, "failures", 10);
+    syn_put(syn, aliases, "fault", 10); syn_put(syn, aliases, "exception", 10); syn_put(syn, aliases, "exceptions", 10);
+    syn_put(syn, aliases, "check", 11); syn_put(syn, aliases, "checks", 11);
+    syn_put(syn, aliases, "validate", 11); syn_put(syn, aliases, "validates", 11);
+    syn_put(syn, aliases, "validation", 11); syn_put(syn, aliases, "verify", 11);
+    syn_put(syn, aliases, "verifies", 11); syn_put(syn, aliases, "test", 11); syn_put(syn, aliases, "tests", 11);
+    syn_put(syn, aliases, "find", 12); syn_put(syn, aliases, "finds", 12);
+    syn_put(syn, aliases, "search", 12); syn_put(syn, aliases, "searches", 12);
+    syn_put(syn, aliases, "lookup", 12); syn_put(syn, aliases, "locate", 12);
+    syn_put(syn, aliases, "result", 13); syn_put(syn, aliases, "results", 13);
+    syn_put(syn, aliases, "output", 13); syn_put(syn, aliases, "outputs", 13);
+    syn_put(syn, aliases, "input", 14); syn_put(syn, aliases, "inputs", 14);
+    syn_put(syn, aliases, "arg", 14); syn_put(syn, aliases, "args", 14);
+    syn_put(syn, aliases, "argument", 14); syn_put(syn, aliases, "arguments", 14);
+    syn_put(syn, aliases, "param", 14); syn_put(syn, aliases, "params", 14);
+    syn_put(syn, aliases, "parameter", 14); syn_put(syn, aliases, "parameters", 14);
+    syn_put(syn, aliases, "list", 15); syn_put(syn, aliases, "lists", 15);
+    syn_put(syn, aliases, "array", 15); syn_put(syn, aliases, "arrays", 15);
+    syn_put(syn, aliases, "item", 15); syn_put(syn, aliases, "items", 15);
+    syn_put(syn, aliases, "vector", 15); syn_put(syn, aliases, "collection", 15);
+    syn_put(syn, aliases, "start", 16); syn_put(syn, aliases, "starts", 16);
+    syn_put(syn, aliases, "begin", 16); syn_put(syn, aliases, "begins", 16);
+    syn_put(syn, aliases, "open", 16); syn_put(syn, aliases, "opens", 16);
+    syn_put(syn, aliases, "end", 17); syn_put(syn, aliases, "ends", 17);
+    syn_put(syn, aliases, "finish", 17); syn_put(syn, aliases, "finishes", 17);
+    syn_put(syn, aliases, "stop", 17); syn_put(syn, aliases, "stops", 17);
+    syn_put(syn, aliases, "close", 17); syn_put(syn, aliases, "closes", 17);
 }
 
 root struct TermBag {
@@ -1824,15 +2189,94 @@ root struct SemOut {
     shared_ids: i32[>..] = [],
 }
 
+fn sem_anchor_add(anchors: dictionary<u64, bool>&, word: const u8[:]) {
+    if word.len < 2 || word.len > 64 { return; }
+    anchors.insert(fnv64(word), true);
+}
+
+// Build a sound lexical preflight for semantic mode.  Every canonical query
+// term is expanded to all raw alias words that map to it, so a file can be
+// skipped before tokenization only when none of its ASCII words can possibly
+// reach any query term.  Hash collisions only cause extra candidates, never
+// false negatives.
+fn sem_build_anchors(syn: dictionary<u64, i32>&, aliases: SynTable&,
+                     qbag: TermBag&, anchors: dictionary<u64, bool>&) {
+    for qi in 0..qbag.hashes.len {
+        let off = qbag.names_off[qi];
+        let len = qbag.names_len[qi];
+        let name = qbag.arena[off..off + len];
+        let cid_opt = syn.get(fnv64(name));
+        var cid: i32 = 0;
+        if cid_opt { cid = cid_opt; }
+        if cid > 0 {
+            for ai in 0..aliases.ids.len {
+                if aliases.ids[ai] == cid {
+                    let ao = aliases.offs[ai];
+                    let al = aliases.lens[ai];
+                    let word = aliases.arena[ao..ao + al];
+                    sem_anchor_add(anchors, word);
+                }
+            }
+        } else {
+            sem_anchor_add(anchors, name);
+        }
+    }
+}
+
+// Scan raw file bytes with the same ASCII/camelCase word splitting as
+// extract_terms, but without building token or term vectors.  Comments and
+// strings may produce false positives, which is safe for a preflight gate.
+fn sem_file_has_anchor(text: const u8[:], anchors: dictionary<u64, bool>&) -> bool {
+    var wb: u8[64] = [0; 64];
+    var wlen: i64 = 0;
+    for i in 0..text.len {
+        let b = text[i];
+        if !is_ascii_alpha(b) {
+            if wlen > 0 {
+                if wlen >= 2 && anchors.contains(fnv64(wb[..wlen])) { return true; }
+                wlen = 0;
+            }
+            continue;
+        }
+        if wlen > 0 && b >= 'A' && b <= 'Z' {
+            let prev = text[i - 1];
+            let prev_lower = (prev >= 'a' && prev <= 'z') ||
+                             (prev >= '0' && prev <= '9');
+            let prev_upper = prev >= 'A' && prev <= 'Z';
+            var next_lower = false;
+            if i + 1 < text.len {
+                let nb = text[i + 1];
+                next_lower = nb >= 'a' && nb <= 'z';
+            }
+            if prev_lower || (prev_upper && next_lower) {
+                if wlen >= 2 && anchors.contains(fnv64(wb[..wlen])) { return true; }
+                wlen = 0;
+            }
+        }
+        if wlen >= 64 {
+            if anchors.contains(fnv64(wb[..wlen])) { return true; }
+            wlen = 0;
+        }
+        wb[wlen] = lower_byte(b);
+        wlen++;
+    }
+    if wlen >= 2 && anchors.contains(fnv64(wb[..wlen])) { return true; }
+    return false;
+}
+
 fn run_semantic(ld: Loaded&, root: const u8[:],
                 kw: dictionary<const u8[:], u32>&,
-                syn: dictionary<u64, i32>&, qbag: TermBag&,
-                min_score: f64, sem: SemOut&, scanned_out: i64&) {
+                syn: dictionary<u64, i32>&, aliases: SynTable&,
+                qbag: TermBag&, min_score: f64,
+                bc: BloomCache&, bmap: dictionary<const u8[:], i64>&,
+                sem: SemOut&, scanned_out: i64&) {
     let qnormv = bag_norm(qbag);
     var qtotal: f64 = 0.0;
     for w in qbag.weights { qtotal += w; }
     var scanned: i64 = 0;
     if qnormv <= 0.0 { scanned_out = 0; return; }
+    var anchors = dictionary<u64, bool> {};
+    sem_build_anchors(syn, aliases, qbag, anchors);
     for fid in 0..ld.n_files {
         let dir_id = ld.file_dir[fid] as i64;
         let ro = ld.dir_off[dir_id];
@@ -1847,10 +2291,20 @@ fn run_semantic(ld: Loaded&, root: const u8[:],
         }
         path.push('/');
         path.append(ld.file_name[no..no + nl]);
+        // Advisory bloom preflight: skip file contents only when the bloom
+        // proves no canonical query term is present and live metadata matches
+        // the indexed snapshot.  Anything else falls through to live scan.
+        if bc.ok && qbag.hashes.len > 0 {
+            if bloom_preflight_skip(bc, bmap, path, fid, ld,
+                                    qbag.hashes, false) {
+                continue;
+            }
+        }
         var text: u8[>..] = [];
         if !read_file(path, text) { continue; }
         if text.len == 0 || text.len > MAX_FILE_BYTES { continue; }
         if binary_like(text) { continue; }
+        if anchors.count > 0 && !sem_file_has_anchor(text, anchors) { continue; }
         let lang = ld.file_lang[fid];
         var cnorm: u32[>..] = [];
         var croff: i32[>..] = [];
@@ -1941,6 +2395,7 @@ root struct PatPlan {
     seg_len: i64[>..] = [],
     var_off: i64[>..] = [],
     var_len: i64[>..] = [],
+    var_uses: i32[>..] = [],
     nonwild: i64 = 0,
     wildcards: i64 = 0,
 }
@@ -1962,6 +2417,37 @@ root struct PatOut {
     cap_off: i64[>..] = [],
     cap_len: i64[>..] = [],
     cap_arena: u8[>..] = [],
+}
+
+fn bytes_contains(hay: const u8[:], needle: const u8[:]) -> bool {
+    let m = needle.len;
+    if m == 0 { return true; }
+    if m > hay.len { return false; }
+    let first = needle[0];
+    let last = hay.len - m;
+    var i = 0;
+    while i <= last {
+        if hay[i] == first {
+            var j = 1;
+            while j < m && hay[i + j] == needle[j] { j++; }
+            if j == m { return true; }
+        }
+        i++;
+    }
+    return false;
+}
+
+// Sound pattern preflight: every literal keyword, identifier or punctuation
+// token in the pattern must occur as raw bytes in a matching file.  NUM/STR
+// literals match by shape and metavariables/wildcards impose no byte anchor.
+fn pat_anchors_present(qtext: const u8[:], text: const u8[:],
+                       offs: const i64[:], lens: const i64[:]) -> bool {
+    for i in 0..offs.len {
+        let o = offs[i];
+        let l = lens[i];
+        if !bytes_contains(text, qtext[o..o + l]) { return false; }
+    }
+    return true;
 }
 
 // Failed-state memo for the pattern matcher.  Key = (segment index, minimum
@@ -2021,6 +2507,10 @@ fn compile_pattern(plan: PatPlan&, qtext: const u8[:], qnorm: const u32[:],
                 vid = plan.var_off.len as i32;
                 plan.var_off.push(noff);
                 plan.var_len.push(nlen);
+                plan.var_uses.push(1);
+            } else {
+                let vi = vid as i64;
+                plan.var_uses[vi] = plan.var_uses[vi] + 1;
             }
             plan.elems.push(PatElem { kind: 2, code: 0, off: noff, len: nlen, var_id: vid });
             ti += 1;
@@ -2124,7 +2614,8 @@ fn pat_memo_add(m: PatMemo&, seg_i: i64, from: i64,
 
 fn pat_elem_matches(e: PatElem, qtext: const u8[:], ctext: const u8[:],
                     cnorm: const u32[:], croff: const i32[:], crlen: const i32[:],
-                    ci: i64, id_class: const i32[:],
+                    ci: i64, use_classes: bool, id_class: const i32[:],
+                    var_uses: const i32[:],
                     b_off: i64[>..]&, b_len: i64[>..]&,
                     b_cls: i32[>..]&, new_ids: i32[64]&, nnew: i64&) -> bool {
     if e.kind == 3 { return true; }
@@ -2134,11 +2625,16 @@ fn pat_elem_matches(e: PatElem, qtext: const u8[:], ctext: const u8[:],
         let vid = e.var_id as i64;
         let co = croff[ci] as i64;
         let cl = crlen[ci] as i64;
-        let cid = id_class[ci];
-        if cid < 0 { return false; }
-        let ckey = cid + 1;
         if b_cls[vid] != 0 {
-            return b_cls[vid] == ckey;
+            return byte_eq(ctext, b_off[vid], b_len[vid], ctext, co, cl);
+        }
+        var ckey: i32 = 1;
+        if use_classes {
+            if var_uses[e.var_id as i64] > 1 {
+                let cid = id_class[ci];
+                if cid < 0 { return false; }
+                ckey = cid + 1;
+            }
         }
         b_cls[vid] = ckey;
         b_off[vid] = co;
@@ -2159,7 +2655,7 @@ fn pat_elem_matches(e: PatElem, qtext: const u8[:], ctext: const u8[:],
 fn pat_segment_at(plan: PatPlan&, seg_i: i64, start: i64,
                   qtext: const u8[:], ctext: const u8[:],
                   cnorm: const u32[:], croff: const i32[:], crlen: const i32[:],
-                  id_class: const i32[:],
+                  use_classes: bool, id_class: const i32[:],
                   b_off: i64[>..]&, b_len: i64[>..]&, b_cls: i32[>..]&,
                   new_ids: i32[64]&, nnew: i64&) -> bool {
     let eo = plan.seg_off[seg_i];
@@ -2168,7 +2664,8 @@ fn pat_segment_at(plan: PatPlan&, seg_i: i64, start: i64,
     for k in 0..el {
         let e = plan.elems[eo + k];
         if !pat_elem_matches(e, qtext, ctext, cnorm, croff, crlen, start + k,
-                             id_class, b_off, b_len, b_cls, new_ids, nnew) {
+                             use_classes, id_class, plan.var_uses,
+                             b_off, b_len, b_cls, new_ids, nnew) {
             var r: i64 = 0;
             while r < nnew {
                 b_cls[new_ids[r] as i64] = 0;
@@ -2184,7 +2681,8 @@ recursive fn pat_try_from(plan: PatPlan&, seg_i: i64, from: i64,
                           suffix_min: const i64[:],
                           qtext: const u8[:], ctext: const u8[:],
                           cnorm: const u32[:], croff: const i32[:], crlen: const i32[:],
-                          pref: const i64[:], id_class: const i32[:],
+                          pref: const i64[:], use_classes: bool,
+                          id_class: const i32[:],
                           b_off: i64[>..]&, b_len: i64[>..]&, b_cls: i32[>..]&,
                           memo: PatMemo&, nvars: i64,
                           out_start: i64&, out_end: i64&) -> bool {
@@ -2194,7 +2692,8 @@ recursive fn pat_try_from(plan: PatPlan&, seg_i: i64, from: i64,
     if max_start < from { return false; }
     if pat_memo_has(memo, seg_i, from, b_cls, nvars) { return false; }
     var new_ids: i32[64] = [0; 64];
-    let base = pref[from];
+    var base: i64 = 0;
+    if seg_i > 0 { base = pref[from]; }
     var start = from;
     while start <= max_start {
         // For gaps after the first run, `...` is scope-aware: it cannot
@@ -2204,7 +2703,8 @@ recursive fn pat_try_from(plan: PatPlan&, seg_i: i64, from: i64,
         if seg_i > 0 && pref[start] < base { break; }
         var nnew: i64 = 0;
         if pat_segment_at(plan, seg_i, start, qtext, ctext, cnorm, croff, crlen,
-                          id_class, b_off, b_len, b_cls, new_ids, nnew) {
+                          use_classes, id_class, b_off, b_len, b_cls,
+                          new_ids, nnew) {
             let next = start + seg_len;
             if seg_i + 1 >= nseg {
                 if seg_i == 0 { out_start = start; }
@@ -2212,7 +2712,7 @@ recursive fn pat_try_from(plan: PatPlan&, seg_i: i64, from: i64,
                 return true;
             }
             if pat_try_from(plan, seg_i + 1, next, suffix_min, qtext, ctext,
-                            cnorm, croff, crlen, pref, id_class,
+                            cnorm, croff, crlen, pref, use_classes, id_class,
                             b_off, b_len, b_cls, memo, nvars,
                             out_start, out_end) {
                 if seg_i == 0 { out_start = start; }
@@ -2232,7 +2732,9 @@ recursive fn pat_try_from(plan: PatPlan&, seg_i: i64, from: i64,
 
 fn run_pattern(ld: Loaded&, root: const u8[:],
                kw: dictionary<const u8[:], u32>&, plan: PatPlan&,
-               qtext: const u8[:], pat: PatOut&, scanned_out: i64&) {
+               qtext: const u8[:], bc: BloomCache&,
+               bmap: dictionary<const u8[:], i64>&,
+               pat: PatOut&, scanned_out: i64&) {
     var suffix_min: i64[>..] = [];
     for i in 0..plan.seg_off.len { suffix_min.push(0); }
     var acc: i64 = 0;
@@ -2243,6 +2745,35 @@ fn run_pattern(ld: Loaded&, root: const u8[:],
         suffix_min[si] = acc;
     }
     let nvars = plan.var_off.len;
+    let nseg = plan.seg_off.len;
+    var has_repeat = false;
+    for vi in 0..nvars {
+        if plan.var_uses[vi] > 1 { has_repeat = true; }
+    }
+    let use_classes = nseg > 1 && has_repeat;
+    // Deduplicated raw-byte anchors for the preflight gate.
+    var anchor_off: i64[>..] = [];
+    var anchor_len: i64[>..] = [];
+    var anchor_hashes: u64[>..] = [];
+    for ei in 0..plan.elems.len {
+        let e = plan.elems[ei];
+        if e.kind != 0 { continue; }
+        if !(e.code == 1 || e.code >= 100) { continue; }
+        var dup = false;
+        for ai in 0..anchor_off.len {
+            if anchor_len[ai] == e.len &&
+               byte_eq(qtext, anchor_off[ai], anchor_len[ai],
+                       qtext, e.off, e.len) {
+                dup = true;
+                break;
+            }
+        }
+        if !dup {
+            anchor_off.push(e.off);
+            anchor_len.push(e.len);
+            anchor_hashes.push(fnv64(qtext[e.off..e.off + e.len]));
+        }
+    }
     var scanned: i64 = 0;
     for fid in 0..ld.n_files {
         if (ld.file_tokens[fid] as i64) < plan.nonwild { continue; }
@@ -2259,10 +2790,23 @@ fn run_pattern(ld: Loaded&, root: const u8[:],
         }
         path.push('/');
         path.append(ld.file_name[no..no + nl]);
+        // Advisory bloom preflight over raw token bytes.  Definite misses
+        // are skipped only after live metadata confirms the indexed snapshot;
+        // edits, missing sidecars and metadata changes fall through live.
+        if bc.ok && anchor_hashes.len > 0 {
+            if bloom_preflight_skip(bc, bmap, path, fid, ld,
+                                    anchor_hashes, true) {
+                continue;
+            }
+        }
         var text: u8[>..] = [];
         if !read_file(path, text) { continue; }
         if text.len == 0 || text.len > MAX_FILE_BYTES { continue; }
         if binary_like(text) { continue; }
+        if anchor_off.len > 0 &&
+           !pat_anchors_present(qtext, text, anchor_off, anchor_len) {
+            continue;
+        }
         let lang = ld.file_lang[fid];
         var cnorm: u32[>..] = [];
         var croff: i32[>..] = [];
@@ -2273,44 +2817,51 @@ fn run_pattern(ld: Loaded&, root: const u8[:],
         if (cnorm.len as i64) < plan.nonwild { continue; }
 
         var pref: i64[>..] = [];
-        pref.push(0);
-        for ci in 0..cnorm.len {
-            pref.push(pref[ci] + depth_delta(cnorm[ci]));
+        if nseg > 1 {
+            pref.push(0);
+            for ci in 0..cnorm.len {
+                pref.push(pref[ci] + depth_delta(cnorm[ci]));
+            }
         }
-        // Canonical exact equality classes for ID tokens.  Hash collisions are
+        // Canonical exact equality classes for ID tokens are needed only when
+        // failed-state memoization must distinguish repeated metavariable
+        // bindings.  Patterns with no gaps, no variables, or only single-use
+        // variables skip this clustering pass entirely.  Hash collisions are
         // resolved with byte comparison against the chain representative.
         var id_class: i32[>..] = [];
-        for ci in 0..cnorm.len { id_class.push(-1); }
-        var cls_head = dictionary<u64, i32> {};
-        var cls_pos: i32[>..] = [];
-        var cls_next: i32[>..] = [];
-        for ci in 0..cnorm.len {
-            if cnorm[ci] != 1 { continue; }
-            let tokoff = croff[ci] as i64;
-            let toklen = crlen[ci] as i64;
-            let th = fnv64(text[tokoff..tokoff + toklen]);
-            let oh = cls_head.get(th);
-            var old_head: i32 = 0;
-            if oh { old_head = oh; }
-            var cur = old_head;
-            var found: i32 = -1;
-            while cur != 0 {
-                let ki = (cur - 1) as i64;
-                let ppos = cls_pos[ki] as i64;
-                if byte_eq(text, croff[ppos] as i64, crlen[ppos] as i64,
-                           text, tokoff, toklen) {
-                    found = (cur - 1) as i32;
-                    break;
+        if use_classes {
+            for ci in 0..cnorm.len { id_class.push(-1); }
+            var cls_head = dictionary<u64, i32> {};
+            var cls_pos: i32[>..] = [];
+            var cls_next: i32[>..] = [];
+            for ci in 0..cnorm.len {
+                if cnorm[ci] != 1 { continue; }
+                let tokoff = croff[ci] as i64;
+                let toklen = crlen[ci] as i64;
+                let th = fnv64(text[tokoff..tokoff + toklen]);
+                let oh = cls_head.get(th);
+                var old_head: i32 = 0;
+                if oh { old_head = oh; }
+                var cur = old_head;
+                var found: i32 = -1;
+                while cur != 0 {
+                    let ki = (cur - 1) as i64;
+                    let ppos = cls_pos[ki] as i64;
+                    if byte_eq(text, croff[ppos] as i64, crlen[ppos] as i64,
+                               text, tokoff, toklen) {
+                        found = (cur - 1) as i32;
+                        break;
+                    }
+                    cur = cls_next[ki];
                 }
-                cur = cls_next[ki];
+                if found < 0 {
+                    found = cls_pos.len as i32;
+                    cls_pos.push(ci as i32);
+                    cls_next.push(old_head);
+                    cls_head.insert(th, found + 1);
+                }
+                id_class[ci] = found;
             }
-            if found < 0 {
-                found = cls_pos.len as i32;
-                cls_pos.push(ci as i32);
-                cls_next.push(old_head);
-                cls_head.insert(th, found + 1);
-            }
-            id_class[ci] = found;
         }
         var b_off: i64[>..] = [];
         var b_len: i64[>..] = [];
@@ -2321,12 +2872,12 @@ fn run_pattern(ld: Loaded&, root: const u8[:],
             b_cls.push(0);
         }
         var memo = PatMemo { .. };
-        pat_memo_init(memo, nvars, cnorm.len);
+        if nseg > 1 { pat_memo_init(memo, nvars, cnorm.len); }
         var out_start: i64 = 0;
         var out_end: i64 = 0;
         if !pat_try_from(plan, 0, 0, suffix_min, qtext, text, cnorm, croff, crlen,
-                         pref, id_class, b_off, b_len, b_cls, memo, nvars,
-                         out_start, out_end) {
+                         pref, use_classes, id_class, b_off, b_len, b_cls,
+                         memo, nvars, out_start, out_end) {
             continue;
         }
         let span = out_end - out_start;
@@ -2426,7 +2977,7 @@ fn main() {
     if a.len < 2 { emit_error("usage", "usage: gprobe index|query <root> ..."); }
     let cmd = a[1];
     if cmd == "version" {
-        print("gprobe 1.3 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode)");
+        print("gprobe 1.4 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, advisory bloom prefilter)");
         return;
     }
     if cmd != "index" && cmd != "query" {
@@ -2690,10 +3241,16 @@ fn main() {
     let index_bytes = data2.len;
     if !parse_index(data2, root, ld) { emit_error("cache_corrupt", "index cache failed validation"); }
 
+    var bloom_cache = BloomCache { .. };
+    load_bloom_cache(cache_path, root, bloom_cache);
+    var bloom_map = dictionary<const u8[:], i64> {};
+    bloom_map_build(bloom_cache, root, bloom_map);
+
     if pattern {
         var pat = PatOut { .. };
         var scanned: i64 = 0;
-        run_pattern(ld, root, kw, pat_plan, qtext, pat, scanned);
+        run_pattern(ld, root, kw, pat_plan, qtext, bloom_cache, bloom_map,
+                    pat, scanned);
         sort(pat.matches) { a, b =>
             if a.score != b.score { a.score > b.score }
             else if a.run != b.run { a.run < b.run }
@@ -2787,13 +3344,15 @@ fn main() {
 
     if semantic {
         var syn = dictionary<u64, i32> {};
-        build_synonyms(syn);
+        var syn_alias = SynTable { .. };
+        build_synonyms(syn, syn_alias);
         var qbag = TermBag { .. };
         var qidx = dictionary<u64, i32> {};
         extract_terms(qtext, qnorm, qroff, qrlen, syn, qbag, qidx, true);
         var sem = SemOut { .. };
         var scanned: i64 = 0;
-        run_semantic(ld, root, kw, syn, qbag, min_score, sem, scanned);
+        run_semantic(ld, root, kw, syn, syn_alias, qbag, min_score,
+                     bloom_cache, bloom_map, sem, scanned);
         sort(sem.matches) { a, b =>
             if a.score != b.score { a.score > b.score }
             else if a.dot != b.dot { a.dot > b.dot }

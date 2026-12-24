@@ -2,7 +2,7 @@
 
 **Query-by-example structural clone search, relational shape patterns, and a deterministic lexical-semantic mode, built in Goose and embedded as a typed OpenCode tool.**
 
-`gprobe` takes a code block and finds files with the same **token structure** — exact copies, renamed copies, and close partial clones — ranked by shape and literal similarity. It also has `--mode pattern`, a language-agnostic relational token-shape pattern mode with metavariable captures and scope-aware gaps (for questions like “find recursive functions that call themselves”), and `--mode semantic`, a deterministic lexical-term cosine similarity search over canonical identifier/keyword terms (**not** neural embeddings). It has a persistent versioned fingerprint index with incremental per-file metadata reuse, a language-aware heuristic lexer, and exposes results through the first-class OpenCode tool `gprobe_search`.
+`gprobe` takes a code block and finds files with the same **token structure** — exact copies, renamed copies, and close partial clones — ranked by shape and literal similarity. It also has `--mode pattern`, a language-agnostic relational token-shape pattern mode with metavariable captures and scope-aware gaps (for questions like “find recursive functions that call themselves”), and `--mode semantic`, a deterministic lexical-term cosine similarity search over canonical identifier/keyword terms (**not** neural embeddings). It has a persistent versioned fingerprint index with incremental per-file metadata reuse, a language-aware heuristic lexer, and exposes results through the first-class OpenCode tool `gprobe_search`. Pattern and semantic modes keep a live-scan correctness contract, with a v1.4 advisory per-file bloom sidecar that lets unchanged files proven non-matching be skipped without losing live-edit detection.
 
 Example output from a small temporary demo tree with relative paths (current build, `elapsed_ms` varies per run; see [CLI usage](#cli-usage) for the full schema):
 
@@ -84,6 +84,7 @@ See [Prior art and scope](#prior-art-and-scope) for an honest discussion of what
 - **Three structural match classes** — `exact`, `renamed`, and `partial`; pattern mode returns `kind: "pattern"`; semantic mode returns `kind: "semantic"`.
 - **Language-aware heuristic lexer** — extension and interpreter-basename shebang detection select comment/string rules for Python, C, C++, Java, TypeScript, JavaScript, Rust, Go, shell, YAML, TOML, Ruby, and an unknown-language fallback. It is still a tokenizer, not a grammar-aware parser.
 - **Persistent fingerprint index (v3)** — `GPIDX003`, storing per-file metadata (size, mtime and ctime in ns, language, token count, fingerprint range) and per-file fingerprints so unchanged files can be reused without re-tokenization. Same-size + same-mtime in-place edits are detected through ctime changes.
+- **Advisory bloom prefilter for live scans (v1.4)** — pattern and semantic queries may use a best-effort sidecar at `cache + ".bloom"` (`GPBLM005`) holding per-file raw-token and canonical-term 4096-bit blooms, metadata, and a checksum. A file is skipped only when its sidecar metadata matches the index, the bloom proves the query cannot match, and a live `lstat` confirms the same size/mtime/ctime; bloom candidates, metadata changes, and missing/corrupt/old sidecars fall back to reading and tokenizing the live file. `stats.scanned` now counts files actually re-read/tokenized after this preflight (an intentional v1.4 change from counting all indexed files).
 - **Incremental updates** — `gprobe index` defaults to a metadata diff; queries detect directory changes and update incrementally, while `--incremental` forces a per-file metadata diff even without directory mtime changes. `--full`/`--refresh` force full rebuilds.
 - **Rare-fingerprint filtering** — only fingerprints appearing in at most 128 indexed files are kept as index keys/postings.
 - **Exact verification** — KMP full normalized containment, else longest-common-substring DP over normalized tokens; raw-token agreement contributes to score and classification.
@@ -138,16 +139,17 @@ QUERY
        ├── mode=pattern ──► compile tokens into literal/segment pieces,
        │                    `$name` bindings, `$_`, and `...` gaps
        │                    (max 64 variables, 32 effective gaps)
-       │                    scan every indexed file live, tokenize it,
-       │                    DFS-match segments with exact binding equality
+       │                    live-scan indexed files with the advisory bloom
+       │                    preflight, tokenize candidates, DFS-match segments
+       │                    with exact binding equality
        │                    and scope-aware gaps (a gap cannot close a
        │                    delimiter opened before the gap); report one
        │                    match per file with captures and compactness
        │
        ├── mode=semantic ──► extract canonical terms from identifiers
        │                     (weight 1.0) & keywords (0.15); fold static
-       │                     synonyms; scan every indexed file, compute
-       │                     TF cosine, report matches >= min_score
+       │                     synonyms; live-scan with advisory bloom preflight,
+       │                     compute TF cosine, report matches >= min_score
        │
        └── mode=structural
              │
@@ -306,7 +308,7 @@ Semantics and limits:
 - Leading/trailing `...` are redundant (matches may begin/end anywhere); consecutive `...` collapse into one gap. At least **1 non-wildcard token** is required (`pattern_empty` otherwise). Limits: at most 4000 query tokens, **64 metavariables**, and **32 effective wildcard gaps** (`pattern_too_complex`).
 - Implicit gaps are not allowed: every gap must be written as `...`. A gap between segments is **scope-aware** — it may not place the next segment after consuming a token that drops delimiter depth (`()`, `[]`, `{}`) below the depth at the start of that gap. This keeps a gap inside the delimiter scope where it began, so a body pattern like `{ ... $fn ( ... ) ... }` does not cross the enclosing `}` into a later function. The closing delimiter itself can still be matched by the next segment.
 - Matching is deterministic leftmost/non-greedy: the earliest start for the first segment, then the earliest compatible start for each following segment, with metavariable backtracking/unbinding on failure. Failed states are memoized by `(segment index, search start, equality class of each bound metavariable)`, so repeated wildcard gaps over repeated tokens do not backtrack combinatorially. Each file reports at most one match. `line` is the 1-based line of the first matched token; `matched_tokens` is the span including gap tokens; `pattern_tokens` is the number of non-wildcard pattern tokens; the compactness score is `pattern_tokens / matched_tokens`.
-- Pattern mode scans **every indexed file live** (it re-reads and re-tokenizes indexed files on each query, like semantic mode; comments/strings follow the file's language lexer). It does not use fingerprint postings. `--min-shape` and `--min-score` are ignored in pattern mode.
+- Pattern mode **live-scans indexed files** (comments/strings follow the file's language lexer) and does not use fingerprint postings. With the v1.4 advisory bloom sidecar, a file can be skipped before reading only when its sidecar metadata matches the index, the raw-token bloom proves at least one literal pattern anchor cannot be present, and a live `lstat` still matches the indexed size/mtime/ctime; all bloom candidates, metadata changes, and missing/corrupt sidecars are read and tokenized live. `stats.scanned` reports only files actually re-read/tokenized after that preflight. `--min-shape` and `--min-score` are ignored in pattern mode.
 - Because keywords are matched by their distinct keyword code, a pattern using `function` matches `function` declarations, not Python `def`; cross-language use works when the token shapes align (for example `for $x in $xs` matches Python and shell loops).
 
 Real example — find functions whose body calls themselves (the helper `caller` and non-recursive `square` are excluded because the gap cannot cross the function's closing `}`):
@@ -316,7 +318,7 @@ $ gprobe query tree --query rec.pat --cache index.gpb --mode pattern --top 3
 {"schema":"gprobe.result.v1","ok":true,"mode":"pattern","query":{"path":"rec.pat","mode":"pattern","language":"unknown","tokens":21,"pattern_tokens":9,"wildcards":4,"variables":1},"matches":[{"path":"src/rec.js","mode":"pattern","kind":"pattern","language":"javascript","score":0.3103,"line":1,"matched_tokens":29,"pattern_tokens":9,"captures":{"fn":"fact"},"explanation":"structural token-shape pattern match; captures: fn=fact"}],"stats":{"root":"tree","mode":"pattern","index":"rebuilt","index_bytes":782,"files":2,"dirs":2,"reused_files":0,"updated_files":0,"added_files":2,"removed_files":0,"renamed_files":0,"scanned":2,"total_matches":1,"returned":1,"elapsed_ms":19.777846}}
 ```
 
-Pattern JSON is additive on `gprobe.result.v1`: top-level `mode: "pattern"`; `query` has `pattern_tokens`, `wildcards`, `variables`; each match has `mode`/`kind: "pattern"`, `language`, `score`, `line`, `matched_tokens`, `pattern_tokens`, `captures`, and `explanation`; `stats` adds `scanned`. The `GPIDX003` index format is unchanged.
+Pattern JSON is additive on `gprobe.result.v1`: top-level `mode: "pattern"`; `query` has `pattern_tokens`, `wildcards`, `variables`; each match has `mode`/`kind: "pattern"`, `language`, `score`, `line`, `matched_tokens`, `pattern_tokens`, `captures`, and `explanation`; `stats` adds `scanned`. The `GPIDX003` index format is unchanged; the advisory bloom sidecar is separate (see [Advisory bloom sidecar](#advisory-bloom-sidecar-v14)).
 
 ---
 
@@ -332,9 +334,9 @@ Pattern JSON is additive on `gprobe.result.v1`: top-level `mode: "pattern"`; `qu
 3. Fold words through a small fixed synonym table with **17 canonical concepts**: `compute` (calculate/evaluate/...), `retry` (attempts/...), `backoff` (delay/wait/timeout/...), `window` (interval/span/duration/...), `get` (fetch/load/read/...), `set` (put/store/write/...), `create` (make/build/init/...), `delete` (remove/erase/drop/...), `size` (length/len/count/capacity/...), `error` (err/failure/exception/...), `check` (validate/verify/test/...), `find` (search/lookup/locate/...), `result` (output/...), `input` (arg/param/...), `list` (array/item/vector/...), `start` (begin/open/...), `end` (finish/stop/close/...).
 4. Sum weights per canonical term (term frequency) and compute cosine similarity between query and file term-weight vectors.
 5. Report matches with `score >= --min-score` (default `0.15`), sorted by score desc, dot product desc, file id asc. Each match includes `query_coverage` (fraction of query term weight shared), sorted canonical `shared_terms`, `shared_count`, and an `explanation` string.
-6. Semantic mode scans **every indexed file on every query** (no semantic vectors or postings are stored) and re-tokenizes each file. `stats.scanned` reports how many files were tokenized. It still uses the cached index to enumerate indexed files, but adds no semantic persistence.
+6. Semantic mode **live-scans indexed files on every query** (no semantic vectors or postings are stored in the index). The advisory bloom sidecar can skip a file before reading only when its sidecar metadata matches the index, the canonical-word bloom proves no query canonical term can be present, and a live `lstat` still matches the indexed size/mtime/ctime; bloom candidates, stale metadata, and missing/corrupt sidecars are read, tokenized, and scored live. `stats.scanned` reports how many files were re-read/tokenized after this preflight (changed in v1.4; earlier versions counted every indexed file). It still uses the cached index to enumerate indexed files, but adds no semantic persistence to `GPIDX003`.
 
-Semantic mode is deterministic and fast on small trees but O(indexed files × file size) on every query. A query made only of literals/numbers/punctuation has zero semantic terms and returns no matches. Common keywords and the fixed synonym table can create false positives; raise `--min-score` and/or lower `--top` for precision. `--min-shape` and `--min-score` are ignored in pattern mode; `--min-shape` is ignored in semantic mode; `--min-score` is ignored in structural mode.
+Semantic mode is deterministic and fast on small trees but has a live-scan cost proportional to candidate file bytes plus per-file metadata validation on every query. A query made only of literals/numbers/punctuation has zero semantic terms and returns no matches. Common keywords and the fixed synonym table can create false positives; raise `--min-score` and/or lower `--top` for precision. `--min-shape` and `--min-score` are ignored in pattern mode; `--min-shape` is ignored in semantic mode; `--min-score` is ignored in structural mode.
 
 ---
 
@@ -380,7 +382,7 @@ goose build gprobe.goose
 Current version output:
 
 ```text
-gprobe 1.3 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode)
+gprobe 1.4 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, advisory bloom prefilter)
 ```
 
 `goose build` reads `gprobe.build`:
@@ -577,7 +579,7 @@ Semantic match fields: `path`, `mode` (`"semantic"`), `kind` (`"semantic"`), `la
 | `reused_files`, `updated_files`, `added_files`, `removed_files`, `renamed_files` | all | File accounting from the index action (full rebuild counts all indexed files as added, reuse 0; loaded reports reused = files) |
 | `candidates` | structural | Candidate files collected from postings or fallback |
 | `verified` | structural | Candidates successfully re-read and tokenized for verification |
-| `scanned` | pattern, semantic | Indexed files successfully re-read/tokenized in the live scan |
+| `scanned` | pattern, semantic | Files successfully re-read/tokenized in the live scan after the advisory bloom preflight (v1.4 semantics change; files skipped as definite non-candidates are not counted) |
 | `total_matches` | all | Matches found before `--top` cap |
 | `returned` | all | Matches emitted after `--top` cap |
 | `elapsed_ms` | all | Wall-clock processing time in milliseconds |
@@ -618,7 +620,7 @@ Key properties and limits:
 - Splits camelCase/snake_case/digit/dollar boundaries, lowercases ASCII words of length 2–64, and folds a fixed 17-concept synonym table; words not in the table remain their own canonical term.
 - Weights identifiers `1.0` and language keywords `0.15`; repeated terms accumulate; score is unnormalized TF cosine similarity (no IDF, no positional semantics).
 - `shared_terms` are the canonical terms shared with the query (sorted); `query_coverage` is the shared query term weight divided by total query term weight.
-- Scans every indexed file on every semantic query; raises no structural candidates and does not use the fingerprint postings for candidate reduction.
+- Live-scans indexed files on every semantic query with the advisory bloom prefilter; raises no structural candidates and does not use the fingerprint postings for candidate reduction.
 - Common keywords or a shared synonym can match unrelated code; short queries and the default `min_score` of `0.15` are especially permissive. Raise `--min-score` for precision.
 - Language detection/lexer caveats still apply; tokens that are not identifiers or keywords (strings, numbers, punctuation) contribute nothing to semantic terms.
 
@@ -641,6 +643,7 @@ Important caveats:
 - The rename heuristic pairs vanished and new paths by equal size/mtime/compatible language (not ctime, since rename ctime behavior varies); collisions (multiple equal-size/mtime files) can theoretically reuse another file's fingerprints. `--full`/`--refresh` avoids this.
 - Incremental updates rewrite the complete `GPIDX003` file and recompute document frequencies/hash table/postings across all files; they reuse per-file tokenization/fingerprints, not append-only storage. All fingerprints per file are still carried in the rewritten index.
 - Caches written by `GPIDX001` (version 1), `GPIDX002` (version 2), or with different K/W/DF_CAP/root are rejected and trigger a full rebuild. Atomic file writing prevents partially written caches.
+- The advisory bloom sidecar `<cache>.bloom` (`GPBLM005`) is written best-effort alongside a successfully written index. Reused unchanged files copy a matching sidecar entry, while renamed/updated/new files rebuild their entry from live content; a missing, old, or corrupt sidecar is regenerated by reading reused files without changing the index's `mode`/accounting. Queries treat the sidecar as advisory: missing/unreadable/corrupt/stale entries simply fall back to live file scans. Its trailing checksum is non-cryptographic FNV-1a 64-bit for accidental corruption detection, not authentication.
 
 ---
 
@@ -712,7 +715,7 @@ goose build gprobe.goose
 python3 tests/run_tests.py
 ```
 
-The suite has **37 tests** and compares output with `tests/ref_impl.py`, an independent brute-force Python implementation of the query semantics (including language-aware lexer rules, interpreter-basename shebangs, shell `#` word rules, adaptive partial floor, deterministic semantic search with score snapping, and relational pattern compilation/matching).
+The suite has **40 tests** and compares output with `tests/ref_impl.py`, an independent brute-force Python implementation of the query semantics (including language-aware lexer rules, interpreter-basename shebangs, shell `#` word rules, adaptive partial floor, deterministic semantic search with score snapping, and relational pattern compilation/matching).
 
 Coverage includes:
 
@@ -730,6 +733,7 @@ Coverage includes:
 - language-aware lexing: Python `#`, triple strings/docstrings, `//` floor division, strict interpreter-basename shebang detection; C preprocessor `#include`/`#define`, C++ detection; Go raw backtick strings, TS/JS template literals; shell `#` rules (`${#var}`, `foo#bar`) plus YAML/TOML/Ruby `#` comments and unknown fallback
 - short snippets 4–14 tokens indexed/found exactly, zero-fingerprint fallback, adaptive partial floor (`ceil(0.65q)`), short `.txt` plugin-like snippets
 - pattern mode: relational recursion with scope-aware gaps rejecting non-recursive/cross-function decoys; cross-language loops and shape rules (keywords/NUM/STR/literal identifiers); repeated `$name` equality with backtracking; failed-state memo regression for repeated wildcard gaps; `...` normalization; captures and compactness score; one-token and `$_` any-token patterns; `pattern_empty`/`pattern_too_complex`; live scan with `--trust` and `--incremental`; comments/strings ignored; independent reference agreement; plugin contract
+- advisory bloom sidecar: skips definite pattern/semantic misses while reporting reduced `stats.scanned`; respects canonical semantic synonyms; detects in-place edits under `--trust`; falls back safely on missing/corrupt/checksum-flipped/old sidecars; regenerates sidecar for unchanged caches without marking the index updated; and rekeys entries after rename
 - semantic mode reference agreement, renamed/cross-language concept retrieval, short semantic snippet, deterministic ordering, normalization/shared-term checks, exact `score=1.0` accepted at `--min-score 1.0`, validation/errors
 - corrupt cache recovery: 2-node posting cycles, orphan postings, duplicate keys, empty-slot key pollution, invalid token/fingerprint/size/language fields, duplicate paths, old magic, and truncation boundaries all rebuild cleanly under `--trust` without hanging
 - duplicate occurrences and first-occurrence line numbers
@@ -745,7 +749,7 @@ The permission-denied test requires `setpriv` and a readable copy of the binary;
 
 Precomputed results are in `bench/results/` and summarized by `python3 bench/summarize.py`.
 
-**Provenance caveat:** the benchmark captures below are from the earlier 2026-12-22 `GPIDX001` build, before incremental metadata, language-aware lexing, short-snippet support, pattern mode, and semantic mode were added. They are retained as a historical baseline and were **not re-run** for this revision; the current build's performance was not re-measured here. The current build's index format (`GPIDX003`) is larger per directory/file record because it stores mtime_ns + ctime_ns metadata and all per-file fingerprints.
+**Provenance caveat:** the 30,000-file fixture captures below are from the earlier 2026-12-22 `GPIDX001` build, before incremental metadata, language-aware lexing, short-snippet support, pattern mode, semantic mode, and the v1.4 bloom prefilter were added. They are retained as a historical baseline and were **not re-run** for this revision. The current `GPIDX003` index is larger per directory/file record because it stores mtime_ns + ctime_ns metadata and all per-file fingerprints. A separate v1.4 comparison on two real GitHub repositories is reported below.
 
 ### Fixture
 
@@ -784,6 +788,19 @@ RG=/path/to/rg bench/run_bench.sh
 python3 bench/summarize.py
 ```
 
+### v1.4 real-repository comparison (2026-12-24)
+
+The v1.4 live-scan prefilter was measured on two public GitHub trees cloned at specific commits and indexed fresh with the v1.4 binary. The v1.3 binary (`14cedb7`, before the sidecar) queried the same `GPIDX003` cache and ignored the sidecar; the v1.4 binary queried the same cache using `GPBLM005`. Both modes used `--trust --top 1`, so timings isolate query execution rather than directory validation. Results (`matches` arrays, including scores, lines, captures and semantic terms) were verified identical between old and new builds.
+
+| Repository (commit) | Files / size | Mode | v1.3 median | v1.4 median | Speedup | v1.3 → v1.4 `scanned` | Matches |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| Flask `49943b5` | 203 / 3.5 MB | pattern | 305.5 ms | 185.8 ms | 1.64× | 200 → 21 | 3 = 3 |
+| Flask `49943b5` | 203 / 3.5 MB | semantic | 310.7 ms | 272.7 ms | 1.14× | 203 → 125 | 19 = 19 |
+| Django `bb4be85` | 4,950 / 85 MB | pattern | 7,060.5 ms | 3,760.7 ms | 1.88× | 4,905 → 226 | 116 = 116 |
+| Django `bb4be85` | 4,950 / 85 MB | semantic | 6,975.3 ms | 5,676.7 ms | 1.23× | 4,950 → 1,766 | 441 = 441 |
+
+Queries: pattern `isinstance ( $x , str )`; semantic `retry_request(session, timeout, verify_certificate, proxy)` preceded by a comment. Hyperfine warmup/runs: Flask 4 warmup + 15 runs, Django 2 warmup + 5 runs; medians are reported because the sandbox filesystem is noisy (individual runs varied by hundreds of milliseconds on Flask and by seconds on Django). Fresh v1.4 index/sidecar sizes were 494,704 / 219,233 bytes for Flask and 6,450,050 / 5,419,926 bytes for Django. These numbers are environment-specific (Linux aarch64 sandbox with high per-syscall overhead) and are not a general speedup guarantee. The semantic prefilter is intentionally conservative: files sharing common query terms such as `request`/`check` remain candidates and are still read/tokenized, and skipped files require one live `lstat` to detect edits. `stats.scanned` is lower than file count by design in v1.4 (see [Advisory bloom sidecar](#advisory-bloom-sidecar-v14)).
+
 An extended design/evaluation report is in [`docs/REPORT.md`](docs/REPORT.md).
 
 ---
@@ -816,11 +833,37 @@ The loader bounds-checks every length/offset, requires the root string to match 
 
 ---
 
+## Advisory bloom sidecar (v1.4)
+
+Pattern and semantic queries keep live-scan correctness: they read and tokenize the live file for any candidate and never trust cached content blindly. To avoid reading files that cannot possibly match, `gprobe index` also writes a best-effort sidecar at `<cache>.bloom` (magic `GPBLM005`, all integers little-endian) after the index write succeeds. It is advisory and **not part of the `GPIDX003` index format**; old binaries ignore it and the index remains valid if it is missing or corrupt.
+
+```text
+magic "GPBLM005"
+u32 root_len + root bytes
+u32 nentries
+  nentries × { u32 rel_path_len + rel_path bytes,
+               i64 size, i64 mtime_ns, i64 ctime_ns,
+               1024-byte bloom: 512 bytes raw-token region + 512 bytes canonical-word region }
+u64 fnv64(all preceding bytes)          # checksum trailer
+```
+
+Each 1024-byte bloom region is 4096 bits with two hash positions per key. The raw-token region marks every raw token's FNV-1a hash (used by pattern literal anchors). The canonical-word region marks identifier/keyword words split exactly like semantic extraction (ASCII/camelCase splitting, lowercase, synonym-canonical hashes via the fixed table); comments, strings, numbers and punctuation do not contribute to this region.
+
+Query preflight for each indexed file:
+
+1. If the sidecar is missing, unreadable, has invalid magic/bounds/UTF-8/root, or fails its checksum, skip the sidecar entirely and use the existing live-scan fallback (raw-byte anchor check for pattern, raw alias scan for semantic).
+2. Otherwise require the sidecar entry's path and `(size, mtime_ns, ctime_ns)` to equal the loaded index record; on any mismatch, scan the live file.
+3. Probe all pattern anchor hashes (raw-token region) or all canonical query term hashes (canonical-word region). A bloom negative proves the key is absent, so the file can be skipped **only after** a live `lstat` confirms the file's `(size, mtime_ns, ctime_ns)` still matches the indexed snapshot. Any bloom positive, `lstat` failure or metadata difference falls through to reading/tokenizing the live file. Semantic preflight is skipped when the query has zero canonical terms.
+
+Bloom false positives only cost an extra live read; false negatives cannot occur for matching files because every indexed raw token or canonical term present in a matching file is marked, and an in-place edit changes metadata so the stale entry is rejected. `stats.scanned` reports files that were actually read and tokenized after this preflight (v1.4 change; previously it reported all indexed pattern candidates/semantic files). The sidecar checksum uses FNV-1a 64-bit for accidental corruption detection, not cryptographic authentication. Sidecar size is roughly 1 KB + path/metadata overhead per indexed file; queries never fail because of a missing or bad sidecar.
+
+---
+
 ## Limitations
 
 - **Heuristic lexer, not a parser** — comments and strings follow the extension/shebang-selected rules above, not language grammars. `#` is a comment in Python/YAML/TOML/Ruby and unknown fallback; in shell it starts a comment only at start or after whitespace/operator (so `${#var}` and `foo#bar` are preserved); it is tokenized in C/C++/Java/TS/JS/Rust/Go. Shebang detection matches interpreter token basenames (with `env` option skipping), not arbitrary substrings. Regex literals, JS template interpolation, Python string prefixes, Java text blocks, and Rust raw strings are not parsed as such. Cross-language matches mean token-shape similarity, not semantic equivalence.
-- **Pattern mode is heuristic token matching, not AST matching** — keywords match their exact keyword code, so `function` does not match `def`; identifiers/strings/numbers/punctuation follow the heuristic lexer above; gaps are scope-aware over delimiter depth only (`()`, `[]`, `{}`), so unbalanced delimiters or non-delimiter scopes can produce false positives/negatives; matching is leftmost/non-greedy and reports at most one match per file; it scans every indexed file live (cost grows with indexed file bytes) and uses backtracking over gaps/metavariables with failed-state memoization; repeated wildcard gaps over repeated tokens collapse, but very large files or pathological patterns can still be slower than indexed modes. `--min-shape`/`--min-score` are ignored.
-- **Semantic mode is deterministic lexical similarity, not neural embeddings** — no trained model/vectors/IDF/stemming beyond a fixed 17-concept synonym table; ASCII identifier/keyword terms only; common keywords and shared synonyms can cause false positives; it scans every indexed file on every query; `--min-score` default 0.15 is permissive; queries without identifier/keyword terms return no matches. Raw cosine scores above `0.999999999` are snapped to `1.0` so identical vectors pass `--min-score 1.0` and scores never exceed 1.0.
+- **Pattern mode is heuristic token matching, not AST matching** — keywords match their exact keyword code, so `function` does not match `def`; identifiers/strings/numbers/punctuation follow the heuristic lexer above; gaps are scope-aware over delimiter depth only (`()`, `[]`, `{}`), so unbalanced delimiters or non-delimiter scopes can produce false positives/negatives; matching is leftmost/non-greedy and reports at most one match per file; it live-scans indexed files (with the advisory bloom prefilter, unchanged files proven not to contain literal anchors are skipped; patterns without literal anchors or files with matching anchors still cost live read/tokenization) and uses backtracking over gaps/metavariables with failed-state memoization; repeated wildcard gaps over repeated tokens collapse, but very large files or pathological patterns can still be slower than indexed modes. `--min-shape`/`--min-score` are ignored.
+- **Semantic mode is deterministic lexical similarity, not neural embeddings** — no trained model/vectors/IDF/stemming beyond a fixed 17-concept synonym table; ASCII identifier/keyword terms only; common keywords and shared synonyms can cause false positives; it live-scans indexed files on every query, with the advisory bloom prefilter skipping unchanged files proven not to share any query canonical term; files sharing common terms remain candidates, so cost still grows with candidate bytes; `--min-score` default 0.15 is permissive; queries without identifier/keyword terms return no matches. Raw cosine scores above `0.999999999` are snapped to `1.0` so identical vectors pass `--min-score 1.0` and scores never exceed 1.0.
 - **Minimum query size** — queries need at least **4 tokens**; 2–3 token queries return `query_too_short` (`query needs at least 4 tokens`). Files under 4 tokens are skipped. Partial matches need at least 14 contiguous normalized tokens for `qlen >= 14`, or `ceil(0.65 * qlen)` for short queries `< 14` (at least 3 at the 4-token floor), plus `shape >= --min-shape`.
 - **Short-query false positives and cost** — queries under 14 tokens produce zero fingerprints, triggering full-scan verification of every indexed file; tiny shapes like `ID = ID ;` can match many files. A 4-token demo query matched all 5 demo files before `--top`. Use longer snippets, stricter `--min-shape`, or inspect `matched_tokens`/`score`.
 - **Rare-fingerprint recall bound** — candidate retrieval relies on shared fingerprints with `df <= 128`. If at least one query fingerprint matches the index, only postings candidates are verified, so a clone sharing only fingerprints above the cap could be missed. The zero-matched-fingerprint case falls back to scanning all indexed files.
@@ -831,7 +874,8 @@ The loader bounds-checks every length/offset, requires the root string to match 
 - **Output/format** — scores are rounded to 4 decimals in JSON; `stats.total_matches` is pre-`--top`, `returned` is post-cap. CLI `--top` accepts 1–1000 while the plugin schema caps at 100. The plugin does not expose `--cache`.
 - **Tie ordering** — matches with equal score (and dot product/semantic tie or exactness) are ordered by internal index file id, which follows directory traversal order and can change across rebuilds.
 - **Platform** — POSIX-only C adapter with a 4096-byte path buffer; compiled for Linux aarch64 in the reference environment. Not Windows-portable as written.
-- **Benchmark provenance** — benchmark numbers in this repo were captured on the earlier `GPIDX001` build and were not re-run for the current v3 implementation; treat them as historical baselines, not current measurements.
+- **Benchmark provenance** — the 30,000-file fixture numbers in this repo were captured on the earlier `GPIDX001` build and were not re-run; treat them as historical baselines, not current measurements. The separate v1.4 real-repository comparison is current for the listed commits/environment but is not a general performance guarantee.
+- **Advisory bloom sidecar** — the sidecar is optional and advisory; missing/unreadable/corrupt/stale sidecars fall back to live scans. Its FNV-1a checksum detects accidental corruption only, not tampering. A maliciously crafted valid sidecar could cause false-negative skips (it is local cache data under the same trust model as the index); rebuild with `--full`/`--refresh` for a clean cache. Sidecar generation adds index-build work and disk space (~5.4 MB for the 4,950-file Django tree vs 6.45 MB index). `stats.scanned` means files actually re-read/tokenized after preflight, not all indexed files.
 
 ---
 
@@ -865,7 +909,7 @@ A non-exhaustive public search on 2026-12-22 (GitHub repository search, Sourcegr
 ├── opencode-plugin/
 │   └── index.ts              # OpenCode V2 typed `gprobe_search` tool
 ├── tests/
-│   ├── run_tests.py          # 37 correctness tests
+│   ├── run_tests.py          # 40 correctness tests
 │   └── ref_impl.py           # Independent brute-force structural + pattern + semantic reference
 ├── bench/
 │   ├── gen_fixture.py        # Synthetic 30k-file corpus generator

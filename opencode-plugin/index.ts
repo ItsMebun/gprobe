@@ -131,15 +131,17 @@ export default Plugin.define({
           "Default mode=structural finds exact copies, identifier-renamed copies, and close partial " +
           "token-shape clones ranked by shape and literal-token similarity. mode=semantic uses " +
           "deterministic canonical-term cosine similarity (camelCase/snake_case word splitting plus " +
-          "a small static synonym table; NOT neural embeddings) and scans every indexed file, " +
-          "returning score, shared_terms and an explanation. mode=pattern retrieves code matching " +
+          "a small static synonym table; NOT neural embeddings) and scans indexed files live with an " +
+          "advisory per-file bloom prefilter that only skips unchanged files proven not to share a " +
+          "query term, returning score, shared_terms and an explanation. mode=pattern retrieves code matching " +
           "a language-agnostic token-shape pattern without an example clone or AST grammar: " +
           "keywords match their own keyword code, punctuation matches bytes, numbers/strings match " +
           "NUM/STR shape, literal identifiers match raw bytes, $name binds one identifier token (repeated names must match the same raw " +
           "bytes), $_ matches one arbitrary token, and ... matches a scope-aware gap of zero or more " +
           "tokens that cannot close a delimiter open at the gap start. Example recursive-function " +
-          "pattern: function $fn ( ... ) { ... $fn ( ... ) ... }. Pattern results scan every indexed " +
-          "file and return line, matched_tokens, compactness score, captures and an explanation. " +
+          "pattern: function $fn ( ... ) { ... $fn ( ... ) ... }. Pattern results use a live scan " +
+          "with the same advisory bloom prefilter and return line, matched_tokens, compactness score, " +
+          "captures and an explanation. " +
           "Use structural/semantic when you have an example snippet (>=4 tokens); use pattern when " +
           "you know the desired token shape or relational structure; use native grep for exact " +
           "text/regex queries. Returns typed JSON (schema gprobe.result.v1) with mode, per-match " +

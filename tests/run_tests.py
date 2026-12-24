@@ -1561,6 +1561,124 @@ def test_pattern_live_scan_no_match_and_incremental():
     return "pattern scans indexed files live; comments/strings ignored; incremental add handled"
 
 
+def test_bloom_sidecar_pattern_live_safety_and_recovery():
+    env = Env()
+    write(os.path.join(env.root, "src/a.ts"), NOISE)
+    q = os.path.join(env.base, "rare.pat")
+    write(q, "rareAlpha ( $x )\n")
+    sidecar = env.cache + ".bloom"
+    d0, _ = env.query_run(query_path=q, extra=["--mode", "pattern"])
+    env.compare_pattern(d0, query_path=q)
+    assert d0["matches"] == [] and os.path.isfile(sidecar), d0["stats"]
+    assert d0["stats"]["scanned"] == 0, d0["stats"]
+
+    # Editing the file in place moves its ctime: the stale bloom entry must
+    # not hide the new match under --trust.
+    write(os.path.join(env.root, "src/a.ts"),
+          NOISE + "\nconst rareAlpha = rareBeta + rareGamma + rareDelta; rareAlpha(rareValue);\n")
+    d1, _ = env.query_run(query_path=q,
+                          extra=["--mode", "pattern", "--trust"])
+    env.compare_pattern(d1, query_path=q)
+    assert len(d1["matches"]) == 1 and d1["matches"][0]["path"] == "src/a.ts"
+    assert d1["matches"][0]["captures"] == {"x": "rareValue"}
+
+    # Missing or corrupt sidecar is advisory only: live matches still work,
+    # and the next index run rebuilds the bloom for reused files.
+    os.remove(sidecar)
+    d2, _ = env.query_run(query_path=q, extra=["--mode", "pattern", "--trust"])
+    env.compare_pattern(d2, query_path=q)
+    assert len(d2["matches"]) == 1
+    with open(sidecar, "wb") as f:
+        f.write(b"GPBLM001" + b"\x00" * 32)
+    d3, _ = env.query_run(query_path=q, extra=["--mode", "pattern", "--trust"])
+    env.compare_pattern(d3, query_path=q)
+    assert len(d3["matches"]) == 1
+    idx, _ = env.run(["index", env.root, "--cache", env.cache])
+    assert idx["mode"] == "updated" and os.path.isfile(sidecar)
+    with open(sidecar, "rb") as f:
+        assert f.read(8) == b"GPBLM005"
+    d4, _ = env.query_run(query_path=q, extra=["--mode", "pattern", "--trust"])
+    env.compare_pattern(d4, query_path=q)
+    assert d4["stats"]["scanned"] == 1, d4["stats"]
+    return "bloom sidecar skips definite misses, detects in-place edits, and falls back on missing/corrupt sidecars"
+
+
+def test_bloom_sidecar_semantic_synonym_and_live_edit():
+    env = Env()
+    write(os.path.join(env.root, "src/v.ts"),
+          "function verifyValue() { return otherThing; }\n")
+    q = os.path.join(env.base, "syn.ts")
+    write(q, "check beta gamma delta\n")
+    d0, _ = env.query_run(query_path=q, extra=["--mode", "semantic"])
+    env.compare_semantic(d0, query_path=q)
+    assert len(d0["matches"]) == 1 and d0["matches"][0]["path"] == "src/v.ts"
+    assert d0["matches"][0]["shared_terms"] == ["check"], d0["matches"]
+
+    # A bloom-negative file that gains a query term in place must be scanned
+    # live under --trust rather than skipped from the stale sidecar.
+    env2 = Env()
+    f2 = os.path.join(env2.root, "src/no.ts")
+    write(f2, NOISE)
+    q2 = os.path.join(env2.base, "absent.ts")
+    write(q2, "xylophone quasar nebula zephyr\n")
+    n0, _ = env2.query_run(query_path=q2, extra=["--mode", "semantic"])
+    env2.compare_semantic(n0, query_path=q2)
+    assert n0["matches"] == [] and n0["stats"]["scanned"] == 0, n0["stats"]
+    write(f2, NOISE + "\nconst xylophone = quasar + nebula + zephyr;\n")
+    n1, _ = env2.query_run(query_path=q2,
+                           extra=["--mode", "semantic", "--trust"])
+    env2.compare_semantic(n1, query_path=q2)
+    assert len(n1["matches"]) == 1 and n1["matches"][0]["path"] == "src/no.ts"
+    assert sorted(n1["matches"][0]["shared_terms"]) == [
+        "nebula", "quasar", "xylophone", "zephyr"]
+    return "canonical semantic bloom respects synonyms and live in-place edits"
+
+
+def test_bloom_sidecar_migration_checksum_and_rename():
+    env = Env()
+    fpath = os.path.join(env.root, "src/comment.ts")
+    write(fpath, "// rareAlpha\nconst x = 1;\n")
+    q = os.path.join(env.base, "rare.pat")
+    write(q, "rareAlpha\n")
+    sidecar = env.cache + ".bloom"
+    d0, _ = env.query_run(query_path=q, extra=["--mode", "pattern"])
+    env.compare_pattern(d0, query_path=q)
+    assert d0["matches"] == [] and d0["stats"]["scanned"] == 0, d0["stats"]
+
+    # Flip only the trailing checksum byte: magic stays intact, but the
+    # sidecar must be rejected and the raw comment anchor forces a live scan.
+    with open(sidecar, "r+b") as f:
+        f.seek(-1, os.SEEK_END)
+        b = f.read(1)
+        f.seek(-1, os.SEEK_END)
+        f.write(bytes([b[0] ^ 0xFF]))
+    d1, _ = env.query_run(query_path=q, extra=["--mode", "pattern", "--trust"])
+    env.compare_pattern(d1, query_path=q)
+    assert d1["matches"] == [] and d1["stats"]["scanned"] == 1, d1["stats"]
+
+    # Reused files with no changes rebuild a missing sidecar during a normal
+    # incremental index run, without marking the index itself as updated.
+    os.remove(sidecar)
+    idx, _ = env.run(["index", env.root, "--cache", env.cache])
+    assert idx["mode"] == "unchanged" and idx["reused_files"] == 1, idx
+    assert os.path.isfile(sidecar)
+    with open(sidecar, "rb") as f:
+        assert f.read(8) == b"GPBLM005"
+    d2, _ = env.query_run(query_path=q, extra=["--mode", "pattern", "--trust"])
+    env.compare_pattern(d2, query_path=q)
+    assert d2["matches"] == [] and d2["stats"]["scanned"] == 0, d2["stats"]
+
+    # A renamed file keeps reused fingerprints but gets a bloom entry keyed by
+    # its new path, so the sidecar preflight still skips the comment-only file.
+    os.rename(fpath, os.path.join(env.root, "src/renamed.ts"))
+    idx2, _ = env.run(["index", env.root, "--cache", env.cache])
+    assert idx2["renamed_files"] == 1, idx2
+    d3, _ = env.query_run(query_path=q, extra=["--mode", "pattern", "--trust"])
+    env.compare_pattern(d3, query_path=q)
+    assert d3["matches"] == [] and d3["stats"]["scanned"] == 0, d3["stats"]
+    return "sidecar checksum reject, unchanged-cache migration, and rename rekey all fall back safely"
+
+
 TESTS = [
     test_empty_dir,
     test_no_match,
@@ -1599,6 +1717,9 @@ TESTS = [
     test_pattern_bindings_wildcards_backtracking_and_reference,
     test_pattern_errors_schema_and_plugin_contract,
     test_pattern_live_scan_no_match_and_incremental,
+    test_bloom_sidecar_pattern_live_safety_and_recovery,
+    test_bloom_sidecar_semantic_synonym_and_live_edit,
+    test_bloom_sidecar_migration_checksum_and_rename,
 ]
 
 

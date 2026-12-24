@@ -1,10 +1,10 @@
 # gprobe — Structural Retrieval Engine: Query-by-Example Clones, Relational Shape Patterns, and Deterministic Lexical-Semantic Search
 
-**Deliverable:** native Goose tool + persistent incremental index + language-aware heuristic lexer + short-snippet support + relational token-shape pattern mode + deterministic lexical-semantic mode + OpenCode V2 typed tool
-**Date:** 2026-12-23 (benchmark captures referenced in §5 are from the earlier 2026-12-22 build; see provenance note there)
+**Deliverable:** native Goose tool + persistent incremental index + language-aware heuristic lexer + short-snippet support + relational token-shape pattern mode + deterministic lexical-semantic mode + advisory bloom live-scan prefilter (v1.4) + OpenCode V2 typed tool
+**Date:** 2026-12-24 (30,000-file fixture benchmark captures in §5.2 are from the earlier 2026-12-22 build; §5.4 adds a v1.4 real-repository comparison)
 **Source tree:** repository root (this report is `docs/REPORT.md`)
 **Installed artifacts:** `~/.local/bin/gprobe`, `~/.config/opencode/plugins/gprobe.ts`
-**Verdict:** **SHIP** — correctness gate **37/37** on the current build (Goose v2026.6, Linux aarch64). Performance numbers retained in §5 are historical pre-upgrade captures and were not re-run for this revision; the current revision was not benchmarked against baselines here.
+**Verdict:** **SHIP** — correctness gate **40/40** on the current build (Goose v2026.6, Linux aarch64). The §5.2 synthetic-fixture numbers are historical pre-upgrade captures and were not re-run; §5.4 reports a current v1.4 vs v1.3 comparison on two real GitHub repositories.
 
 ---
 
@@ -26,13 +26,14 @@ exposed to OpenCode v2.6.6 as a first-class typed tool `gprobe_search` in the
 
 Current implementation changes in this revision:
 
+- **Advisory bloom live-scan prefilter (v1.4):** pattern and semantic queries keep their live-scan correctness contract but consult an optional best-effort sidecar at `<cache>.bloom` (magic `GPBLM005`) containing per-file metadata, a 4096-bit raw-token bloom (pattern anchors), a 4096-bit canonical-word bloom (semantic terms), and a trailing FNV-1a 64-bit checksum. A file is skipped only when the sidecar is valid, its entry metadata matches the index, the bloom proves the query cannot match, and a live `lstat` confirms the same size/mtime/ctime; bloom positives, metadata changes, and missing/corrupt/old sidecars fall back to reading and tokenizing the live file. `finalize_index` writes the sidecar atomically after a successful index write and migrates/rebuilds entries for reused files. `GPIDX003` is unchanged. `stats.scanned` in pattern/semantic now counts files actually re-read/tokenized after preflight instead of all indexed files (intentional v1.4 semantics change).
 - **Relational shape pattern mode (`--mode pattern`):** compiles a query file
   into literal token-shape elements, `$name` one-identifier bindings (repeated
   names must match the same raw token bytes), `$_` any-one-token wildcards, and
   `...` token gaps. Max 64 metavariables and 32 effective gaps; at least one
   non-wildcard token; queries up to 4000 tokens. Matching is deterministic
-  leftmost/non-greedy over every indexed file (live re-read/re-tokenize, like
-  semantic mode). Gaps between segments are **scope-aware**: they may not place
+  leftmost/non-greedy over indexed files (live re-read/re-tokenize with the
+  v1.4 advisory bloom preflight; see below). Gaps between segments are **scope-aware**: they may not place
   the next segment after consuming a delimiter that drops `()`/`[]`/`{}` depth
   below the depth at the gap start, so a function body pattern does not cross
   its closing `}` into the next function. Output is additive on
@@ -75,23 +76,24 @@ Current implementation changes in this revision:
 - **Deterministic lexical-semantic mode:** `--mode semantic` (and plugin
   `mode`) uses canonical terms, identifier weights `1.0` / keyword weights
   `0.15`, 17 static synonym concepts, cosine similarity, `--min-score` default
-  `0.15`, `query_coverage`, sorted `shared_terms`, and `explanation`. It scans
-  every indexed file per query and persists no semantic embeddings.
+  `0.15`, `query_coverage`, sorted `shared_terms`, and `explanation`. It
+  live-scans indexed files per query with the v1.4 advisory bloom preflight
+  and persists no semantic embeddings in `GPIDX003`.
 
 Current build version output:
 
 ```text
-gprobe 1.3 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode)
+gprobe 1.4 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, advisory bloom prefilter)
 ```
 
 Correctness on the current build: `python3 tests/run_tests.py` reports
-**37/37 tests passed** (fresh run on 2026-12-23). Differential checks compare
+**40/40 tests passed** (fresh run on 2026-12-24). Differential checks compare
 against `tests/ref_impl.py`, which mirrors the language-aware lexer, adaptive
 partial floor, deterministic semantic search, and relational pattern
 compilation/matching.
 
 Historical benchmark results below (from the pre-upgrade 2026-12-22 `GPIDX001`
-build; **not re-measured on the current build**) had 8 exact and 17 renamed
+build; **not re-measured for this revision**) had 8 exact and 17 renamed
 clones planted among 30,000 files (~120 MB). That earlier build returned all
 25/25 planted clones with the same path set as an oracle-name ripgrep search:
 
@@ -106,6 +108,14 @@ Those ratios are medians on one synthetic fixture in one environment and are
 not a general performance guarantee. The current `GPIDX003` index stores more
 per-directory/file metadata (mtime + ctime) and all per-file fingerprints, so its size and timing may
 differ; benchmark authors/evaluators should re-run §5 for current numbers.
+
+The v1.4 comparison on two real GitHub repositories (§5.4) measured median
+speedups of **1.64× (Flask) and 1.88× (Django) for pattern mode** and **1.14×
+(Flask) and 1.23× (Django) for semantic mode** versus the v1.3 binary on the
+same caches, with identical `matches` arrays. `stats.scanned` fell from 4,905
+→ 226 (Django pattern) and 4,950 → 1,766 (Django semantic). Gains are real but
+not universal: the semantic prefilter remains conservative for common query
+terms and each skipped file still requires a live `lstat` to detect edits.
 
 ---
 
@@ -154,8 +164,8 @@ registries. Findings:
   rate-limited after the first query; HTML search used for the rest).
 - **Scope note:** that search was not re-run for this revision's
   `GPIDX002`/`GPIDX003` index magic, incremental metadata diff, language-aware
-  lexer, short-snippet behavior, deterministic semantic mode, or the v1.3
-  relational pattern mode. Pattern matching with metavariables and gaps is
+  lexer, short-snippet behavior, deterministic semantic mode, the v1.3
+  relational pattern mode, or the v1.4 bloom sidecar. Pattern matching with metavariables and gaps is
   established prior art (e.g., ast-grep, Comby); no freshness claim is made for
   that capability.
 - **The name `gprobe` is not unique.** Unrelated public projects use it
@@ -265,7 +275,7 @@ Flag scope/precedence notes:
   missing values for value-taking options (`--query`, `--cache`, `--top`,
   `--min-shape`, `--min-score`, `--mode`) return a structured `usage` error
   with exit code 2. `gprobe version` prints
-  `gprobe 1.3 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode)`.
+  `gprobe 1.4 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, advisory bloom prefilter)`.
 - `<root>` trims all trailing `/` characters while retaining `/` itself.
 - `--refresh`/`--full` win over `--incremental` when both are passed (no
   conflict error).
@@ -339,7 +349,9 @@ Example fresh capture from a temporary relative-path demo (current build):
   (`"rebuilt"` | `"updated"` | `"loaded"`), `index_bytes`, `files`, `dirs`,
   `reused_files`, `updated_files`, `added_files`, `removed_files`,
   `renamed_files`; structural adds `candidates`, `verified`; pattern and
-  semantic add `scanned`; all add `total_matches`, `returned`, `elapsed_ms`.
+  semantic add `scanned` (v1.4: files actually re-read/tokenized after the
+  advisory bloom preflight, not all indexed files); all add `total_matches`,
+  `returned`, `elapsed_ms`.
 
 Scores/ratios `score`, `shape`, `exact`, `query_coverage` are rounded to 4
 decimals in JSON; `total_matches` is pre-`--top`, `returned` post-cap.
@@ -439,10 +451,11 @@ Fresh captures and full compact examples are in `README.md`.
      `df <= 128`, builds a power-of-two open-address hash table (`(key, head)`,
      head `-2` empty, `-1` none, else posting index) with postings
      `(file_id, next)` parallel arrays, writes the complete `GPIDX003` index
-     atomically, and returns accounting stats. Thus incremental updates reuse
-     tokenization/fingerprint work but still recompute DF/filter/hash
-     table/postings and rewrite the whole index; they are not append-only
-     deltas.
+     atomically, writes the advisory bloom sidecar best-effort after a
+     successful index write, and returns accounting stats. Thus incremental
+     updates reuse tokenization/fingerprint work but still recompute
+     DF/filter/hash table/postings and rewrite the whole index; they are not
+     append-only deltas.
 6. **On-disk format (`GPIDX003`).** Header: 8-byte ASCII magic `"GPIDX003"`,
    `u32 version = 3`, `u32 K = 5`, `u32 W = 10`, `u32 DF_CAP = 128`, root
    string, directory manifest `(relative path, mtime_ns, ctime_ns)`, file
@@ -466,6 +479,21 @@ Fresh captures and full compact examples are in `README.md`.
    caches are rejected and rebuilt. (`--trust` still parses/validates the
    cache structurally and rebuilds on parse failure; it only skips
    directory-manifest validation.)
+   **Advisory bloom sidecar (`<cache>.bloom`, magic `GPBLM005`).** Separate
+   from `GPIDX003`: `u32 root_len + root`, `u32 nentries`, then per entry
+   `u32 rel_len + rel_path`, `i64 size`, `i64 mtime_ns`, `i64 ctime_ns`, and a
+   1024-byte bloom (`512` bytes = 4096-bit two-hash raw-token bloom, `512`
+   bytes = 4096-bit two-hash canonical-word bloom), followed by a `u64`
+   FNV-1a checksum of all preceding bytes. Raw tokens mark every lexer token;
+   canonical words mirror `extract_terms` word splitting (ASCII/camelCase,
+   lowercase, synonym canonical hash) for identifier/keyword tokens `1` and
+   `100..183` only. `finalize_index` copies a matching sidecar entry for reused
+   unchanged files, rebuilds renamed/updated/new entries from live content, and
+   migrates reused files when the old sidecar is missing/old/mismatched by
+   re-reading them (without changing index `mode`/accounting). The loader
+   validates magic, length/offsets, UTF-8 paths, root match, entry bounds, and
+   checksum; any failure leaves `BloomCache.ok=false` and queries use the live
+   fallback. The checksum is for accidental corruption, not authentication.
 7. **Cache validation and query index actions.** Default query:
    - If no compatible cache (or `--full`/`--refresh`, or parse fails) → full
      build/rebuild, `stats.index = "rebuilt"`.
@@ -489,6 +517,10 @@ Fresh captures and full compact examples are in `README.md`.
    preserving/restoring ctime (or timestamp granularity/races) can be missed.
    Rename reuse pairs equal-size/mtime/language records heuristically and can
    theoretically mispair collisions. `--incremental` and `--trust` conflict.
+   Sidecar errors never fail a query: a missing/unreadable/corrupt/stale
+   `.bloom` simply disables bloom skipping for that run, and sidecar metadata
+   is checked against both the index record and a live `lstat` before any
+   skip.
 8. **Structural query.** Tokenize/sketch the query (must be ≥4 tokens). Look
    up each query fingerprint in the table and accumulate posting hits per
    candidate `fid`. If **zero** query fingerprints match the index (e.g., all
@@ -514,14 +546,22 @@ Fresh captures and full compact examples are in `README.md`.
    17-concept synonym table (`compute`, `retry`, `backoff`, `window`, `get`,
    `set`, `create`, `delete`, `size`, `error`, `check`, `find`, `result`,
    `input`, `list`, `start`, `end`), sum weights per canonical term. If query
-   vector norm is zero, return no matches (`scanned = 0`). Otherwise read,
-   tokenize, and extract terms for **every indexed file** (no semantic index
+   vector norm is zero, return no matches (`scanned = 0`). Otherwise for each
+   indexed file, consult the advisory sidecar: if its entry metadata equals
+   the index and the canonical-word bloom proves no query term can be present
+   and a live `lstat` still matches size/mtime/ctime, skip the file. Otherwise
+   read the live file, optionally apply the raw-byte alias anchor prefilter
+   when no sidecar was usable, tokenize, and extract terms (no semantic index
    postings); compute cosine similarity over term-weight vectors. Keep files
    with shared terms and `score >= --min-score`; compute
    `query_coverage = shared query weight / total query weight`; emit sorted
    canonical `shared_terms`, `shared_count`, top-level/semantic match
    `mode`/`kind`, file `language`, and `explanation`. Sort by score desc, dot
-   desc, file id asc; emit up to `top`; `stats.scanned` counts files tokenized.
+   desc, file id asc; emit up to `top`; `stats.scanned` counts files actually
+   re-read/tokenized after preflight (v1.4 semantics change). This prefilter is
+   sound because a matching file must share at least one query canonical term
+   (even with `--min-score 0`, the implementation requires a shared term) and
+   metadata/ctime checks reject stale sidecar entries.
    Semantic mode is deterministic lexical similarity, not neural embeddings.
 10. **Relational pattern query (`--mode pattern`).** Tokenize the query with
     its language rules (1–4000 tokens; the 4-token structural floor is
@@ -535,8 +575,14 @@ Fresh captures and full compact examples are in `README.md`.
     Build maximal contiguous non-gap segments; leading/trailing gaps are
     ignored and consecutive gaps collapse (max 32 effective gaps); at least
     one non-wildcard token is required (`pattern_empty` if none,
-    `pattern_too_complex` if limits exceeded). Matching scans **every indexed
-    file**: reconstruct its path from `Loaded`, read the live file, skip
+    `pattern_too_complex` if limits exceeded). Literal anchors are the
+    pattern's literal keyword/identifier/punctuation raw slices (NUM/STR and
+    metavariables/wildcards impose no byte anchor), deduplicated by bytes.
+    Matching processes indexed files with the advisory bloom preflight:
+    reconstruct the path from `Loaded`; skip only if the sidecar entry matches
+    index metadata, the raw-token bloom misses at least one anchor, and a live
+    `lstat` matches indexed size/mtime/ctime. Otherwise read the live file,
+    optionally apply the raw-byte anchor check when no sidecar was usable, skip
     empty/>1 MiB/binary, tokenize with the indexed language, and build a
     delimiter-depth prefix array (`(`/`[`/`{` = +1, `)`/`]`/`}` = −1; other
     tokens 0). Recursively match segments from left to right, trying starts
@@ -553,14 +599,21 @@ Fresh captures and full compact examples are in `README.md`.
     `pattern_tokens = non-wildcard count`, `score = pattern_tokens /
     matched_tokens`, captures copied from bound raw token bytes. Sort by
     score desc, `matched_tokens` asc, file id asc; emit up to `top`;
-    `stats.scanned` counts files tokenized. Pattern mode ignores
-    `--min-shape`/`--min-score` and does not change `GPIDX003`. ID tokens are
-    assigned canonical exact equality classes (FNV-64 hash chains resolved by
-    byte comparison); failed matcher states are memoized by `(segment index,
-    search start, binding class of every metavariable)`, so repeated wildcard
-    gaps over repeated tokens do not backtrack combinatorially. Matching is
-    still deterministic recursive backtracking plus a live file scan, so very
-    large files or pathological patterns can remain slower than indexed modes.
+    `stats.scanned` counts files actually re-read/tokenized after preflight
+    (v1.4 semantics change). Pattern mode ignores `--min-shape`/`--min-score`
+    and does not change `GPIDX003`. Matcher state is lazy: delimiter-depth
+    prefixes are built only for multi-segment patterns, ID equality classes
+    are built only when a multi-segment pattern contains a repeated
+    metavariable, and failed-state memoization is initialized only for
+    multi-segment patterns. Repeated metavariables use exact byte equality for
+    binding checks and canonical FNV-64 hash-chain class IDs (collisions
+    resolved by byte comparison) for memo keys; single-use variables need no
+    class pass. Failed states are memoized by `(segment index, search start,
+    binding class of every metavariable)`, so repeated wildcard gaps over
+    repeated tokens do not backtrack combinatorially. Matching is still
+    deterministic recursive backtracking plus a live file scan, so very large
+    files, anchor-free patterns, or pathological patterns can remain slower
+    than indexed modes.
 
 ### 3.3 Goose module map
 
@@ -572,14 +625,15 @@ Fresh captures and full compact examples are in `README.md`.
 | `gprobe.goose` — index build/incremental | `Idx`, `Scan`, `walk_scan`, `build_old_path_map`, `finalize_index` (DF filter, hash table, postings, `GPIDX003` serialization via `write_file_atomic`), `build_from_scan` (path/metadata reuse, rename heuristic, tokenization), `build_full`, `update_incremental`. |
 | `gprobe.goose` — load/validate | `Loaded`, `valid_rel_path`, `valid_file_name`, `rel_file_hash`, `parse_index` (bounds/schema/root/path/posting-acyclicity validation), `Val`, `walk_validate`, `validate_index`, `dirs_same`. |
 | `gprobe.goose` — structural verify/rank | `find_sub` (KMP), `dp_row`, `raw_agreement`, `line_of`, `partial_floor`, `run_verify`, `round4`, `kind_name`. |
-| `gprobe.goose` — pattern | `PatElem`/`PatPlan`/`PatMatch`/`PatOut`, `compile_pattern` (wildcards/segments/limits), `depth_delta`, `pat_elem_matches`, `pat_segment_at`, `pat_try_from` (recursive scope-aware/binding matcher), `run_pattern` (live scan, captures, sorting/output support). |
-| `gprobe.goose` — semantic | synonym table (`build_synonyms`, `syn_name`), `TermBag`, identifier word splitting (`add_sem_word`, `extract_terms`), `bag_norm`, `run_semantic`, semantic sorting/output. |
+| `gprobe.goose` — bloom sidecar | `BloomCache`, `bloom_sidecar_path`, `bloom_h2`, `bloom_mark`, `bloom_probe`, `bloom_set_token`, `bloom_set_word`, `bloom_build_file`, `load_bloom_cache` (magic/root/bounds/UTF-8/checksum), `bloom_map_build`, `bloom_tokens_may_match`, `bloom_words_may_match`, `bloom_preflight_skip` (metadata + live `lstat` guard). |
+| `gprobe.goose` — pattern | `PatElem`/`PatPlan`/`PatMatch`/`PatOut`, `compile_pattern` (wildcards/segments/limits/var uses), `depth_delta`, `bytes_contains`, `pat_anchors_present`, `pat_elem_matches`, `pat_segment_at`, `pat_try_from` (recursive scope-aware binding matcher with lazy memo), `run_pattern` (preflight, live scan, captures, sorting/output support). |
+| `gprobe.goose` — semantic | synonym table (`SynTable`, `build_synonyms`, `syn_name`, `syn_put`), `TermBag`, identifier word splitting (`add_sem_word`, `extract_terms`), `sem_anchor_add`, `sem_build_anchors`, `sem_file_has_anchor`, `bag_norm`, `run_semantic` (preflight, live scan, sorting/output). |
 | `gprobe.goose` — CLI | CLI parsing/validation, default cache path, ratio parser, structured JSON error emitter, `main` handling `index`, `query`, `version`. |
 | `sys.c` | Only POSIX directory/stat adapter (`copy_path` + 4 exported functions). No indexing, hashing, matching, or ranking. |
 | `gprobe.build` | `c_sources = ["sys.c"]; output = "gprobe";` |
 | `opencode-plugin/index.ts` | OpenCode V2 server plugin registering `gprobe_search` with updated input schema/argv mapping. |
 
-`gprobe.goose` is currently 2,970 lines; `sys.c` remains a small 84-line POSIX adapter (its `gs_lstat` also returns `st_ctim`).
+`gprobe.goose` is currently 3,529 lines (including the v1.4 bloom sidecar and preflights); `sys.c` remains a small 84-line POSIX adapter (its `gs_lstat` also returns `st_ctim`).
 
 ### 3.4 Feasibility against constraints
 
@@ -616,11 +670,14 @@ Fresh captures and full compact examples are in `README.md`.
   only through `()`/`[]`/`{}` delimiter depth, so unbalanced delimiters or
   scopes not delimited by those characters can yield false positives/negatives;
   matching is leftmost/non-greedy and reports at most one match per file;
-  pattern queries scan/re-tokenize every indexed file live (no pattern
-  postings) and use recursive backtracking over gaps/bindings with failed-state
-  memoization, so repeated wildcard gaps over repeated tokens collapse, but
-  scanning very large files or pathological patterns can still be slower than
-  indexed modes; `--min-shape`/`--min-score` are ignored. Pattern results sort by compactness score desc, span asc, file
+  pattern queries live-scan indexed files (no pattern postings) with the
+  advisory bloom prefilter skipping unchanged files proven not to contain any
+  literal anchor; anchor-free patterns, bloom candidates, and stale/missing
+  sidecars still read/tokenize live. Matching uses recursive backtracking over
+  gaps/bindings with failed-state memoization, so repeated wildcard gaps over
+  repeated tokens collapse, but scanning very large files or pathological
+  patterns can still be slower than indexed modes; `--min-shape`/`--min-score`
+  are ignored. Pattern results sort by compactness score desc, span asc, file
   id asc.
 - **Semantic mode is deterministic lexical similarity, not neural
   embeddings.** No trained model, embeddings, IDF, or general stemming; fixed
@@ -628,8 +685,10 @@ Fresh captures and full compact examples are in `README.md`.
   weight 1.0 and keywords 0.15; unnormalized TF cosine; common keywords or
   shared synonyms can produce low-score false positives; default `min_score`
   0.15 is permissive; queries with no identifier/keyword terms yield no
-  matches; every semantic query re-reads/re-tokenizes all indexed files (no
-  semantic postings/vectors stored). Raw cosine scores above `0.999999999`
+  matches; every semantic query live-scans indexed files with the advisory
+  bloom prefilter skipping unchanged files proven not to share any query term
+  (common query terms keep many candidates, and no semantic postings/vectors
+  are stored in the index). Raw cosine scores above `0.999999999`
   are snapped to `1.0` so identical vectors pass `--min-score 1.0` and scores
   never exceed `1.0`; ties sort deterministically by score, dot product, fid.
 - **Short-query behavior and false positives.** Queries need ≥4 tokens;
@@ -670,8 +729,17 @@ Fresh captures and full compact examples are in `README.md`.
 - **Verification cost.** Index stores fingerprints/metadata, not file tokens;
   candidate files are re-read and re-tokenized per query. DP is
   `O(query_tokens × candidate_tokens)` per non-exact structural candidate;
-  semantic mode scans/re-tokenizes every indexed file per query. Short/common
-  queries with fallback can cost a full scan.
+  pattern/semantic live scans consult the advisory bloom sidecar, but skipped
+  files still cost a live `lstat` and candidate files are still read/tokenized.
+  Short/common queries with fallback can cost a full scan.
+- **Advisory bloom sidecar caveats.** The sidecar is optional and advisory;
+  missing/unreadable/corrupt/old/stale sidecars fall back to live scans. Its
+  FNV-1a 64-bit checksum detects accidental corruption only; it is not
+  authentication, and a crafted valid sidecar is local cache data under the
+  same trust model as the index (rebuild with `--full`/`--refresh` for a clean
+  cache). Sidecar generation adds index-build work and roughly 1 KB + path
+  overhead per file; `stats.scanned` counts files actually re-read/tokenized
+  after preflight, not all indexed files.
 - **Tie ordering.** Equal structural scores/exactness, pattern scores/spans,
   or semantic score/dot are ordered by index file id, which follows directory
   traversal order and can change across rebuilds; JSON scores are rounded to 4
@@ -682,10 +750,13 @@ Fresh captures and full compact examples are in `README.md`.
   recognized shebang.
 - **Platform.** POSIX `d_type`/`lstat`/`st_mtim`/`st_ctim`, 4096-byte C path
   buffer, compiled for Linux aarch64. Not Windows-portable as written.
-- **Measurement scope.** Benchmarks in §5 are from one synthetic fixture in a
-  proot-like aarch64 sandbox on the earlier `GPIDX001` build; absolute timings
-  are environment-specific, current v3/pattern-mode performance was not
-  re-measured, and recall on real codebases is not measured here.
+- **Measurement scope.** The §5.2 synthetic-fixture benchmarks are from the
+  earlier `GPIDX001` build in a proot-like aarch64 sandbox and were not
+  re-run. §5.4 adds a current v1.4 vs v1.3 comparison on two real GitHub trees
+  in the same style of sandbox; absolute timings are environment-specific and
+  noisy, and recall on arbitrary real codebases is not exhaustively measured
+  (the v1.4 comparison verified exact `matches` parity with v1.3 on the two
+  benchmark queries).
 
 ---
 
@@ -695,8 +766,8 @@ Fresh captures and full compact examples are in `README.md`.
   `goose build gprobe.goose` (Goose v2026.6, runtime `946b329085cc`, gcc
   13.3.0). The test harness and benchmarks execute `./gprobe` directly; none
   use `goose run`.
-- **Tests:** `python3 tests/run_tests.py` — **37/37 passed** on 2026-12-23
-  (the previous 32 tests plus 5 relational pattern-mode tests listed below).
+- **Tests:** `python3 tests/run_tests.py` — **40/40 passed** on 2026-12-24
+  (the previous 37 tests plus 3 advisory bloom-sidecar tests listed below).
   `tests/ref_impl.py` is an independent brute-force implementation (scans
   directly, no index/winnowing, mirrors language-aware lexer rules, adaptive
   partial floor, deterministic semantic term extraction/cosine, and pattern
@@ -744,22 +815,26 @@ Fresh captures and full compact examples are in `README.md`.
 | 35 | `test_pattern_bindings_wildcards_backtracking_and_reference` | Repeated `$fn ( $x , $x )` requires identical tokens across occurrences with backtracking/unbinding; leading/trailing/consecutive `...` normalize; leftmost non-greedy occurrence line; exact captures/score; reference agrees; repeated wildcard gaps over 400 identical tokens fail under a 15s timeout via failed-state memoization. |
 | 36 | `test_pattern_errors_schema_and_plugin_contract` | One-token and `$_` any-token patterns allowed; exact pattern key sets; `pattern_empty` for dots-only and `pattern_too_complex` for >64 variables / >32 gaps; invalid mode usage; plugin exposes pattern mode/captures/description. |
 | 37 | `test_pattern_live_scan_no_match_and_incremental` | Empty match set; in-place edit with `--trust` still matched from live file scan; added file with `--incremental` updates index; comments/strings ignored; reference agrees. |
+| 38 | `test_bloom_sidecar_pattern_live_safety_and_recovery` | Sidecar skips definite pattern misses (`scanned=0`); in-place edit under `--trust` still matches despite stale sidecar; missing and old/corrupt sidecars fall back to live scanning; index rebuild restores `GPBLM005`. |
+| 39 | `test_bloom_sidecar_semantic_synonym_and_live_edit` | Canonical semantic bloom respects the synonym table; bloom-negative file gaining query terms in place is still scanned live under `--trust` and matches. |
+| 40 | `test_bloom_sidecar_migration_checksum_and_rename` | Trailing checksum flip rejects sidecar; missing sidecar is regenerated for reused unchanged files without marking index updated; renamed file gets rekeyed bloom entry and still skips correctly. |
 
 Reproduce with `python3 tests/run_tests.py` after building; the current run
-reported 37 PASS, 0 FAIL.
+reported 40 PASS, 0 FAIL.
 
 ---
 
-## 5. Performance benchmarks (historical pre-upgrade capture)
+## 5. Performance benchmarks (historical synthetic capture + v1.4 real repositories)
 
-**Provenance caveat:** every number in this section comes from existing
+**Provenance caveat:** every number in §5.1–§5.3 comes from existing
 exports in `bench/results/` captured on 2026-12-22 from the earlier
 `GPIDX001` build, before incremental metadata v2, language-aware lexing,
-short-snippet support, pattern mode, and semantic mode were added. They are retained as a
-historical baseline and were **not re-run** for this revision. The current
-build's performance was not re-measured here; the current `GPIDX003` index
-stores additional per-directory/file metadata and all per-file fingerprints, so
-current index size/timing may differ. No new benchmark numbers are claimed.
+short-snippet support, pattern mode, semantic mode, and the v1.4 bloom
+prefilter were added. They are retained as a historical baseline and were
+**not re-run** for this revision. The current `GPIDX003` index stores
+additional per-directory/file metadata and all per-file fingerprints, so
+current index size/timing may differ. §5.4 below is a separate, current v1.4
+vs v1.3 comparison on two real repositories.
 
 ### 5.1 Fixture and method (pre-upgrade capture)
 
@@ -817,9 +892,46 @@ structural clones across the tree, ranked with typed results.
   only enumerate paths and perform no query matching; reported for context, not
   equivalent matching tools.
 - **Gate result: PASS on the historical capture.** The current revision passed
-  the 37/37 correctness suite; it has not been re-benchmarked here, so the
-  historical performance gate should not be assumed unchanged without re-running
-  §5.1.
+  the 40/40 correctness suite; the historical synthetic performance gate was
+  not re-run, so it should not be assumed unchanged without re-running §5.1.
+  The current v1.4 comparison in §5.4 measures relative speedups over v1.3 on
+  real repositories, not absolute gates versus `rg`/`grep`.
+
+### 5.4 v1.4 real-repository comparison (2026-12-24)
+
+Two public GitHub repositories were cloned at pinned commits, indexed fresh
+with the v1.4 binary (`GPIDX003` + `GPBLM005` sidecar), and queried with both
+v1.3 (`14cedb7`, ignores sidecar) and v1.4 against the same cache using
+`--trust --top 1`. The pattern query was `isinstance ( $x , str )`; the
+semantic query was `retry_request(session, timeout, verify_certificate, proxy)`
+preceded by a comment. Output `matches` arrays (paths, scores, lines, captures,
+semantic terms) were checked equal between v1.3 and v1.4; fresh benchmark
+caches started from a full index with sidecar present. Workloads:
+
+- Flask `49943b5` (203 indexed files, ~3.5 MB; v1.4 index 494,704 bytes,
+  sidecar 219,233 bytes): pattern 3 matches, semantic 19 matches.
+- Django `bb4be85` (4,950 indexed files, ~85 MB; v1.4 index 6,450,050 bytes,
+  sidecar 5,419,926 bytes): pattern 116 matches, semantic 441 matches.
+
+| Repo | Mode | Runs (warmup) | v1.3 median | v1.4 median | Speedup | v1.3 → v1.4 `scanned` |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Flask | pattern | 15 (4) | 305.5 ms | 185.8 ms | 1.64× | 200 → 21 |
+| Flask | semantic | 15 (4) | 310.7 ms | 272.7 ms | 1.14× | 203 → 125 |
+| Django | pattern | 5 (2) | 7,060.5 ms | 3,760.7 ms | 1.88× | 4,905 → 226 |
+| Django | semantic | 5 (2) | 6,975.3 ms | 5,676.7 ms | 1.23× | 4,950 → 1,766 |
+
+Method/caveats: hyperfine warmup/runs as shown; medians reported because the
+sandbox filesystem is noisy (Flask individual runs varied by hundreds of
+milliseconds, Django by seconds). The sandbox is Linux aarch64 with high
+per-syscall overhead; absolute numbers are environment-specific and these
+speedups are not a general guarantee. v1.4's pattern gain comes from the bloom
+prefilter plus lazy depth/equality-class/memo setup; semantic gain is smaller
+because common query terms (`request`, `check`, etc.) keep many files as bloom
+candidates and skipped files still require a live `lstat` to detect in-place
+edits. Fresh Django full rebuild took 20.7 s with v1.4 vs 22.0 s with v1.3
+(one run each, sidecar included, noisy). `stats.scanned` is not directly
+comparable across versions because v1.4 intentionally counts only files
+actually re-read/tokenized after preflight.
 
 ---
 
@@ -861,10 +973,11 @@ Zod pattern is V1 legacy; V2 uses `Plugin.define` + `ctx.tool.transform`):
   used (including `$GPROBE_CACHE_DIR` if present in the server environment).
 - Description states structural/search guidance, relational pattern mode
   (metavariables/captures, `$_`, scope-aware `...` gaps, recursive-function
-  example, live scan), semantic mode caveat (deterministic canonical-term
-  cosine, **not** neural embeddings), short snippet floor ≥4 tokens (pattern
-  ≥1 non-wildcard token), incremental/full/refresh/trust behavior, and
-  contrast with native grep/regex.
+  example, live scan with advisory bloom prefilter), semantic mode caveat
+  (deterministic canonical-term cosine, **not** neural embeddings, live scan
+  with advisory prefilter), short snippet floor ≥4 tokens (pattern ≥1
+  non-wildcard token), incremental/full/refresh/trust behavior, and contrast
+  with native grep/regex.
 - Tool description says the index persists in `~/.cache/gprobe` and updates
   incrementally when directory metadata changes; both the tool description and
   the `incremental` input schema describe a per-file `size/mtime_ns/ctime_ns/
@@ -893,7 +1006,7 @@ Verification history:
   `test_pattern_errors_schema_and_plugin_contract` additionally checks
   `"pattern"`, `captures`, `pattern_tokens`, `scope-aware`, and
   `recursive-function` in the plugin source. A live OpenCode server was not
-  re-tested for the v1.3 plugin revision.
+  re-tested for the v1.4 plugin revision.
 
 ### 6.2 Integration paths (chosen and alternatives)
 
@@ -934,20 +1047,20 @@ desired.
 | No modification of `/usr/bin`, `/bin`, `/etc`, or system configuration for deliverable | Satisfied; only `~/.local/bin`, `~/.config/opencode/plugins`, `~/.cache` used. |
 | Do not shadow GNU/OpenCode tools | Satisfied; tool is `gprobe_search` in separate `gprobe` namespace. |
 | Hot path must not call `rg`, `fd`, `grep`, `find` | Satisfied; verified by source imports/externs and `ldd` (libc/libm only). |
-| Correctness ≥ 10 tests incl. empty, Unicode, binary, symlinks, permission-denied, reference comparison | Satisfied; 37/37 pass on current build (plus incremental, language, short-snippet, pattern, semantic, corruption, schema tests). |
-| Benchmark 10k–100k files, warm cache median + p95 vs listed tools | Historical pre-upgrade capture exists (30k files, hyperfine exports/summary table); not re-run for current v3 build. |
-| Ship only if faster than closest existing tool on defined workload | Historical pre-upgrade gate PASS (§5.3); current build not re-benchmarked in this revision. |
+| Correctness ≥ 10 tests incl. empty, Unicode, binary, symlinks, permission-denied, reference comparison | Satisfied; 40/40 pass on current build (plus incremental, language, short-snippet, pattern, semantic, bloom sidecar, corruption, schema tests). |
+| Benchmark 10k–100k files, warm cache median + p95 vs listed tools | Historical pre-upgrade capture exists (30k files, hyperfine exports/summary table); not re-run for current build. §5.4 adds a current v1.4 vs v1.3 real-repository comparison. |
+| Ship only if faster than closest existing tool on defined workload | Historical pre-upgrade gate PASS (§5.3); v1.4 improves pattern/semantic live scans over v1.3 on two real repositories (§5.4). |
 | First-class typed OpenCode tool calling Goose binary with structured args and parsed typed JSON; no name collision | Satisfied in source and contract test; prior live test predates new options; no live server re-test this revision. |
 | No unfounded uniqueness claims; honest limitations; rollback | Satisfied; §2, §3.5, §6.3. |
 
 ## 8. Artifacts
 
-- `gprobe.goose` — implementation (2,970 lines of Goose)
+- `gprobe.goose` — implementation (3,529 lines of Goose)
 - `sys.c` — POSIX adapter (84 lines)
 - `gprobe.build` — build manifest
-- `tests/run_tests.py` — 37-test suite (1,619 lines)
+- `tests/run_tests.py` — 40-test suite (1,740 lines)
 - `tests/ref_impl.py` — independent structural + pattern + semantic reference (617 lines)
-- `opencode-plugin/index.ts` — OpenCode V2 plugin (315 lines)
+- `opencode-plugin/index.ts` — OpenCode V2 plugin (317 lines)
 - `bench/gen_fixture.py`, `query.ts`, `query_renamed.ts`, `oracle_names.txt`, `run_bench.sh`, `summarize.py`, `bench/results/res-*.json` (pre-upgrade benchmark captures)
 - `README.md`, `LICENSE` (MIT for the original source), `THIRD_PARTY_NOTICES.md`
 - `docs/REPORT.md` — this report
