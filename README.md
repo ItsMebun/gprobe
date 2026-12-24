@@ -1,8 +1,8 @@
 # gprobe
 
-**Query-by-example structural clone search, relational shape patterns, and a deterministic lexical-semantic mode, built in Goose and embedded as a typed OpenCode tool.**
+**Query-by-example structural clone search, relational shape patterns, a deterministic lexical-semantic mode, and fix-sibling patch search, built in Goose and embedded as a typed OpenCode tool.**
 
-`gprobe` takes a code block and finds files with the same **token structure** — exact copies, renamed copies, and close partial clones — ranked by shape and literal similarity. It also has `--mode pattern`, a language-agnostic relational token-shape pattern mode with metavariable captures and scope-aware gaps (for questions like “find recursive functions that call themselves”), and `--mode semantic`, a deterministic lexical-term cosine similarity search over canonical identifier/keyword terms (**not** neural embeddings). It has a persistent versioned fingerprint index with incremental per-file metadata reuse, a language-aware heuristic lexer, and exposes results through the first-class OpenCode tool `gprobe_search`. Pattern and semantic modes keep a live-scan correctness contract, with a v1.4 advisory per-file bloom sidecar that lets unchanged files proven non-matching be skipped without losing live-edit detection.
+`gprobe` takes a code block and finds files with the same **token structure** — exact copies, renamed copies, and close partial clones — ranked by shape and literal similarity. It also has `--mode pattern`, a language-agnostic relational token-shape pattern mode with metavariable captures and scope-aware gaps (for questions like “find recursive functions that call themselves”), `--mode semantic`, a deterministic lexical-term cosine similarity search over canonical identifier/keyword terms (**not** neural embeddings), and `gprobe patch`, which infers the pre-fix shape and fix delta from a unified diff or before/after files to find unfixed structural siblings for review. It has a persistent versioned fingerprint index with incremental per-file metadata reuse, a language-aware heuristic lexer, and exposes results through the first-class OpenCode tool `gprobe_search`. Pattern, semantic, and patch modes keep a live-scan correctness contract, with a v1.4 advisory per-file bloom sidecar that lets unchanged files proven non-matching be skipped without losing live-edit detection.
 
 Example output from a small temporary demo tree with relative paths (current build, `elapsed_ms` varies per run; see [CLI usage](#cli-usage) for the full schema):
 
@@ -24,6 +24,7 @@ $ gprobe query tree --query query.ts --cache index.gpb --top 3
 - [Install](#install)
 - [CLI usage](#cli-usage)
 - [Pattern mode](#pattern-mode)
+- [Patch mode](#fix-sibling-patch-mode-gprobe-patch)
 - [Semantic mode](#semantic-mode)
 - [Incremental index updates](#incremental-index-updates)
 - [OpenCode integration](#opencode-integration)
@@ -81,7 +82,8 @@ See [Prior art and scope](#prior-art-and-scope) for an honest discussion of what
 
 - **Query by example** — pass a file or inline code snippet; structural/semantic queries need at least **4 tokens** (short snippets are supported).
 - **Relational shape patterns** — `--mode pattern` matches a token-shape pattern across indexed files without an AST grammar: literal identifiers match raw bytes, keywords match their own keyword code, numbers/strings match `NUM`/`STR`, `$name` binds one identifier token with repeated-use equality, `$_` matches any one token, and `...` is a scope-aware gap. Returns `captures`, compactness `score`, and one match per file. Pattern queries need at least **1 non-wildcard token**.
-- **Three structural match classes** — `exact`, `renamed`, and `partial`; pattern mode returns `kind: "pattern"`; semantic mode returns `kind: "semantic"`.
+- **Three structural match classes** — `exact`, `renamed`, and `partial`; pattern mode returns `kind: "pattern"`; semantic mode returns `kind: "semantic"`; patch mode returns `kind: "patch_sibling"`.
+- **Fix-sibling patch search (`gprobe patch`)** — accepts a unified diff (`--diff <file>`) or before/after files (`--before <file> --after <file>`), parses/tokenizes the pre-fix and post-fix spans directly without invoking git, requires 4–1000 tokens on each side, and live-scans indexed files for unfixed structural siblings. It excludes the diff target path and already-fixed copies (post-fix raw tokens for same-shape changes, post-fix changed shape near the match for structural changes), uses the advisory bloom prefilter when the changed pre-fix span contains stable keyword/punctuation anchors, ranks matches by `0.70 * shape_coverage + 0.30 * raw_agreement`, and includes a review-only disclaimer. It is a review assistant, not a dataflow/taint analyzer, security oracle, or auto-patcher; see [Fix-sibling patch mode](#fix-sibling-patch-mode-gprobe-patch).
 - **Language-aware heuristic lexer** — extension and interpreter-basename shebang detection select comment/string rules for Python, C, C++, Java, TypeScript, JavaScript, Rust, Go, shell, YAML, TOML, Ruby, and an unknown-language fallback. It is still a tokenizer, not a grammar-aware parser.
 - **Persistent fingerprint index (v3)** — `GPIDX003`, storing per-file metadata (size, mtime and ctime in ns, language, token count, fingerprint range) and per-file fingerprints so unchanged files can be reused without re-tokenization. Same-size + same-mtime in-place edits are detected through ctime changes.
 - **Advisory bloom prefilter for live scans (v1.4)** — pattern and semantic queries may use a best-effort sidecar at `cache + ".bloom"` (`GPBLM005`) holding per-file raw-token and canonical-term 4096-bit blooms, metadata, and a checksum. A file is skipped only when its sidecar metadata matches the index, the bloom proves the query cannot match, and a live `lstat` confirms the same size/mtime/ctime; bloom candidates, metadata changes, and missing/corrupt/old sidecars fall back to reading and tokenizing the live file. `stats.scanned` now counts files actually re-read/tokenized after this preflight (an intentional v1.4 change from counting all indexed files).
@@ -90,10 +92,10 @@ See [Prior art and scope](#prior-art-and-scope) for an honest discussion of what
 - **Exact verification** — KMP full normalized containment, else longest-common-substring DP over normalized tokens; raw-token agreement contributes to score and classification.
 - **Adaptive partial threshold** — `14` tokens for normal queries (`qlen >= 14`); `ceil(0.65 * qlen)` for short queries (`qlen < 14`), at least 3 at the 4-token floor.
 - **Ranked output** — structural `score = 0.70 * shape + 0.30 * exact`; pattern `score = pattern_tokens / matched_tokens` (compactness); semantic cosine score with `query_coverage` and shared canonical terms.
-- **Structured JSON** with stable schema tags (`gprobe.result.v1`, `gprobe.index.v1`) and structured error codes.
+- **Structured JSON** with stable schema tags (`gprobe.result.v1`, `gprobe.index.v1`) and structured error codes. Additive `mode: "patch"` results include a `disclaimer`, changed-span metadata, and `shape`/`raw` scores.
 - **Cache validation** — directory manifest (mtime + ctime) + validated per-file metadata and acyclic posting chains; `--trust` skips directory validation for the fastest snapshot query but still rejects structurally corrupt caches.
 - **No external search process** — the hot path never invokes `rg`, `fd`, `grep`, or `find`. Only a small POSIX adapter for directory traversal/stat is written in C.
-- **OpenCode V2 plugin** — registers the typed tool `gprobe_search` in the `gprobe` namespace with mode, incremental, full/refresh, snippet, and score options.
+- **OpenCode V2 plugin** — registers the typed tool `gprobe_search` in the `gprobe` namespace with mode, incremental, full/refresh, snippet, score, and patch (`diff_path` or `before_path`+`after_path`) options.
 
 ---
 
@@ -150,6 +152,13 @@ QUERY
        │                     (weight 1.0) & keywords (0.15); fold static
        │                     synonyms; live-scan with advisory bloom preflight,
        │                     compute TF cosine, report matches >= min_score
+       │
+       ├── gprobe patch ──► parse unified diff or before/after pair, trim
+       │                    common raw tokens to the changed span, tokenize
+       │                    before/after, live-scan indexed files with bloom
+       │                    preflight (when stable anchors exist in the changed
+       │                    span), exclude diff target and already-fixed matches,
+       │                    rank pre-fix siblings with a review-only disclaimer
        │
        └── mode=structural
              │
@@ -322,6 +331,30 @@ Pattern JSON is additive on `gprobe.result.v1`: top-level `mode: "pattern"`; `qu
 
 ---
 
+### Fix-sibling patch mode (`gprobe patch`)
+
+`gprobe patch` is a flanking-edit **review assistant**: given a unified diff or a before/after pair, it infers the pre-fix token shape and changed span, then finds indexed files that still look like the pre-fix code rather than the fixed code. It does **not** run git or any external search process, does **not** perform dataflow/taint analysis, and does **not** prove that a sibling is vulnerable or patch files.
+
+Inputs and processing:
+
+1. `--diff <file>` parses unified diff text directly, picks the changed hunk with the most `+`/`-` lines, rebuilds pre-fix and post-fix hunk text from context/`-`/`+` lines, and records the post-fix target path (`+++ b/<path>` → `<path>`) for exclusion. New-file/deletion-only hunks without both pre- and post-fix code return `patch_empty`; malformed/absent hunks return `patch_invalid`. `--before <file> --after <file>` treats the tokenized files themselves as the pre-fix/post-fix query spans. `--diff` cannot be combined with `--before`/`--after`.
+2. Language is detected from the diff target path extension, else from `--after`/`--before` extension, else from a shebang; both pre- and post-fix spans require **4–1000 tokens** (`patch_too_short` / `patch_too_large`).
+3. Common raw tokens are trimmed from both ends to find the changed span. If the token streams are identical, it returns `patch_nochange`.
+4. Indexed files are live-scanned (same language-aware lexer and token-count floor as structural search). Advisory bloom preflight is enabled only when the changed pre-fix span contains stable keyword or punctuation token anchors; any accepted match span covers that changed span, so a file proved to contain none of those anchors cannot match. Identifier/literal-only changes have no stable changed-span anchors and therefore scan every indexed file live. Live metadata checks keep `--trust` safe for in-place edits.
+5. A candidate must match at least the adaptive partial floor with `matched_tokens / before_tokens >= --min-shape`, cover the changed span (or insertion boundary), and pass `score = 0.70 * shape + 0.30 * raw >= --min-score` (default 0.15). The diff target path is excluded; already-fixed copies are excluded by comparing the changed raw tokens to the post-fix tokens when token shapes are identical, or by checking for the post-fix changed shape near the match when shapes differ. Results sort by score desc, matched_tokens desc, file id asc, line asc; currently each file yields at most one best match.
+6. Each match reports `path`, `mode: "patch"`, `kind: "patch_sibling"`, `language`, `score`, `shape`, `raw`, `line`, `matched_tokens`, `query_tokens`, and an `explanation`. Top-level `disclaimer` states that results require manual review and are not a security oracle or auto-patcher.
+
+Example (diff changes `eval(x)` to `safeExec(x)`; the diff target `lib/fixed.js` and the already-fixed copy `lib/fixed_copy.js` are not returned, leaving the unfixed sibling):
+
+```sh
+$ gprobe patch tree --diff fix.diff --cache index.gpb
+{"schema":"gprobe.result.v1","ok":true,"mode":"patch","query":{"mode":"patch","source":"diff","language":"javascript","before_tokens":15,"after_tokens":15,"changed_before_tokens":1,"changed_after_tokens":1,"excluded_path":"lib/fixed.js"},"disclaimer":"structural review assistant: finds pre-fix sibling shapes, not a security oracle or auto-patcher; review manually","matches":[{"path":"lib/sibling.js","mode":"patch","kind":"patch_sibling","language":"javascript","score":0.92,"shape":1.0,"raw":0.7333,"line":1,"matched_tokens":15,"query_tokens":15,"explanation":"matches the pre-fix token shape across the changed region and lacks the post-fix signature; manual review required"}],"stats":{"root":"tree","mode":"patch","index":"rebuilt","index_bytes":614,"files":4,"dirs":2,"reused_files":0,"updated_files":0,"added_files":4,"removed_files":0,"renamed_files":0,"scanned":3,"preflight_skipped":0,"excluded_files":1,"total_matches":1,"returned":1,"elapsed_ms":31.722154}}
+```
+
+Patch mode is additive on `gprobe.result.v1`; see the schema tables under [CLI usage](#cli-usage). Error codes specific to patch mode: `patch_read_failed`, `patch_invalid`, `patch_too_large`, `patch_binary`, `patch_empty`, `patch_too_short`, `patch_nochange`.
+
+---
+
 ### Deterministic lexical-semantic mode
 
 `--mode semantic` (or plugin `mode: "semantic"`) is **not** neural embeddings, machine learning, an LLM, or a trained model. It is deterministic lexical similarity:
@@ -382,7 +415,7 @@ goose build gprobe.goose
 Current version output:
 
 ```text
-gprobe 1.4 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, advisory bloom prefilter)
+gprobe 1.5 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, fix-sibling patch search, advisory bloom prefilter)
 ```
 
 `goose build` reads `gprobe.build`:
@@ -437,6 +470,10 @@ gprobe query <root> --query <file> [--cache <file>] [--top N]
                     [--min-shape 0.65] [--min-score 0.15]
                     [--mode structural|pattern|semantic]
                     [--refresh] [--full] [--incremental] [--trust]
+gprobe patch <root> (--diff <file> | --before <file> --after <file>)
+                    [--cache <file>] [--top N]
+                    [--min-shape 0.65] [--min-score 0.15]
+                    [--refresh] [--full] [--incremental] [--trust]
 gprobe version
 ```
 
@@ -446,11 +483,14 @@ There is no `--help` flag; `gprobe` with no arguments or `gprobe help` returns a
 | --- | --- | --- |
 | `<root>` | required | Directory to index or search. Trailing `/` characters are trimmed (except for `/` itself). |
 | `--cache <file>` | default cache path | Index file path. Default is `$GPROBE_CACHE_DIR` if set, else `$HOME/.cache/gprobe/gprobe-<16-hex>.gpb` (fallback `/tmp/gprobe-cache/...` if `HOME` is unavailable); the default directory is created automatically, while a custom `--cache` parent directory must already exist. |
-| `--query <file>` | required for `query` | Query code file: non-empty, ≤ 4 MiB, non-binary (NUL not in first 8192 bytes). Structural/semantic: 4–4000 tokens (<4 → `query_too_short`). Pattern: 1–4000 tokens with at least one non-wildcard token (`pattern_empty` / `pattern_too_complex`). Over 4 MiB / empty / >4000 tokens → `query_too_large`. |
+| `--query <file>` | required for `query` | Query code file: non-empty, ≤ 4 MiB, non-binary (NUL not in first 8192 bytes). Structural/semantic: 4–4000 tokens (<4 → `query_too_short`). Pattern: 1–4000 tokens with at least one non-wildcard token (`pattern_empty` / `pattern_too_complex`). Over 4 MiB / empty / >4000 tokens → `query_too_large`. Rejected with `patch`. |
+| `--diff <file>` | required for `patch` unless `--before`/`--after` | Unified diff file (≤ 4 MiB) for fix-sibling search; the changed hunk with the most `+`/`-` lines is used and the `+++` target path is excluded. Cannot be combined with `--before`/`--after`. |
+| `--before <file>` | required with `--after` for `patch` | Pre-fix code file/snippet (≤ 4 MiB, 4–1000 tokens). Inferred as the query shape. Cannot be combined with `--diff`. |
+| `--after <file>` | required with `--before` for `patch` | Post-fix code file/snippet (≤ 4 MiB, 4–1000 tokens). Used to infer the fix delta and exclude already-fixed matches. Cannot be combined with `--diff`. |
 | `--mode structural\|pattern\|semantic` | `structural` | `structural` = token-shape clone search; `pattern` = language-agnostic relational token-shape pattern with captures and scope-aware gaps; `semantic` = deterministic canonical-term lexical cosine (not neural embeddings). |
 | `--top N` | `20` | Maximum matches returned (1–1000 for CLI; plugin caps 1–100). `stats.returned` reflects the cap; `stats.total_matches` counts all matches before the cap. |
-| `--min-shape F` | `0.65` | Structural mode: minimum `matched_tokens / query_tokens` for a match. Range 0.0–1.0. Ignored in pattern and semantic modes. |
-| `--min-score F` | `0.15` | Semantic mode: minimum cosine similarity score. Range 0.0–1.0. Ignored in structural and pattern modes. |
+| `--min-shape F` | `0.65` | Structural and patch modes: minimum `matched_tokens / query_tokens` (or `before_tokens`) for a match. Range 0.0–1.0. Ignored in pattern and semantic modes. |
+| `--min-score F` | `0.15` | Semantic and patch modes: minimum cosine similarity (semantic) or `0.70 * shape + 0.30 * raw` (patch) score. Range 0.0–1.0. Ignored in structural and pattern modes. |
 | `--refresh` | off | Force a full index rebuild before searching (`index`: mode `rebuilt`; `query`: `stats.index: "rebuilt"`). Alias of `--full` in effect. |
 | `--full` | off | Force a full index rebuild instead of reusing unchanged files. Same effect as `--refresh`; takes precedence if combined with `--incremental`. |
 | `--incremental` | off | Force a per-file metadata diff (path, size, mtime_ns, ctime_ns, language) and reuse unchanged files' tokens/fingerprints even when directory mtimes match. On `gprobe index` this is already the default behavior with a compatible cache; on `query` it detects in-place edits, including same-size + same-mtime writes whose ctime changed. Conflicts with `--trust`. |
@@ -460,8 +500,8 @@ Notes on flag scope/precedence:
 
 - `--refresh`/`--full` win over `--incremental` when both are passed (no conflict error).
 - `--incremental` and `--trust` together return a `usage` error with exit code 2.
-- The CLI parses the common option set for both subcommands; query-only options such as `--mode`, `--min-score`, `--min-shape`, `--query`, and `--trust` are parsed but have no effect on `index`. `index` with `--incremental` behaves like plain `index`.
-- Value-taking options (`--query`, `--cache`, `--top`, `--min-shape`, `--min-score`, `--mode`) reject a missing value with a structured `usage` error (exit 2); unknown options also return `usage`.
+- The CLI parses the common option set for all subcommands; query-only options such as `--mode`, `--min-score`, `--min-shape`, `--query`, and `--trust` are parsed but have no effect on `index`. `index` with `--incremental` behaves like plain `index`. `--diff`/`--before`/`--after` are only valid with `patch`; `--query` is rejected with `patch`; `--diff` and `--before`/`--after` cannot be combined. `--mode` is ignored by `patch`.
+- Value-taking options (`--query`, `--cache`, `--top`, `--min-shape`, `--min-score`, `--mode`, `--diff`, `--before`, `--after`) reject a missing value with a structured `usage` error (exit 2); unknown options also return `usage`.
 - `--cache` is not exposed by the OpenCode plugin; plugin calls use the binary's default cache path (including `$GPROBE_CACHE_DIR` if set in the plugin's environment).
 
 ### Fresh captured examples
@@ -538,7 +578,8 @@ Top-level fields:
 | --- | --- |
 | `schema` | `"gprobe.result.v1"` |
 | `ok` | `true` on success, `false` on error |
-| `mode` | `"structural"`, `"pattern"`, or `"semantic"` (top level) |
+| `mode` | `"structural"`, `"pattern"`, `"semantic"`, or `"patch"` (top level) |
+| `disclaimer` | Patch mode only: review-assistant disclaimer string |
 | `query` | Query metadata object |
 | `matches` | Array of ranked matches (empty array on success with none) |
 | `stats` | Index/search statistics |
@@ -548,10 +589,14 @@ Top-level fields:
 
 | Field | Mode | Description |
 | --- | --- | --- |
-| `path` | all | Query path string as supplied to `--query` |
-| `mode` | all | `"structural"` / `"pattern"` / `"semantic"` |
+| `path` | query modes | Query path string as supplied to `--query` (absent in patch mode) |
+| `mode` | all | `"structural"` / `"pattern"` / `"semantic"` / `"patch"` |
+| `source` | patch | `"diff"` or `"before_after"` |
 | `language` | all | Detected query language string |
-| `tokens` | all | Normalized query token count (≥ 4 for structural/semantic; ≥ 1 non-wildcard for pattern) |
+| `tokens` | query modes | Normalized query token count (≥ 4 for structural/semantic; ≥ 1 non-wildcard for pattern) |
+| `before_tokens`, `after_tokens` | patch | Token counts of the pre-fix and post-fix patch spans |
+| `changed_before_tokens`, `changed_after_tokens` | patch | Token counts in the trimmed changed span on each side |
+| `excluded_path` | patch | Diff target relative path excluded by `--diff`, or `""` for before/after |
 | `fingerprints` | structural, semantic | Winnowed query fingerprint count (0 for <14 tokens) |
 | `min_shape` | structural | Effective structural threshold |
 | `pattern_tokens` | pattern | Non-wildcard pattern token count |
@@ -566,12 +611,14 @@ Pattern match fields: `path`, `mode` (`"pattern"`), `kind` (`"pattern"`), `langu
 
 Semantic match fields: `path`, `mode` (`"semantic"`), `kind` (`"semantic"`), `language`, `score`, `query_coverage`, `shared_terms` (sorted canonical term names), `shared_count`, `explanation` (human-readable string starting `"cosine similarity over canonical identifier/keyword terms; shared: ..."`).
 
+Patch match fields: `path`, `mode` (`"patch"`), `kind` (`"patch_sibling"`), `language`, `score`, `shape` (matched pre-fix token coverage), `raw` (raw-token agreement ratio), `line` (1-based line of first matched candidate raw token), `matched_tokens`, `query_tokens` (pre-fix token count), `explanation` (review reminder string).
+
 `stats` fields:
 
 | Field | Modes | Description |
 | --- | --- | --- |
 | `root` | all | Root argument (trailing slashes trimmed) |
-| `mode` | all | `"structural"` / `"pattern"` / `"semantic"` |
+| `mode` | all | `"structural"` / `"pattern"` / `"semantic"` / `"patch"` |
 | `index` | all | `"rebuilt"` / `"updated"` / `"loaded"` |
 | `index_bytes` | all | Size of index file read |
 | `files` | all | Indexed file count |
@@ -579,7 +626,9 @@ Semantic match fields: `path`, `mode` (`"semantic"`), `kind` (`"semantic"`), `la
 | `reused_files`, `updated_files`, `added_files`, `removed_files`, `renamed_files` | all | File accounting from the index action (full rebuild counts all indexed files as added, reuse 0; loaded reports reused = files) |
 | `candidates` | structural | Candidate files collected from postings or fallback |
 | `verified` | structural | Candidates successfully re-read and tokenized for verification |
-| `scanned` | pattern, semantic | Files successfully re-read/tokenized in the live scan after the advisory bloom preflight (v1.4 semantics change; files skipped as definite non-candidates are not counted) |
+| `scanned` | pattern, semantic, patch | Files successfully re-read/tokenized in the live scan after the advisory bloom preflight (v1.4 semantics change; files skipped as definite non-candidates are not counted) |
+| `preflight_skipped` | patch | Files skipped by bloom preflight or the raw-anchor check before tokenization |
+| `excluded_files` | patch | Indexed files excluded because they match the diff target path (0 for before/after) |
 | `total_matches` | all | Matches found before `--top` cap |
 | `returned` | all | Matches emitted after `--top` cap |
 | `elapsed_ms` | all | Wall-clock processing time in milliseconds |
@@ -602,7 +651,7 @@ Errors exit with code `2` and emit JSON:
 {"schema":"gprobe.result.v1","ok":false,"error":{"code":"query_too_short","message":"query needs at least 4 tokens"}}
 ```
 
-Error codes: `usage`, `root_missing`, `query_read_failed`, `query_binary`, `query_too_large`, `query_too_short`, `pattern_empty`, `pattern_too_complex`, `cache_write_failed`, `cache_read_failed`, `cache_corrupt`.
+Error codes: `usage`, `root_missing`, `query_read_failed`, `query_binary`, `query_too_large`, `query_too_short`, `pattern_empty`, `pattern_too_complex`, `patch_read_failed`, `patch_invalid`, `patch_too_large`, `patch_binary`, `patch_empty`, `patch_too_short`, `patch_nochange`, `cache_write_failed`, `cache_read_failed`, `cache_corrupt`.
 
 ---
 
@@ -678,7 +727,10 @@ Binary resolution: plugin option `binary` (passed via `ctx.options`, e.g. `{ "bi
 | `root` | string | Directory to search; relative paths resolve from project directory; defaults to current project location |
 | `query_path` | string | Path to query code file; absolute or relative (checked relative to `root`, then project directory) |
 | `snippet` | string | Inline code or pattern used as the query (written to a temporary `query.txt` file, cleaned up after the call); must be non-empty; ≥4 tokens for structural/semantic, ≥1 non-wildcard token for pattern |
-| `mode` | `"structural"` \| `"semantic"` \| `"pattern"` | Search mode; default `structural` (the plugin validates this enum before invocation). Pattern mode returns `captures`, `pattern_tokens`, `line`, `matched_tokens`, and `explanation` |
+| `diff_path` | string | Patch mode: unified diff path (resolved relative to `root`, then project directory); invokes `gprobe patch --diff`. Cannot combine with query inputs or `before_path`/`after_path` |
+| `before_path` | string | Patch mode: pre-fix code path; must be paired with `after_path`; invokes `gprobe patch --before ... --after ...` |
+| `after_path` | string | Patch mode: post-fix code path; must be paired with `before_path` |
+| `mode` | `"structural"` \| `"semantic"` \| `"pattern"` | Query mode; default `structural` (the plugin validates this enum before invocation). Pattern mode returns `captures`, `pattern_tokens`, `line`, `matched_tokens`, and `explanation`. Not accepted with patch inputs |
 | `refresh` | boolean | Force full rebuild before search; alias of `full` |
 | `full` | boolean | Force full index rebuild instead of reusing unchanged files; same effect as `refresh` |
 | `incremental` | boolean | Force metadata diff (size/mtime_ns/ctime_ns/language) even when directory metadata matches, reusing unchanged fingerprints; conflicts with `trust_index` |
@@ -687,7 +739,7 @@ Binary resolution: plugin option `binary` (passed via `ctx.options`, e.g. `{ "bi
 | `min_shape` | number 0–1 | Structural mode only: minimum shape coverage (default 0.65) |
 | `min_score` | number 0–1 | Semantic mode only: minimum cosine similarity (default 0.15) |
 
-Provide exactly one of `query_path` or `snippet`; both or neither returns structured tool error (`ambiguous_query` / `missing_query`). Invalid `mode` returns `invalid_mode`; `incremental` + `trust_index` returns `invalid_options`; blank snippet returns `empty_snippet`. Spawn/parse failures return `gprobe_unavailable`, `gprobe_output_invalid`, or `gprobe_invocation_failed`.
+For query modes, provide exactly one of `query_path` or `snippet`; both or neither returns structured tool error (`ambiguous_query` / `missing_query`). For patch mode, provide `diff_path` or both `before_path` and `after_path` (patch inputs combined with query inputs/mode return `invalid_options`; incomplete patch inputs return `missing_patch_input`). Invalid query `mode` returns `invalid_mode`; `incremental` + `trust_index` returns `invalid_options`; blank snippet returns `empty_snippet`. Spawn/parse failures return `gprobe_unavailable`, `gprobe_output_invalid`, or `gprobe_invocation_failed`. Patch results include the CLI `disclaimer`; the plugin returns them as JSON without removing it.
 
 The plugin does not pass `--cache`, so it uses `gprobe`'s default cache location (`$GPROBE_CACHE_DIR` if set in the server environment, else `~/.cache/gprobe/gprobe-<hash>.gpb`).
 
@@ -698,6 +750,7 @@ The single-file global install at `~/.config/opencode/plugins/gprobe.ts` was ori
 - Use `gprobe_search` in `structural` mode when you have a function or code block and want to find exact, renamed, or near-duplicate implementations, including across languages by token shape.
 - Use `gprobe_search` in `pattern` mode when you know the token shape or a relation but not a full example — recursive self-calls, repeated identifiers (`$fn ( $x , $x )`), required control-flow tokens with `...` gaps, or cross-language shapes. Remember it is a token-shape pattern, not an AST grammar, and it scans indexed files live.
 - Use `gprobe_search` in `semantic` mode when you want deterministic lexical/canonical-term similarity (for example renamed concepts with shared words/synonyms), accepting that it is not neural semantic understanding.
+- Use `gprobe_search` patch inputs (`diff_path` or `before_path`+`after_path`) after fixing a bug pattern to find other files with the pre-fix token shape for manual review; treat results as leads, not proof, and do not auto-apply changes.
 - Use normal `grep`/regex for short phrases, exact identifiers, logs, and error messages; use longer queries/`min_score`/`min_shape` to reduce short-query false positives.
 
 ### Alternative integration paths
@@ -715,7 +768,7 @@ goose build gprobe.goose
 python3 tests/run_tests.py
 ```
 
-The suite has **40 tests** and compares output with `tests/ref_impl.py`, an independent brute-force Python implementation of the query semantics (including language-aware lexer rules, interpreter-basename shebangs, shell `#` word rules, adaptive partial floor, deterministic semantic search with score snapping, and relational pattern compilation/matching).
+The suite has **43 tests** and compares output with `tests/ref_impl.py`, an independent brute-force Python implementation of the query semantics (including language-aware lexer rules, interpreter-basename shebangs, shell `#` word rules, adaptive partial floor, deterministic semantic search with score snapping, and relational pattern compilation/matching).
 
 Coverage includes:
 
@@ -734,6 +787,7 @@ Coverage includes:
 - short snippets 4–14 tokens indexed/found exactly, zero-fingerprint fallback, adaptive partial floor (`ceil(0.65q)`), short `.txt` plugin-like snippets
 - pattern mode: relational recursion with scope-aware gaps rejecting non-recursive/cross-function decoys; cross-language loops and shape rules (keywords/NUM/STR/literal identifiers); repeated `$name` equality with backtracking; failed-state memo regression for repeated wildcard gaps; `...` normalization; captures and compactness score; one-token and `$_` any-token patterns; `pattern_empty`/`pattern_too_complex`; live scan with `--trust` and `--incremental`; comments/strings ignored; independent reference agreement; plugin contract
 - advisory bloom sidecar: skips definite pattern/semantic misses while reporting reduced `stats.scanned`; respects canonical semantic synonyms; detects in-place edits under `--trust`; falls back safely on missing/corrupt/checksum-flipped/old sidecars; regenerates sidecar for unchanged caches without marking the index updated; and rekeys entries after rename
+- patch mode: diff-derived pre-fix span and schema; diff-target and already-fixed copy exclusion for same-shape raw and structural changes; literal-change no-anchor behavior; bloom preflight skips for changed-span anchors; live in-place edits under `--trust`; before/after Python mode; usage/read/invalid/empty/short/no-change/token-limit errors
 - semantic mode reference agreement, renamed/cross-language concept retrieval, short semantic snippet, deterministic ordering, normalization/shared-term checks, exact `score=1.0` accepted at `--min-score 1.0`, validation/errors
 - corrupt cache recovery: 2-node posting cycles, orphan postings, duplicate keys, empty-slot key pollution, invalid token/fingerprint/size/language fields, duplicate paths, old magic, and truncation boundaries all rebuild cleanly under `--trust` without hanging
 - duplicate occurrences and first-occurrence line numbers
@@ -883,6 +937,7 @@ Bloom false positives only cost an extra live read; false negatives cannot occur
 
 - **Heuristic lexer, not a parser** — comments and strings follow the extension/shebang-selected rules above, not language grammars. `#` is a comment in Python/YAML/TOML/Ruby and unknown fallback; in shell it starts a comment only at start or after whitespace/operator (so `${#var}` and `foo#bar` are preserved); it is tokenized in C/C++/Java/TS/JS/Rust/Go. Shebang detection matches interpreter token basenames (with `env` option skipping), not arbitrary substrings. Regex literals, JS template interpolation, Python string prefixes, Java text blocks, and Rust raw strings are not parsed as such. Cross-language matches mean token-shape similarity, not semantic equivalence.
 - **Pattern mode is heuristic token matching, not AST matching** — keywords match their exact keyword code, so `function` does not match `def`; identifiers/strings/numbers/punctuation follow the heuristic lexer above; gaps are scope-aware over delimiter depth only (`()`, `[]`, `{}`), so unbalanced delimiters or non-delimiter scopes can produce false positives/negatives; matching is leftmost/non-greedy and reports at most one match per file; it live-scans indexed files (with the advisory bloom prefilter, unchanged files proven not to contain literal anchors are skipped; patterns without literal anchors or files with matching anchors still cost live read/tokenization) and uses backtracking over gaps/metavariables with failed-state memoization; repeated wildcard gaps over repeated tokens collapse, but very large files or pathological patterns can still be slower than indexed modes. `--min-shape`/`--min-score` are ignored.
+- **Patch mode is a structural review assistant, not vulnerability detection** — it matches pre-fix token shapes via the heuristic lexer and excludes post-fix signatures; it does not analyze data flow, taint, reachability, sanitization, or semantics, and can miss siblings with different structure or false-positive on unrelated code sharing the shape. Matching covers the diff hunk/context only (`--diff`) or the supplied files (`--before`/`--after`); hunks without both pre- and post-fix code (e.g. new-file patches) return `patch_empty`. Completely identifier- or literal-only changed spans contain no stable keyword/punctuation anchor, so bloom preflight cannot skip files and every indexed file is live-read/tokenized. Currently each file yields at most one best match, and diff parsing handles standard unified hunk text only (no git invocation, timestamps/tabs trimmed heuristically).
 - **Semantic mode is deterministic lexical similarity, not neural embeddings** — no trained model/vectors/IDF/stemming beyond a fixed 17-concept synonym table; ASCII identifier/keyword terms only; common keywords and shared synonyms can cause false positives; it live-scans indexed files on every query, with the advisory bloom prefilter skipping unchanged files proven not to share any query canonical term; files sharing common terms remain candidates, so cost still grows with candidate bytes; `--min-score` default 0.15 is permissive; queries without identifier/keyword terms return no matches. Raw cosine scores above `0.999999999` are snapped to `1.0` so identical vectors pass `--min-score 1.0` and scores never exceed 1.0.
 - **Minimum query size** — queries need at least **4 tokens**; 2–3 token queries return `query_too_short` (`query needs at least 4 tokens`). Files under 4 tokens are skipped. Partial matches need at least 14 contiguous normalized tokens for `qlen >= 14`, or `ceil(0.65 * qlen)` for short queries `< 14` (at least 3 at the 4-token floor), plus `shape >= --min-shape`.
 - **Short-query false positives and cost** — queries under 14 tokens produce zero fingerprints, triggering full-scan verification of every indexed file; tiny shapes like `ID = ID ;` can match many files. A 4-token demo query matched all 5 demo files before `--top`. Use longer snippets, stricter `--min-shape`, or inspect `matched_tokens`/`score`.

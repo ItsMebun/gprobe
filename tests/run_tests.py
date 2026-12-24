@@ -1679,6 +1679,258 @@ def test_bloom_sidecar_migration_checksum_and_rename():
     return "sidecar checksum reject, unchanged-cache migration, and rename rekey all fall back safely"
 
 
+def test_patch_diff_rename_fixed_exclusion_and_schema():
+    env = Env()
+    write(os.path.join(env.root, "lib/fixed.js"), '''function run(x) {
+  safeExec(x);
+  return x;
+}
+''')
+    write(os.path.join(env.root, "lib/sibling.js"), '''function runOther(y) {
+  eval(y);
+  return y;
+}
+''')
+    write(os.path.join(env.root, "lib/literal.js"), '''function runThird(z) {
+  eval(z);
+  return z;
+}
+''')
+    write(os.path.join(env.root, "lib/fixed_copy.js"), '''function runCopy(w) {
+  safeExec(w);
+  return w;
+}
+''')
+    write(os.path.join(env.root, "lib/other.js"), NOISE)
+    diff = os.path.join(env.base, "fix.diff")
+    write(diff, '''diff --git a/lib/fixed.js b/lib/fixed.js
+--- a/lib/fixed.js
++++ b/lib/fixed.js
+@@ -1,4 +1,4 @@
+ function run(x) {
+-  eval(x);
++  safeExec(x);
+   return x;
+ }
+''')
+    doc, _ = env.run(["patch", env.root, "--diff", diff, "--cache", env.cache])
+    assert set(doc) == {"schema", "ok", "mode", "query", "disclaimer", "matches", "stats"}
+    assert doc["mode"] == "patch" and doc["ok"] is True
+    assert set(doc["query"]) == {
+        "mode", "source", "language", "before_tokens", "after_tokens",
+        "changed_before_tokens", "changed_after_tokens", "excluded_path"}
+    q = doc["query"]
+    assert q["source"] == "diff" and q["language"] == "javascript"
+    assert q["excluded_path"] == "lib/fixed.js"
+    assert q["changed_before_tokens"] == 1 and q["changed_after_tokens"] == 1
+    assert "not a security oracle" in doc["disclaimer"]
+    assert set(doc["stats"]) == {
+        "root", "mode", "index", "index_bytes", "files", "dirs", "reused_files",
+        "updated_files", "added_files", "removed_files", "renamed_files",
+        "scanned", "preflight_skipped", "excluded_files", "total_matches",
+        "returned", "elapsed_ms"}
+    assert doc["stats"]["mode"] == "patch" and doc["stats"]["excluded_files"] == 1
+    got = {m["path"]: m for m in doc["matches"]}
+    # The diff target is excluded by path; the already-fixed copy is excluded by
+    # the post-fix raw-token check even though its token shape is identical.
+    assert set(got) == {"lib/sibling.js", "lib/literal.js"}, got
+    for m in got.values():
+        assert m["mode"] == "patch" and m["kind"] == "patch_sibling"
+        assert m["language"] == "javascript" and m["line"] == 1
+        assert m["shape"] == 1.0 and m["matched_tokens"] == m["query_tokens"]
+        assert m["explanation"] and "manual review" in m["explanation"]
+        assert set(m) == {
+            "path", "mode", "kind", "language", "score", "shape", "raw",
+            "line", "matched_tokens", "query_tokens", "explanation"}
+    assert [m["score"] for m in doc["matches"]] == sorted(
+        [m["score"] for m in doc["matches"]], reverse=True)
+    return "patch diff derives pre-fix span, excludes fixed site/copy, and returns ranked siblings with stable schema"
+
+
+def test_patch_literal_bloom_live_scan_and_preflight():
+    env = Env()
+    write(os.path.join(env.root, "lib/fixed.js"), '''function hashIt(s) {
+  return crypto.createHash("sha256").update(s).digest("hex");
+}
+''')
+    write(os.path.join(env.root, "lib/sibling.js"), '''function hashOther(t) {
+  return crypto.createHash("md5").update(t).digest("hex");
+}
+''')
+    write(os.path.join(env.root, "lib/fixed_copy.js"), '''function hashCopy(u) {
+  return crypto.createHash("sha256").update(u).digest("hex");
+}
+''')
+    write(os.path.join(env.root, "lib/other.js"), '''function unrelated(alpha, beta) {
+  let total = alpha * beta;
+  return total;
+}
+''')
+    lit = os.path.join(env.base, "literal.diff")
+    write(lit, '''--- a/lib/fixed.js
++++ b/lib/fixed.js
+@@ -1,3 +1,3 @@
+ function hashIt(s) {
+-  return crypto.createHash("md5").update(s).digest("hex");
++  return crypto.createHash("sha256").update(s).digest("hex");
+ }
+''')
+    d0, _ = env.run(["patch", env.root, "--diff", lit, "--cache", env.cache])
+    assert [m["path"] for m in d0["matches"]] == ["lib/sibling.js"], d0
+    # Literal-only changes have no stable anchor in the changed span, so the
+    # bloom preflight must not claim skips; fixed copies still fail the raw check.
+    assert d0["stats"]["preflight_skipped"] == 0
+
+    # Structural operator change: '+' is a stable changed-span anchor, so the
+    # bloom preflight skips files that cannot contain it.
+    write(os.path.join(env.root, "lib/fixed.js"), '''function add(a, b) {
+  let result = a - b;
+  return result;
+}
+''')
+    write(os.path.join(env.root, "lib/sibling.js"), '''function addOther(x, y) {
+  let result = x + y;
+  return result;
+}
+''')
+    write(os.path.join(env.root, "lib/fixed_copy.js"), '''function addCopy(m, n) {
+  let result = m - n;
+  return result;
+}
+''')
+    write(os.path.join(env.root, "lib/other.js"), '''function unrelated(alpha, beta) {
+  let total = alpha * beta;
+  return total;
+}
+''')
+    write(os.path.join(env.root, "lib/clean.js"), '''function clean(a, b) {
+  return a * b;
+}
+''')
+    op = os.path.join(env.base, "operator.diff")
+    write(op, '''--- a/lib/fixed.js
++++ b/lib/fixed.js
+@@ -1,4 +1,4 @@
+ function add(a, b) {
+-  let result = a + b;
++  let result = a - b;
+   return result;
+ }
+''')
+    d1, _ = env.run(["patch", env.root, "--diff", op, "--cache", env.cache])
+    assert [m["path"] for m in d1["matches"]] == ["lib/sibling.js"], d1
+    assert d1["stats"]["excluded_files"] == 1
+    assert d1["stats"]["preflight_skipped"] >= 2, d1["stats"]
+    assert d1["stats"]["scanned"] < d1["stats"]["files"], d1["stats"]
+
+    # Live in-place edit under --trust: the sidecar metadata is stale, so the
+    # edited file is scanned live and the newly introduced sibling is found.
+    write(os.path.join(env.root, "lib/other.js"), '''function addLive(p, q) {
+  let result = p + q;
+  return result;
+}
+''')
+    d2, _ = env.run(["patch", env.root, "--diff", op, "--cache", env.cache,
+                     "--trust"])
+    assert {m["path"] for m in d2["matches"]} == {
+        "lib/sibling.js", "lib/other.js"}, d2
+    return "literal changes skip no anchors; structural anchors drive bloom skips while stale bloom still live-scans edits"
+
+
+def test_patch_before_after_multilang_and_errors():
+    env = Env()
+    write(os.path.join(env.root, "py/fixed.py"), '''def run(x):
+    safe_exec(x)
+    return x
+''')
+    write(os.path.join(env.root, "py/sibling.py"), '''def run_other(y):
+    eval(y)
+    return y
+''')
+    write(os.path.join(env.root, "py/noise.py"), '''def unrelated(a, b):
+    total = a * b
+    return total
+''')
+    before = os.path.join(env.base, "before.py")
+    after = os.path.join(env.base, "after.py")
+    write(before, "def run(x):\n    eval(x)\n    return x\n")
+    write(after, "def run(x):\n    safe_exec(x)\n    return x\n")
+    doc, _ = env.run(["patch", env.root, "--before", before, "--after", after,
+                      "--cache", env.cache])
+    assert doc["query"]["source"] == "before_after"
+    assert doc["query"]["language"] == "python"
+    assert doc["query"]["excluded_path"] == ""
+    # fixed.py has the post-fix raw token and is excluded; sibling.py is the
+    # pre-fix sibling.  Python shape detection comes from the file extension.
+    assert [m["path"] for m in doc["matches"]] == ["py/sibling.py"], doc
+    assert doc["stats"]["excluded_files"] == 0
+
+    diff_ok = os.path.join(env.base, "ok.diff")
+    write(diff_ok, '''--- a/a.py
++++ b/a.py
+@@ -1,3 +1,3 @@
+ def a():
+-    eval(x)
++    safe_exec(x)
+     return x
+''')
+    cases = [
+        (["patch", env.root], "usage"),
+        (["patch", env.root, "--before", before], "usage"),
+        (["patch", env.root, "--diff", diff_ok, "--before", before], "usage"),
+        (["patch", env.root, "--diff", diff_ok, "--query", before], "usage"),
+        (["query", env.root, "--query", before, "--diff", diff_ok], "usage"),
+        (["patch", env.root, "--diff", os.path.join(env.base, "missing.diff")],
+         "patch_read_failed"),
+        (["patch", env.root, "--before", os.path.join(env.base, "missing.py"),
+          "--after", after], "patch_read_failed"),
+    ]
+    for args, code in cases:
+        err, rc = env.run(args, expect_ok=False)
+        assert rc == 2 and err["ok"] is False and err["error"]["code"] == code, (args, err)
+        assert set(err) == {"schema", "ok", "error"}
+    bad = os.path.join(env.base, "bad.diff")
+    write(bad, "this is not a unified diff\n")
+    err, rc = env.run(["patch", env.root, "--diff", bad, "--cache", env.cache],
+                      expect_ok=False)
+    assert rc == 2 and err["error"]["code"] == "patch_invalid", err
+    err, rc = env.run(["patch", env.root, "--before", before, "--after", before,
+                       "--cache", env.cache], expect_ok=False)
+    assert rc == 2 and err["error"]["code"] == "patch_nochange", err
+    short_b = os.path.join(env.base, "short_b.py")
+    short_a = os.path.join(env.base, "short_a.py")
+    write(short_b, "x\n")
+    write(short_a, "y\n")
+    err, rc = env.run(["patch", env.root, "--before", short_b, "--after", short_a,
+                       "--cache", env.cache], expect_ok=False)
+    assert rc == 2 and err["error"]["code"] == "patch_too_short", err
+    empty_diff = os.path.join(env.base, "newfile.diff")
+    write(empty_diff, '''--- /dev/null
++++ b/new.js
+@@ -0,0 +1,3 @@
++function fresh() {
++  return 1;
++}
+''')
+    err, rc = env.run(["patch", env.root, "--diff", empty_diff,
+                       "--cache", env.cache], expect_ok=False)
+    assert rc == 2 and err["error"]["code"] == "patch_empty", err
+    over_b = os.path.join(env.base, "over_b.py")
+    over_a = os.path.join(env.base, "over_a.py")
+    write(over_b, "alpha " * 1001 + "\n")
+    write(over_a, "alpha " * 999 + " beta\n")
+    err, rc = env.run(["patch", env.root, "--before", over_b, "--after", over_a,
+                       "--cache", env.cache], expect_ok=False)
+    assert rc == 2 and err["error"]["code"] == "patch_too_large", err
+    plugin = open(os.path.join(HERE, "..", "opencode-plugin", "index.ts"),
+                  encoding="utf-8").read()
+    for needle in ("diff_path", "before_path", "after_path", "patch_sibling",
+                   'args = ["patch", root]', '"--diff"', '"--before"',
+                   '"--after"', "not a security oracle"):
+        assert needle in plugin, f"plugin missing {needle}"
+    return "before/after Python works; patch validates usage/read/diff/no-change/short/empty/limit errors; plugin exposes patch inputs"
+
+
 TESTS = [
     test_empty_dir,
     test_no_match,
@@ -1720,6 +1972,9 @@ TESTS = [
     test_bloom_sidecar_pattern_live_safety_and_recovery,
     test_bloom_sidecar_semantic_synonym_and_live_edit,
     test_bloom_sidecar_migration_checksum_and_rename,
+    test_patch_diff_rename_fixed_exclusion_and_schema,
+    test_patch_literal_bloom_live_scan_and_preflight,
+    test_patch_before_after_multilang_and_errors,
 ]
 
 

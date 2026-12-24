@@ -15,8 +15,8 @@ import { join, resolve, isAbsolute } from "node:path"
 
 interface GprobeMatch {
   path: string
-  mode?: "structural" | "semantic" | "pattern"
-  kind: "exact" | "renamed" | "partial" | "semantic" | "pattern"
+  mode?: "structural" | "semantic" | "pattern" | "patch"
+  kind: "exact" | "renamed" | "partial" | "semantic" | "pattern" | "patch_sibling"
   language?: string
   score: number
   // structural fields
@@ -28,7 +28,9 @@ interface GprobeMatch {
   // pattern fields
   pattern_tokens?: number
   captures?: Record<string, string>
-  // semantic/pattern explanation
+  // patch fields
+  raw?: number
+  // semantic/pattern/patch explanation
   query_coverage?: number
   shared_terms?: string[]
   shared_count?: number
@@ -38,13 +40,15 @@ interface GprobeMatch {
 interface GprobeResult {
   schema: "gprobe.result.v1"
   ok: boolean
-  mode?: "structural" | "semantic" | "pattern"
+  mode?: "structural" | "semantic" | "pattern" | "patch"
+  disclaimer?: string
   error?: { code: string; message: string }
   query?: {
-    path: string
-    mode?: "structural" | "semantic" | "pattern"
+    path?: string
+    mode?: "structural" | "semantic" | "pattern" | "patch"
+    source?: string
     language?: string
-    tokens: number
+    tokens?: number
     fingerprints?: number
     terms?: number
     min_shape?: number
@@ -52,6 +56,11 @@ interface GprobeResult {
     pattern_tokens?: number
     wildcards?: number
     variables?: number
+    before_tokens?: number
+    after_tokens?: number
+    changed_before_tokens?: number
+    changed_after_tokens?: number
+    excluded_path?: string
   }
   matches?: GprobeMatch[]
   stats?: Record<string, unknown>
@@ -61,6 +70,9 @@ interface SearchInput {
   root?: string
   query_path?: string
   snippet?: string
+  diff_path?: string
+  before_path?: string
+  after_path?: string
   mode?: "structural" | "semantic" | "pattern"
   refresh?: boolean
   full?: boolean
@@ -122,7 +134,7 @@ export default Plugin.define({
     await ctx.tool.transform((editor) => {
       editor.namespace({
         name: "gprobe",
-        description: "Structural retrieval engine powered by the Goose binary gprobe: clone search, relational shape patterns, and deterministic lexical-semantic search",
+        description: "Structural retrieval engine powered by the Goose binary gprobe: clone search, relational shape patterns, deterministic lexical-semantic search, and fix-sibling patch search",
       })
       editor.add({
         name: "search",
@@ -141,7 +153,11 @@ export default Plugin.define({
           "tokens that cannot close a delimiter open at the gap start. Example recursive-function " +
           "pattern: function $fn ( ... ) { ... $fn ( ... ) ... }. Pattern results use a live scan " +
           "with the same advisory bloom prefilter and return line, matched_tokens, compactness score, " +
-          "captures and an explanation. " +
+          "captures and an explanation. Patch-sibling search (diff_path or before_path+after_path) " +
+          "infers the pre-fix token shape and fix delta from a unified diff or before/after files, " +
+          "live-scans indexed files for unfixed structural siblings, excludes the diff target and " +
+          "post-fix matches, and returns kind=patch_sibling with shape/raw scores and a review-only " +
+          "disclaimer; it is not a security oracle or auto-patcher. " +
           "Use structural/semantic when you have an example snippet (>=4 tokens); use pattern when " +
           "you know the desired token shape or relational structure; use native grep for exact " +
           "text/regex queries. Returns typed JSON (schema gprobe.result.v1) with mode, per-match " +
@@ -167,6 +183,21 @@ export default Plugin.define({
               type: "string",
               description:
                 "Inline code snippet or pattern to use as the query instead of query_path (written to a temporary file; >=4 tokens for structural/semantic, >=1 non-wildcard token for pattern).",
+            },
+            diff_path: {
+              type: "string",
+              description:
+                "Patch mode: path to a unified diff file. Relative paths resolve from root, then from the project directory. Provide this OR both before_path and after_path, not query_path/snippet/mode.",
+            },
+            before_path: {
+              type: "string",
+              description:
+                "Patch mode: path to the pre-fix code snippet/file. Use with after_path.",
+            },
+            after_path: {
+              type: "string",
+              description:
+                "Patch mode: path to the post-fix code snippet/file. Use with before_path.",
             },
             mode: {
               type: "string",
@@ -228,18 +259,41 @@ export default Plugin.define({
             }),
           })
 
-          if (!input.query_path && !input.snippet) {
-            return fail(
-              "missing_query",
-              "Provide either query_path (a file containing the query block) or snippet (inline code).",
-            )
-          }
-          if (input.query_path && input.snippet) {
-            return fail("ambiguous_query", "Provide only one of query_path or snippet.")
-          }
-          if (input.mode !== undefined && input.mode !== "structural" &&
-              input.mode !== "semantic" && input.mode !== "pattern") {
-            return fail("invalid_mode", "mode must be structural, semantic, or pattern.")
+          const wantsPatch = input.diff_path !== undefined ||
+            input.before_path !== undefined || input.after_path !== undefined
+          if (wantsPatch) {
+            if (input.query_path !== undefined || input.snippet !== undefined) {
+              return fail("invalid_options",
+                "Patch inputs cannot be combined with query_path or snippet.")
+            }
+            if (input.mode !== undefined) {
+              return fail("invalid_options", "mode is not used with patch inputs.")
+            }
+            const hasDiff = input.diff_path !== undefined
+            const hasBefore = input.before_path !== undefined
+            const hasAfter = input.after_path !== undefined
+            if (hasDiff && (hasBefore || hasAfter)) {
+              return fail("invalid_options",
+                "Provide either diff_path or before_path+after_path, not both.")
+            }
+            if (!hasDiff && !(hasBefore && hasAfter)) {
+              return fail("missing_patch_input",
+                "Patch mode requires diff_path or both before_path and after_path.")
+            }
+          } else {
+            if (!input.query_path && !input.snippet) {
+              return fail(
+                "missing_query",
+                "Provide either query_path (a file containing the query block) or snippet (inline code).",
+              )
+            }
+            if (input.query_path && input.snippet) {
+              return fail("ambiguous_query", "Provide only one of query_path or snippet.")
+            }
+            if (input.mode !== undefined && input.mode !== "structural" &&
+                input.mode !== "semantic" && input.mode !== "pattern") {
+              return fail("invalid_mode", "mode must be structural, semantic, or pattern.")
+            }
           }
           if (input.incremental && input.trust_index) {
             return fail("invalid_options", "incremental and trust_index cannot be combined.")
@@ -248,28 +302,38 @@ export default Plugin.define({
           const rootArg = input.root ?? defaultRoot
           const root = isAbsolute(rootArg) ? rootArg : resolve(defaultRoot, rootArg)
 
-          let tempDir: string | undefined
-          let queryFile: string
-          try {
-            if (input.snippet !== undefined) {
-              if (input.snippet.trim().length === 0) {
-                return fail("empty_snippet", "snippet must not be empty.")
-              }
-              tempDir = await mkdtemp(join(tmpdir(), "gprobe-query-"))
-              queryFile = join(tempDir, "query.txt")
-              await writeFile(queryFile, input.snippet, "utf8")
-            } else {
-              const qp = input.query_path as string
-              if (isAbsolute(qp)) {
-                queryFile = qp
-              } else {
-                const fromRoot = resolve(root, qp)
-                queryFile = (await fileExists(fromRoot)) ? fromRoot : resolve(defaultRoot, qp)
-              }
-            }
+          const resolveFile = async (p: string): Promise<string> => {
+            if (isAbsolute(p)) return p
+            const fromRoot = resolve(root, p)
+            return (await fileExists(fromRoot)) ? fromRoot : resolve(defaultRoot, p)
+          }
 
-            const args = ["query", root, "--query", queryFile]
-            if (input.mode !== undefined) args.push("--mode", input.mode)
+          let tempDir: string | undefined
+          try {
+            let args: string[]
+            if (wantsPatch) {
+              args = ["patch", root]
+              if (input.diff_path !== undefined) {
+                args.push("--diff", await resolveFile(input.diff_path))
+              } else {
+                args.push("--before", await resolveFile(input.before_path as string))
+                args.push("--after", await resolveFile(input.after_path as string))
+              }
+            } else {
+              let queryFile: string
+              if (input.snippet !== undefined) {
+                if (input.snippet.trim().length === 0) {
+                  return fail("empty_snippet", "snippet must not be empty.")
+                }
+                tempDir = await mkdtemp(join(tmpdir(), "gprobe-query-"))
+                queryFile = join(tempDir, "query.txt")
+                await writeFile(queryFile, input.snippet, "utf8")
+              } else {
+                queryFile = await resolveFile(input.query_path as string)
+              }
+              args = ["query", root, "--query", queryFile]
+              if (input.mode !== undefined) args.push("--mode", input.mode)
+            }
             if (input.refresh) args.push("--refresh")
             if (input.full) args.push("--full")
             if (input.incremental) args.push("--incremental")

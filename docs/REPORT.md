@@ -1,10 +1,10 @@
 # gprobe — Structural Retrieval Engine: Query-by-Example Clones, Relational Shape Patterns, and Deterministic Lexical-Semantic Search
 
-**Deliverable:** native Goose tool + persistent incremental index + language-aware heuristic lexer + short-snippet support + relational token-shape pattern mode + deterministic lexical-semantic mode + advisory bloom live-scan prefilter (v1.4) + OpenCode V2 typed tool
+**Deliverable:** native Goose tool + persistent incremental index + language-aware heuristic lexer + short-snippet support + relational token-shape pattern mode + deterministic lexical-semantic mode + advisory bloom live-scan prefilter (v1.4) + fix-sibling patch search (v1.5) + OpenCode V2 typed tool
 **Date:** 2026-12-24 (30,000-file fixture benchmark captures in §5.2 are from the earlier 2026-12-22 build; §5.4 adds a v1.4 real-repository comparison)
 **Source tree:** repository root (this report is `docs/REPORT.md`)
 **Installed artifacts:** `~/.local/bin/gprobe`, `~/.config/opencode/plugins/gprobe.ts`
-**Verdict:** **SHIP** — correctness gate **40/40** on the current build (Goose v2026.6, Linux aarch64). The §5.2 synthetic-fixture numbers are historical pre-upgrade captures and were not re-run; §5.4 reports a current v1.4 vs v1.3 comparison on two real GitHub repositories.
+**Verdict:** **SHIP** — correctness gate **43/43** on the current build (Goose v2026.6, Linux aarch64). The §5.2 synthetic-fixture numbers are historical pre-upgrade captures and were not re-run; §5.4 reports a current v1.4 vs v1.3 comparison on two real GitHub repositories.
 
 ---
 
@@ -27,6 +27,8 @@ exposed to OpenCode v2.6.6 as a first-class typed tool `gprobe_search` in the
 Current implementation changes in this revision:
 
 - **Advisory bloom live-scan prefilter (v1.4):** pattern and semantic queries keep their live-scan correctness contract but consult an optional best-effort sidecar at `<cache>.bloom` (magic `GPBLM005`) containing per-file metadata, a 4096-bit raw-token bloom (pattern anchors), a 4096-bit canonical-word bloom (semantic terms), and a trailing FNV-1a 64-bit checksum. A file is skipped only when the sidecar is valid, its entry metadata matches the index, the bloom proves the query cannot match, and a live `lstat` confirms the same size/mtime/ctime; bloom positives, metadata changes, and missing/corrupt/old sidecars fall back to reading and tokenizing the live file. `finalize_index` writes the sidecar atomically after a successful index write and migrates/rebuilds entries for reused files. `GPIDX003` is unchanged. `stats.scanned` in pattern/semantic now counts files actually re-read/tokenized after preflight instead of all indexed files (intentional v1.4 semantics change).
+
+- **Fix-sibling patch search (v1.5):** `gprobe patch <root> (--diff <file> | --before <file> --after <file>)` parses unified diff text directly or accepts before/after files (no git subprocess), tokenizes pre/post spans (4–1000 tokens each), trims common raw tokens to the changed span (returning `patch_nochange` if identical), and live-scans indexed files with a bloom preflight built only from stable keyword/punctuation anchors inside the changed span (literal/identifier-only changes scan all files). It excludes the diff target path and already-fixed copies (post-fix raw tokens for same-shape changes; post-fix changed shape near the match for structural changes), enforces the adaptive partial floor, `--min-shape`, and `--min-score` (`0.70*shape + 0.30*raw`), returns additive `mode: "patch"` / `kind: "patch_sibling"` results with a review-assistant disclaimer, and adds tests for diff/before-after parsing, fixed-site exclusion, bloom skips, live `--trust` edits, and error paths. It is a review assistant, not a dataflow/taint analyzer, security oracle, or auto-patcher.
 - **Relational shape pattern mode (`--mode pattern`):** compiles a query file
   into literal token-shape elements, `$name` one-identifier bindings (repeated
   names must match the same raw token bytes), `$_` any-one-token wildcards, and
@@ -83,11 +85,11 @@ Current implementation changes in this revision:
 Current build version output:
 
 ```text
-gprobe 1.4 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, advisory bloom prefilter)
+gprobe 1.5 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, fix-sibling patch search, advisory bloom prefilter)
 ```
 
 Correctness on the current build: `python3 tests/run_tests.py` reports
-**40/40 tests passed** (fresh run on 2026-12-24). Differential checks compare
+**43/43 tests passed** (fresh run on 2026-12-24). Differential checks compare
 against `tests/ref_impl.py`, which mirrors the language-aware lexer, adaptive
 partial floor, deterministic semantic search, and relational pattern
 compilation/matching.
@@ -273,9 +275,9 @@ Flag scope/precedence notes:
 
 - `gprobe` has no `--help`; missing/unknown commands, unknown options, or
   missing values for value-taking options (`--query`, `--cache`, `--top`,
-  `--min-shape`, `--min-score`, `--mode`) return a structured `usage` error
-  with exit code 2. `gprobe version` prints
-  `gprobe 1.4 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, advisory bloom prefilter)`.
+  `--min-shape`, `--min-score`, `--mode`, `--diff`, `--before`, `--after`)
+  return a structured `usage` error with exit code 2. `gprobe version` prints
+  `gprobe 1.5 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, fix-sibling patch search, advisory bloom prefilter)`.
 - `<root>` trims all trailing `/` characters while retaining `/` itself.
 - `--refresh`/`--full` win over `--incremental` when both are passed (no
   conflict error).
@@ -628,12 +630,13 @@ Fresh captures and full compact examples are in `README.md`.
 | `gprobe.goose` — bloom sidecar | `BloomCache`, `bloom_sidecar_path`, `bloom_h2`, `bloom_mark`, `bloom_probe`, `bloom_set_token`, `bloom_set_word`, `bloom_build_file`, `load_bloom_cache` (magic/root/bounds/UTF-8/checksum), `bloom_map_build`, `bloom_tokens_may_match`, `bloom_words_may_match`, `bloom_preflight_skip` (metadata + live `lstat` guard). |
 | `gprobe.goose` — pattern | `PatElem`/`PatPlan`/`PatMatch`/`PatOut`, `compile_pattern` (wildcards/segments/limits/var uses), `depth_delta`, `bytes_contains`, `pat_anchors_present`, `pat_elem_matches`, `pat_segment_at`, `pat_try_from` (recursive scope-aware binding matcher with lazy memo), `run_pattern` (preflight, live scan, captures, sorting/output support). |
 | `gprobe.goose` — semantic | synonym table (`SynTable`, `build_synonyms`, `syn_name`, `syn_put`), `TermBag`, identifier word splitting (`add_sem_word`, `extract_terms`), `sem_anchor_add`, `sem_build_anchors`, `sem_file_has_anchor`, `bag_norm`, `run_semantic` (preflight, live scan, sorting/output). |
-| `gprobe.goose` — CLI | CLI parsing/validation, default cache path, ratio parser, structured JSON error emitter, `main` handling `index`, `query`, `version`. |
+| `gprobe.goose` — patch | `PatchMatch`/`PatchOut`, `patch_line_end`, `patch_starts`, `patch_dec`, `patch_hunk_counts`, `patch_find_hunk` (largest changed hunk + `+++` path), `patch_fill_hunk`, `patch_tok_equal`, `patch_norm_equal`, `patch_anchors_present_any`, `best_sub_match`, `patch_shape_occurs`, `run_patch` (live scan, changed-span bloom anchors, fixed-site exclusion, scoring, counters). |
+| `gprobe.goose` — CLI | CLI parsing/validation, default cache path, ratio parser, structured JSON error emitter, `main` handling `index`, `query`, `patch`, `version`. |
 | `sys.c` | Only POSIX directory/stat adapter (`copy_path` + 4 exported functions). No indexing, hashing, matching, or ranking. |
 | `gprobe.build` | `c_sources = ["sys.c"]; output = "gprobe";` |
 | `opencode-plugin/index.ts` | OpenCode V2 server plugin registering `gprobe_search` with updated input schema/argv mapping. |
 
-`gprobe.goose` is currently 3,529 lines (including the v1.4 bloom sidecar and preflights); `sys.c` remains a small 84-line POSIX adapter (its `gs_lstat` also returns `st_ctim`).
+`gprobe.goose` is currently about 4,100 lines including the v1.5 patch mode plus the v1.4 bloom sidecar and preflights; `sys.c` remains a small 84-line POSIX adapter (its `gs_lstat` also returns `st_ctim`).
 
 ### 3.4 Feasibility against constraints
 
@@ -766,8 +769,8 @@ Fresh captures and full compact examples are in `README.md`.
   `goose build gprobe.goose` (Goose v2026.6, runtime `946b329085cc`, gcc
   13.3.0). The test harness and benchmarks execute `./gprobe` directly; none
   use `goose run`.
-- **Tests:** `python3 tests/run_tests.py` — **40/40 passed** on 2026-12-24
-  (the previous 37 tests plus 3 advisory bloom-sidecar tests listed below).
+- **Tests:** `python3 tests/run_tests.py` — **43/43 passed** on 2026-12-24
+  (the previous 40 tests plus 3 fix-sibling patch tests listed below).
   `tests/ref_impl.py` is an independent brute-force implementation (scans
   directly, no index/winnowing, mirrors language-aware lexer rules, adaptive
   partial floor, deterministic semantic term extraction/cosine, and pattern
@@ -892,7 +895,7 @@ structural clones across the tree, ranked with typed results.
   only enumerate paths and perform no query matching; reported for context, not
   equivalent matching tools.
 - **Gate result: PASS on the historical capture.** The current revision passed
-  the 40/40 correctness suite; the historical synthetic performance gate was
+  the 43/43 correctness suite; the historical synthetic performance gate was
   not re-run, so it should not be assumed unchanged without re-running §5.1.
   The current v1.4 comparison in §5.4 measures relative speedups over v1.3 on
   real repositories, not absolute gates versus `rg`/`grep`.
@@ -1074,7 +1077,7 @@ desired.
 | No modification of `/usr/bin`, `/bin`, `/etc`, or system configuration for deliverable | Satisfied; only `~/.local/bin`, `~/.config/opencode/plugins`, `~/.cache` used. |
 | Do not shadow GNU/OpenCode tools | Satisfied; tool is `gprobe_search` in separate `gprobe` namespace. |
 | Hot path must not call `rg`, `fd`, `grep`, `find` | Satisfied; verified by source imports/externs and `ldd` (libc/libm only). |
-| Correctness ≥ 10 tests incl. empty, Unicode, binary, symlinks, permission-denied, reference comparison | Satisfied; 40/40 pass on current build (plus incremental, language, short-snippet, pattern, semantic, bloom sidecar, corruption, schema tests). |
+| Correctness ≥ 10 tests incl. empty, Unicode, binary, symlinks, permission-denied, reference comparison | Satisfied; 43/43 pass on current build (plus incremental, language, short-snippet, pattern, semantic, patch, bloom sidecar, corruption, schema tests). |
 | Benchmark 10k–100k files, warm cache median + p95 vs listed tools | Historical pre-upgrade capture exists (30k files, hyperfine exports/summary table); not re-run for current build. §5.4 adds a current v1.4 vs v1.3 real-repository comparison. |
 | Ship only if faster than closest existing tool on defined workload | Historical pre-upgrade gate PASS (§5.3); v1.4 improves pattern/semantic live scans over v1.3 on two real repositories (§5.4). |
 | First-class typed OpenCode tool calling Goose binary with structured args and parsed typed JSON; no name collision | Satisfied in source and contract test; prior live test predates new options; no live server re-test this revision. |

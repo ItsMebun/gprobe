@@ -33,6 +33,8 @@ let DF_CAP = 128;
 let MAX_FILE_BYTES = 1048576;
 let MAX_FILE_TOKENS = 12000;
 let MAX_QUERY_TOKENS = 4000;
+let MAX_PATCH_TOKENS = 1000;
+let MIN_PATCH_TOKENS = 4;
 let MIN_QUERY_TOKENS = 4;
 let MIN_FILE_TOKENS = 4;
 let MIN_PARTIAL_TOKENS = 14;
@@ -511,6 +513,19 @@ fn bloom_tokens_may_match(data: const u8[:], base: i64,
     return true;
 }
 
+// For patch-sibling search, a matching span only needs to contain at least
+// one stable keyword/punctuation anchor from the pre-fix hunk, so preflight
+// skips a file only when the bloom proves *none* of those anchors occur.
+fn bloom_tokens_any_may_match(data: const u8[:], base: i64,
+                              hashes: const u64[:]) -> bool {
+    for hi in 0..hashes.len {
+        if bloom_probe(data, base, BLOOM_TOKEN_BITS, hashes[hi]) {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn bloom_words_may_match(data: const u8[:], base: i64,
                          hashes: const u64[:]) -> bool {
     for hi in 0..hashes.len {
@@ -550,6 +565,35 @@ fn bloom_preflight_skip(bc: BloomCache&, bmap: dictionary<const u8[:], i64>&,
         maybe = bloom_words_may_match(bc.raw, bc.b_off[bi], hashes);
     }
     if maybe { return false; }
+    var lsz: i64 = 0;
+    var lmt: i64 = 0;
+    var lct: i64 = 0;
+    var lk: i32 = 0;
+    var le: i32 = 0;
+    if gs_lstat(path, lsz, lmt, lct, lk, le) != 0 || lk != 0 {
+        return false;
+    }
+    return lsz == isz && lmt == imt && lct == ict;
+}
+
+fn bloom_preflight_skip_any(bc: BloomCache&,
+                            bmap: dictionary<const u8[:], i64>&,
+                            path: const u8[:], fid: i64,
+                            ld: Loaded&, hashes: const u64[:]) -> bool {
+    if !bc.ok || hashes.len == 0 { return false; }
+    let eopt = bmap.get(path);
+    if !eopt { return false; }
+    let bi = eopt;
+    let isz = ld.file_size[fid];
+    let imt = ld.file_mtime[fid];
+    let ict = ld.file_ctime[fid];
+    if bc.b_size[bi] != isz || bc.b_mtime[bi] != imt ||
+       bc.b_ctime[bi] != ict {
+        return false;
+    }
+    if bloom_tokens_any_may_match(bc.raw, bc.b_off[bi], hashes) {
+        return false;
+    }
     var lsz: i64 = 0;
     var lmt: i64 = 0;
     var lct: i64 = 0;
@@ -2909,6 +2953,473 @@ fn run_pattern(ld: Loaded&, root: const u8[:],
 }
 
 // ---------------------------------------------------------------------------
+// patch-sibling / change-by-example mode
+//
+// Accepts a unified diff hunk or a before/after pair, derives the pre-fix
+// token shape and the fixed signature, and live-scans indexed files for
+// unfixed structural siblings.  This is a review assistant: it finds shapes
+// that still resemble the pre-fix code and do not contain the fix shape; it
+// is not a dataflow/taint analyzer and does not patch files.
+// ---------------------------------------------------------------------------
+
+struct PatchMatch {
+    fid: i32,
+    line: i32,
+    run: i32,
+    qlen: i32,
+    poff: i64,
+    plen: i64,
+    score: f64,
+    shape: f64,
+    raw: f64,
+}
+
+root struct PatchOut {
+    matches: PatchMatch[>..] = [],
+    m_rel: u8[>..] = [],
+}
+
+fn patch_line_end(data: const u8[:], i: i64) -> i64 {
+    var p = i;
+    while p < data.len && data[p] != '\n' { p++; }
+    return p;
+}
+
+fn patch_starts(data: const u8[:], s: i64, e: i64,
+                prefix: const u8[:]) -> bool {
+    if e - s < prefix.len { return false; }
+    for k in 0..prefix.len {
+        if data[s + k] != prefix[k] { return false; }
+    }
+    return true;
+}
+
+fn patch_dec(data: const u8[:], pos: i64, e: i64) -> i64, i64 {
+    var p = pos;
+    var v: i64 = 0;
+    var any = false;
+    while p < e && data[p] >= '0' && data[p] <= '9' {
+        any = true;
+        v = v * 10 + ((data[p] - '0') as i64);
+        p++;
+    }
+    if !any { return 0, -1; }
+    return v, p;
+}
+
+// Parse `@@ -old_start[,old_count] +new_start[,new_count] @@`.
+fn patch_hunk_counts(data: const u8[:], s: i64, e: i64) -> i64, i64 {
+    var p = s;
+    while p < e && data[p] != '-' { p++; }
+    if p >= e { return -1, -1; }
+    p++;
+    let os, p1 = patch_dec(data, p, e);
+    if p1 < 0 { return -1, -1; }
+    p = p1;
+    var oc: i64 = 1;
+    if p < e && data[p] == ',' {
+        let c, p2 = patch_dec(data, p + 1, e);
+        if p2 < 0 { return -1, -1; }
+        oc = c;
+        p = p2;
+    }
+    while p < e && data[p] != '+' { p++; }
+    if p >= e { return -1, -1; }
+    p++;
+    let ns, p3 = patch_dec(data, p, e);
+    if p3 < 0 { return -1, -1; }
+    p = p3;
+    var nc: i64 = 1;
+    if p < e && data[p] == ',' {
+        let c, p4 = patch_dec(data, p + 1, e);
+        if p4 < 0 { return -1, -1; }
+        nc = c;
+    }
+    return oc, nc;
+}
+
+// Find the changed hunk with the largest number of +/- lines.  Returns
+// 0 on failure or 1 with hunk [start,end) and the +++ path slice offsets.
+fn patch_find_hunk(data: const u8[:]) -> i64, i64, i64, i64, i64 {
+    var i: i64 = 0;
+    var in_h = false;
+    var hstart: i64 = 0;
+    var old_left: i64 = 0;
+    var new_left: i64 = 0;
+    var hchanged: i64 = 0;
+    var cur_path_off: i64 = -1;
+    var cur_path_len: i64 = 0;
+    var best_changed: i64 = 0;
+    var best_start: i64 = 0;
+    var best_end: i64 = 0;
+    var best_path_off: i64 = -1;
+    var best_path_len: i64 = 0;
+    while i < data.len {
+        let s = i;
+        let e = patch_line_end(data, i);
+        let next = if e < data.len { e + 1 } else { e };
+        if !in_h {
+            if patch_starts(data, s, e, "@@ ") {
+                let oc, nc = patch_hunk_counts(data, s + 3, e);
+                if oc >= 0 && nc >= 0 {
+                    in_h = true;
+                    hstart = next;
+                    old_left = oc;
+                    new_left = nc;
+                    hchanged = 0;
+                }
+                i = next;
+                continue;
+            }
+            if patch_starts(data, s, e, "+++ ") {
+                var po = s + 4;
+                var pe = e;
+                while po < pe && (data[po] == ' ' || data[po] == '\t') { po++; }
+                while pe > po && (data[pe - 1] == '\r' || data[pe - 1] == '\n') { pe--; }
+                var path_end = po;
+                while path_end < pe && data[path_end] != '\t' { path_end++; }
+                if path_end - po > 2 && data[po] == 'b' && data[po + 1] == '/' {
+                    po += 2;
+                }
+                if !(path_end - po == 9 && data[po..path_end] == "/dev/null") {
+                    if path_end > po {
+                        cur_path_off = po;
+                        cur_path_len = path_end - po;
+                    }
+                }
+                i = next;
+                continue;
+            }
+            i = next;
+            continue;
+        }
+        if s == e {
+            if hchanged > best_changed {
+                best_changed = hchanged; best_start = hstart; best_end = s;
+                best_path_off = cur_path_off; best_path_len = cur_path_len;
+            }
+            in_h = false;
+            i = next;
+            continue;
+        }
+        let c = data[s];
+        if c == '\\' {
+            i = next;
+            continue;
+        }
+        if c == ' ' {
+            if old_left <= 0 || new_left <= 0 {
+                if hchanged > best_changed {
+                    best_changed = hchanged; best_start = hstart; best_end = s;
+                    best_path_off = cur_path_off; best_path_len = cur_path_len;
+                }
+                in_h = false;
+                continue;
+            }
+            old_left--; new_left--;
+        } else if c == '-' {
+            if old_left <= 0 {
+                if hchanged > best_changed {
+                    best_changed = hchanged; best_start = hstart; best_end = s;
+                    best_path_off = cur_path_off; best_path_len = cur_path_len;
+                }
+                in_h = false;
+                continue;
+            }
+            old_left--; hchanged++;
+        } else if c == '+' {
+            if new_left <= 0 {
+                if hchanged > best_changed {
+                    best_changed = hchanged; best_start = hstart; best_end = s;
+                    best_path_off = cur_path_off; best_path_len = cur_path_len;
+                }
+                in_h = false;
+                continue;
+            }
+            new_left--; hchanged++;
+        } else {
+            // Unexpected line (for example a malformed/truncated hunk or a
+            // new file header): close the current hunk and reprocess it.
+            if hchanged > best_changed {
+                best_changed = hchanged; best_start = hstart; best_end = s;
+                best_path_off = cur_path_off; best_path_len = cur_path_len;
+            }
+            in_h = false;
+            continue;
+        }
+        i = next;
+        if in_h && old_left == 0 && new_left == 0 {
+            if hchanged > best_changed {
+                best_changed = hchanged; best_start = hstart; best_end = next;
+                best_path_off = cur_path_off; best_path_len = cur_path_len;
+            }
+            in_h = false;
+        }
+    }
+    if in_h && hchanged > best_changed {
+        best_changed = hchanged; best_start = hstart; best_end = data.len;
+        best_path_off = cur_path_off; best_path_len = cur_path_len;
+    }
+    if best_changed <= 0 { return 0, 0, 0, 0, 0; }
+    return 1, best_start, best_end, best_path_off, best_path_len;
+}
+
+fn patch_fill_hunk(data: const u8[:], start: i64, end: i64,
+                   before: u8[>..]&, after: u8[>..]&) -> bool {
+    var i = start;
+    while i < end && i < data.len {
+        let s = i;
+        let e = patch_line_end(data, i);
+        let next = if e < data.len { e + 1 } else { e };
+        if s < e {
+            let c = data[s];
+            if c == ' ' {
+                before.append(data[s + 1..e]);
+                before.push('\n');
+                after.append(data[s + 1..e]);
+                after.push('\n');
+            } else if c == '-' {
+                before.append(data[s + 1..e]);
+                before.push('\n');
+            } else if c == '+' {
+                after.append(data[s + 1..e]);
+                after.push('\n');
+            }
+        }
+        i = next;
+    }
+    return before.len > 0 && after.len > 0;
+}
+
+fn patch_tok_equal(a: const u8[:], aoff: i32, alen: i32,
+                   b: const u8[:], boff: i32, blen: i32) -> bool {
+    return raw_token_equal(a, aoff, alen, b, boff, blen);
+}
+
+fn patch_norm_equal(a: const u32[:], b: const u32[:]) -> bool {
+    if a.len != b.len { return false; }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false; }
+    }
+    return true;
+}
+
+fn patch_anchors_present_any(text: const u8[:], qtext: const u8[:],
+                             offs: const i64[:], lens: const i64[:]) -> bool {
+    for ai in 0..offs.len {
+        let o = offs[ai];
+        let l = lens[ai];
+        if bytes_contains(text, qtext[o..o + l]) { return true; }
+    }
+    return false;
+}
+
+fn best_sub_match(qnorm: const u32[:], cnorm: const u32[:],
+                  prev: i32[:], cur: i32[:]) -> i64, i64, i64 {
+    var best: i64 = 0;
+    var qstart: i64 = 0;
+    var cstart: i64 = 0;
+    var qi: i64 = 0;
+    while qi < qnorm.len {
+        if qi % 2 == 0 {
+            let b, x, y = dp_row(qnorm[qi], cnorm, prev, cur, qi);
+            if b > best { best = b; qstart = x - b + 1; cstart = y - b + 1; }
+        } else {
+            let b, x, y = dp_row(qnorm[qi], cnorm, cur, prev, qi);
+            if b > best { best = b; qstart = x - b + 1; cstart = y - b + 1; }
+        }
+        qi++;
+    }
+    return best, qstart, cstart;
+}
+
+fn patch_shape_occurs(hay: const u32[:], needle: const u32[:]) -> bool {
+    if needle.len == 0 { return false; }
+    if needle.len > hay.len { return false; }
+    var i = 0;
+    while i + needle.len <= hay.len {
+        var j = 0;
+        while j < needle.len && hay[i + j] == needle[j] { j++; }
+        if j == needle.len { return true; }
+        i++;
+    }
+    return false;
+}
+
+fn run_patch(ld: Loaded&, root: const u8[:],
+             kw: dictionary<const u8[:], u32>&,
+             btext: const u8[:], bnorm: const u32[:],
+             broff: const i32[:], brlen: const i32[:],
+             atext: const u8[:], anorm: const u32[:],
+             aroff: const i32[:], arlen: const i32[:],
+             bch_start: i64, bch_end: i64,
+             ach_start: i64, ach_end: i64,
+             bc: BloomCache&, bmap: dictionary<const u8[:], i64>&,
+             min_shape: f64, min_score: f64, exclude: const u8[:],
+             out: PatchOut&, scanned_out: i64&, skipped_out: i64&,
+             excluded_out: i64&) {
+    let bn = bnorm.len;
+    let bfloor = partial_floor(bn);
+    let shapes_same = patch_norm_equal(bnorm, anorm);
+    // Stable anchors from the changed pre-fix span only.  An accepted match
+    // span must cover that span, so each keyword/punctuation token inside it
+    // is guaranteed to occur in the candidate file.  Identifier/literal-only
+    // changes yield no anchor and fall back to unskipped live scanning.
+    var anchor_off: i64[>..] = [];
+    var anchor_len: i64[>..] = [];
+    var anchor_hashes: u64[>..] = [];
+    for ti in bch_start..bch_end {
+        let code = bnorm[ti];
+        let stable = (code >= 100 && code <= 183) || code >= 512;
+        if !stable { continue; }
+        let o = broff[ti] as i64;
+        let l = brlen[ti] as i64;
+        var dup = false;
+        for ai in 0..anchor_off.len {
+            if anchor_len[ai] == l &&
+               byte_eq(btext, anchor_off[ai], anchor_len[ai], btext, o, l) {
+                dup = true;
+                break;
+            }
+        }
+        if !dup {
+            anchor_off.push(o);
+            anchor_len.push(l);
+            anchor_hashes.push(fnv64(btext[o..o + l]));
+        }
+    }
+    var scanned: i64 = 0;
+    var skipped: i64 = 0;
+    var excluded: i64 = 0;
+    for fid in 0..ld.n_files {
+        if (ld.file_tokens[fid] as i64) < bfloor { continue; }
+        let dir_id = ld.file_dir[fid] as i64;
+        let ro = ld.dir_off[dir_id];
+        let rl = ld.dir_len[dir_id];
+        let no = ld.file_noff[fid];
+        let nl = ld.file_nlen[fid];
+        var rel: u8[>..] = [];
+        if rl > 0 {
+            rel.append(ld.relbuf[ro..ro + rl]);
+            rel.push('/');
+        }
+        rel.append(ld.file_name[no..no + nl]);
+        if exclude.len > 0 && rel == exclude {
+            excluded += 1;
+            continue;
+        }
+        var path: u8[>..] = [];
+        path.append(root);
+        path.push('/');
+        path.append(rel);
+        if bc.ok && anchor_hashes.len > 0 {
+            if bloom_preflight_skip_any(bc, bmap, path, fid, ld, anchor_hashes) {
+                skipped += 1;
+                continue;
+            }
+        }
+        var text: u8[>..] = [];
+        if !read_file(path, text) { continue; }
+        if text.len == 0 || text.len > MAX_FILE_BYTES { continue; }
+        if binary_like(text) { continue; }
+        if anchor_off.len > 0 &&
+           !patch_anchors_present_any(text, btext, anchor_off, anchor_len) {
+            skipped += 1;
+            continue;
+        }
+        let lang = ld.file_lang[fid];
+        var cnorm: u32[>..] = [];
+        var croff: i32[>..] = [];
+        var crlen: i32[>..] = [];
+        let cnt = tokenize(text, lang, kw, cnorm, croff, crlen, MAX_FILE_TOKENS);
+        if cnt < 0 || cnorm.len == 0 { continue; }
+        scanned += 1;
+        if (cnorm.len as i64) < bfloor { continue; }
+
+        var run: i64 = 0;
+        var qstart: i64 = 0;
+        var cstart: i64 = 0;
+        let fullpos = find_sub(cnorm, bnorm);
+        if fullpos >= 0 {
+            run = bn;
+            qstart = 0;
+            cstart = fullpos;
+        } else {
+            var prev: i32[>..] = [];
+            var cur: i32[>..] = [];
+            for j in 0..cnorm.len { prev.push(0); cur.push(0); }
+            let r, qs, cs = best_sub_match(bnorm, cnorm, prev, cur);
+            run = r; qstart = qs; cstart = cs;
+        }
+        if run < bfloor { continue; }
+        let coverage = (run as f64) / (bn as f64);
+        if coverage < min_shape { continue; }
+
+        // The matched span must cover the changed region (for pure insertion,
+        // the insertion boundary), so unchanged context alone is not enough.
+        if bch_start == bch_end {
+            if !(qstart <= bch_start && qstart + run >= bch_start) { continue; }
+        } else {
+            if !(qstart <= bch_start && qstart + run >= bch_end) { continue; }
+        }
+
+        // Already-fixed copies are excluded.  Raw-only changes (same token
+        // shape) compare the changed span against post-fix raw tokens at the
+        // same alignment.  Structural changes look for the post-fix changed
+        // shape near the matched site.
+        var fixed = false;
+        if shapes_same {
+            let blen_mid = bch_end - bch_start;
+            let alen_mid = ach_end - ach_start;
+            if blen_mid == alen_mid && blen_mid > 0 {
+                var same_after = true;
+                for off in 0..blen_mid {
+                    let qi = bch_start + off;
+                    let ci = cstart + (qi - qstart);
+                    if ci < 0 || ci >= cnorm.len { same_after = false; break; }
+                    let ai = ach_start + off;
+                    if !patch_tok_equal(text, croff[ci], crlen[ci],
+                                        atext, aroff[ai], arlen[ai]) {
+                        same_after = false;
+                        break;
+                    }
+                }
+                if same_after { fixed = true; }
+            }
+        } else if ach_end > ach_start {
+            let amid_len = ach_end - ach_start;
+            let blen_mid = bch_end - bch_start;
+            let cmid = cstart + (bch_start - qstart);
+            let ws = max(0, cmid - amid_len - 2);
+            let we = min(cnorm.len, cmid + blen_mid + amid_len + 2);
+            if we - ws >= amid_len &&
+               patch_shape_occurs(cnorm[ws..we], anorm[ach_start..ach_end]) {
+                fixed = true;
+            }
+        }
+        if fixed { continue; }
+
+        let raw_agree = raw_agreement(btext, broff, brlen, qstart,
+                                      text, croff, crlen, cstart, run);
+        let raw_ratio = raw_agree as f64 / run as f64;
+        let score = 0.70 * coverage + 0.30 * raw_ratio;
+        if score < min_score { continue; }
+        let line = line_of(text, croff[cstart] as i64);
+        let poff = out.m_rel.len;
+        out.m_rel.append(rel);
+        let plen = out.m_rel.len - poff;
+        out.matches.push(PatchMatch {
+            fid: fid as i32, line: line as i32, run: run as i32,
+            qlen: bn as i32, poff: poff, plen: plen, score: score,
+            shape: coverage, raw: raw_ratio,
+        });
+    }
+    scanned_out = scanned;
+    skipped_out = skipped;
+    excluded_out = excluded;
+}
+
+// ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
 
@@ -2974,14 +3485,14 @@ fn emit_error(code: const u8[:], msg: const u8[:]) {
 fn main() {
     let t0 = clock_ns();
     let a = args();
-    if a.len < 2 { emit_error("usage", "usage: gprobe index|query <root> ..."); }
+    if a.len < 2 { emit_error("usage", "usage: gprobe index|query|patch <root> ..."); }
     let cmd = a[1];
     if cmd == "version" {
-        print("gprobe 1.4 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, advisory bloom prefilter)");
+        print("gprobe 1.5 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, fix-sibling patch search, advisory bloom prefilter)");
         return;
     }
-    if cmd != "index" && cmd != "query" {
-        emit_error("usage", "unknown command; expected index, query, or version");
+    if cmd != "index" && cmd != "query" && cmd != "patch" {
+        emit_error("usage", "unknown command; expected index, query, patch, or version");
     }
 
     var kw = dictionary<const u8[:], u32> {};
@@ -3019,6 +3530,9 @@ fn main() {
     var qpath: const u8[:] = "";
     var cache_arg: const u8[:] = "";
     var mode_arg: const u8[:] = "structural";
+    var diff_arg: const u8[:] = "";
+    var before_arg: const u8[:] = "";
+    var after_arg: const u8[:] = "";
     var top: i64 = 20;
     var min_shape: f64 = 0.65;
     var min_score: f64 = MIN_SCORE;
@@ -3050,6 +3564,15 @@ fn main() {
             if !ok || r < 0.0 || r > 1.0 { emit_error("usage", "--min-score expects 0.0..1.0"); }
             min_score = r;
             i += 2;
+        } else if arg == "--diff" && i + 1 < a.len {
+            diff_arg = a[i + 1];
+            i += 2;
+        } else if arg == "--before" && i + 1 < a.len {
+            before_arg = a[i + 1];
+            i += 2;
+        } else if arg == "--after" && i + 1 < a.len {
+            after_arg = a[i + 1];
+            i += 2;
         } else if arg == "--mode" && i + 1 < a.len {
             if a[i + 1] == "structural" || a[i + 1] == "semantic" ||
                a[i + 1] == "pattern" {
@@ -3071,7 +3594,8 @@ fn main() {
             trust = true;
             i++;
         } else if arg == "--query" || arg == "--cache" || arg == "--top" ||
-                  arg == "--min-shape" || arg == "--min-score" || arg == "--mode" {
+                  arg == "--min-shape" || arg == "--min-score" || arg == "--mode" ||
+                  arg == "--diff" || arg == "--before" || arg == "--after" {
             emit_error("usage", "option requires a value");
         } else if arg.len > 0 && arg[0] == '-' {
             emit_error("usage", "unknown option");
@@ -3083,6 +3607,22 @@ fn main() {
         }
     }
     if root.len == 0 { emit_error("usage", "missing <root>"); }
+    let has_diff = diff_arg.len > 0;
+    let has_ba = before_arg.len > 0 || after_arg.len > 0;
+    if cmd == "patch" {
+        if qpath.len > 0 { emit_error("usage", "--query is only valid for query mode"); }
+        if has_diff && has_ba {
+            emit_error("usage", "use --diff or --before/--after, not both");
+        } else if has_diff {
+            if before_arg.len > 0 || after_arg.len > 0 {
+                emit_error("usage", "use --diff or --before/--after, not both");
+            }
+        } else if before_arg.len == 0 || after_arg.len == 0 {
+            emit_error("usage", "patch requires --diff <file> or both --before <file> and --after <file>");
+        }
+    } else if has_diff || has_ba {
+        emit_error("usage", "--diff/--before/--after are only valid with patch");
+    }
     if incremental && trust { emit_error("usage", "--incremental and --trust conflict"); }
     while root.len > 1 && root[root.len - 1] == '/' {
         root = root[..root.len - 1];
@@ -3149,39 +3689,142 @@ fn main() {
         return;
     }
 
-    // ---- query mode -------------------------------------------------------
-    if qpath.len == 0 { emit_error("usage", "query requires --query <file>"); }
+    // ---- query / patch input preparation ---------------------------------
     var qtext: u8[>..] = [];
-    if !read_file(qpath, qtext) { emit_error("query_read_failed", "cannot read query file"); }
-    if qtext.len == 0 || qtext.len > 4194304 {
-        emit_error("query_too_large", "query file is empty or larger than 4 MiB");
-    }
-    if binary_like(qtext) { emit_error("query_binary", "query file looks binary"); }
-    var qlang = detect_language(qpath);
-    if qlang == LANG_UNKNOWN { qlang = detect_shebang_language(qtext); }
+    var qlang: i32 = LANG_UNKNOWN;
     var qnorm: u32[>..] = [];
     var qroff: i32[>..] = [];
     var qrlen: i32[>..] = [];
-    let qnt = tokenize(qtext, qlang, kw, qnorm, qroff, qrlen, MAX_QUERY_TOKENS);
-    if qnt < 0 { emit_error("query_too_large", "query exceeds 4000 tokens"); }
-    let pattern = mode_arg == "pattern";
-    if !pattern && qnt < MIN_QUERY_TOKENS {
-        emit_error("query_too_short", "query needs at least 4 tokens");
-    }
+    var qnt: i64 = 0;
     var qfps: u64[>..] = [];
-    fingerprints(qnorm, qfps);
-    let semantic = mode_arg == "semantic";
     var pat_plan = PatPlan { .. };
-    if pattern {
-        let perr = compile_pattern(pat_plan, qtext, qnorm, qroff, qrlen);
-        if perr == 1 {
-            emit_error("pattern_empty", "pattern needs at least one non-wildcard token");
+    let pattern = cmd == "query" && mode_arg == "pattern";
+    let semantic = cmd == "query" && mode_arg == "semantic";
+
+    var patch_source: const u8[:] = "";
+    var p_diff_text: u8[>..] = [];
+    var p_before: u8[>..] = [];
+    var p_after: u8[>..] = [];
+    var p_bnorm: u32[>..] = [];
+    var p_broff: i32[>..] = [];
+    var p_brlen: i32[>..] = [];
+    var p_anorm: u32[>..] = [];
+    var p_aroff: i32[>..] = [];
+    var p_arlen: i32[>..] = [];
+    var p_lang: i32 = LANG_UNKNOWN;
+    var p_bnt: i64 = 0;
+    var p_ant: i64 = 0;
+    var p_bch_start: i64 = 0;
+    var p_bch_end: i64 = 0;
+    var p_ach_start: i64 = 0;
+    var p_ach_end: i64 = 0;
+    var p_excl_off: i64 = 0;
+    var p_excl_len: i64 = 0;
+
+    if cmd == "query" {
+        if qpath.len == 0 { emit_error("usage", "query requires --query <file>"); }
+        if !read_file(qpath, qtext) { emit_error("query_read_failed", "cannot read query file"); }
+        if qtext.len == 0 || qtext.len > 4194304 {
+            emit_error("query_too_large", "query file is empty or larger than 4 MiB");
         }
-        if perr == 2 {
-            emit_error("pattern_too_complex", "pattern supports at most 64 metavariables");
+        if binary_like(qtext) { emit_error("query_binary", "query file looks binary"); }
+        qlang = detect_language(qpath);
+        if qlang == LANG_UNKNOWN { qlang = detect_shebang_language(qtext); }
+        qnt = tokenize(qtext, qlang, kw, qnorm, qroff, qrlen, MAX_QUERY_TOKENS);
+        if qnt < 0 { emit_error("query_too_large", "query exceeds 4000 tokens"); }
+        if !pattern && qnt < MIN_QUERY_TOKENS {
+            emit_error("query_too_short", "query needs at least 4 tokens");
         }
-        if perr == 3 {
-            emit_error("pattern_too_complex", "pattern supports at most 32 wildcard gaps");
+        fingerprints(qnorm, qfps);
+        if pattern {
+            let perr = compile_pattern(pat_plan, qtext, qnorm, qroff, qrlen);
+            if perr == 1 {
+                emit_error("pattern_empty", "pattern needs at least one non-wildcard token");
+            }
+            if perr == 2 {
+                emit_error("pattern_too_complex", "pattern supports at most 64 metavariables");
+            }
+            if perr == 3 {
+                emit_error("pattern_too_complex", "pattern supports at most 32 wildcard gaps");
+            }
+        }
+    } else if cmd == "patch" {
+        if has_diff {
+            patch_source = "diff";
+            if !read_file(diff_arg, p_diff_text) {
+                emit_error("patch_read_failed", "cannot read --diff file");
+            }
+            if p_diff_text.len == 0 || p_diff_text.len > 4194304 {
+                emit_error("patch_too_large", "diff file is empty or larger than 4 MiB");
+            }
+            if binary_like(p_diff_text) { emit_error("patch_invalid", "diff file looks binary"); }
+            let found, hs, he, poff, plen = patch_find_hunk(p_diff_text);
+            if found == 0 {
+                emit_error("patch_invalid", "no changed unified-diff hunk found");
+            }
+            if poff >= 0 && plen > 0 {
+                p_excl_off = poff;
+                p_excl_len = plen;
+            }
+            if !patch_fill_hunk(p_diff_text, hs, he, p_before, p_after) {
+                emit_error("patch_empty", "hunk has no pre-fix and post-fix code");
+            }
+            p_lang = detect_language(p_diff_text[p_excl_off..p_excl_off + p_excl_len]);
+            if p_lang == LANG_UNKNOWN { p_lang = detect_shebang_language(p_after); }
+            if p_lang == LANG_UNKNOWN { p_lang = detect_shebang_language(p_before); }
+        } else {
+            patch_source = "before_after";
+            if !read_file(before_arg, p_before) {
+                emit_error("patch_read_failed", "cannot read --before file");
+            }
+            if !read_file(after_arg, p_after) {
+                emit_error("patch_read_failed", "cannot read --after file");
+            }
+            if p_before.len > 4194304 || p_after.len > 4194304 {
+                emit_error("patch_too_large", "before/after file is larger than 4 MiB");
+            }
+            if binary_like(p_before) || binary_like(p_after) {
+                emit_error("patch_binary", "before/after file looks binary");
+            }
+            p_lang = detect_language(after_arg);
+            if p_lang == LANG_UNKNOWN { p_lang = detect_language(before_arg); }
+            if p_lang == LANG_UNKNOWN { p_lang = detect_shebang_language(p_after); }
+            if p_lang == LANG_UNKNOWN { p_lang = detect_shebang_language(p_before); }
+        }
+        p_bnt = tokenize(p_before, p_lang, kw, p_bnorm, p_broff, p_brlen,
+                         MAX_PATCH_TOKENS);
+        if p_bnt < 0 {
+            emit_error("patch_too_large", "pre-fix patch query exceeds 1000 tokens");
+        }
+        p_ant = tokenize(p_after, p_lang, kw, p_anorm, p_aroff, p_arlen,
+                         MAX_PATCH_TOKENS);
+        if p_ant < 0 {
+            emit_error("patch_too_large", "post-fix patch query exceeds 1000 tokens");
+        }
+        if p_bnt < MIN_PATCH_TOKENS || p_ant < MIN_PATCH_TOKENS {
+            emit_error("patch_too_short", "patch query needs at least 4 tokens before and after the change");
+        }
+        let minlen = min(p_bnorm.len, p_anorm.len);
+        var pfx: i64 = 0;
+        while pfx < minlen &&
+              patch_tok_equal(p_before, p_broff[pfx], p_brlen[pfx],
+                              p_after, p_aroff[pfx], p_arlen[pfx]) {
+            pfx++;
+        }
+        var sfx: i64 = 0;
+        while sfx < minlen - pfx {
+            let bi = p_bnorm.len - 1 - sfx;
+            let ai = p_anorm.len - 1 - sfx;
+            if !patch_tok_equal(p_before, p_broff[bi], p_brlen[bi],
+                                p_after, p_aroff[ai], p_arlen[ai]) { break; }
+            sfx++;
+        }
+        p_bch_start = pfx;
+        p_bch_end = p_bnorm.len - sfx;
+        p_ach_start = pfx;
+        p_ach_end = p_anorm.len - sfx;
+        if p_bch_start == p_bch_end && p_ach_start == p_ach_end {
+            emit_error("patch_nochange", "pre-fix and post-fix token streams are identical");
         }
     }
 
@@ -3245,6 +3888,91 @@ fn main() {
     load_bloom_cache(cache_path, root, bloom_cache);
     var bloom_map = dictionary<const u8[:], i64> {};
     bloom_map_build(bloom_cache, root, bloom_map);
+
+    if cmd == "patch" {
+        var pout = PatchOut { .. };
+        var p_scanned: i64 = 0;
+        var p_skipped: i64 = 0;
+        var p_excluded: i64 = 0;
+        let p_excl = p_diff_text[p_excl_off..p_excl_off + p_excl_len];
+        run_patch(ld, root, kw, p_before, p_bnorm, p_broff, p_brlen,
+                  p_after, p_anorm, p_aroff, p_arlen,
+                  p_bch_start, p_bch_end, p_ach_start, p_ach_end,
+                  bloom_cache, bloom_map, min_shape, min_score, p_excl,
+                  pout, p_scanned, p_skipped, p_excluded);
+        sort(pout.matches) { a, b =>
+            if a.score != b.score { a.score > b.score }
+            else if a.run != b.run { a.run > b.run }
+            else if a.fid != b.fid { a.fid < b.fid }
+            else { a.line < b.line }
+        };
+        let elapsed_ms = ((clock_ns() - t0) as f64) / 1000000.0;
+        var out: u8[>..] = [];
+        var w = json::Writer { out: out, .. };
+        w.write_object() {
+            w.write_key("schema"); w.write_string("gprobe.result.v1");
+            w.write_key("ok"); w.write_bool(true);
+            w.write_key("mode"); w.write_string("patch");
+            w.write_key("query"); w.write_object() {
+                w.write_key("mode"); w.write_string("patch");
+                w.write_key("source"); w.write_string(patch_source);
+                w.write_key("language"); w.write_string(lang_name(p_lang));
+                w.write_key("before_tokens"); w.write_int(p_bnt);
+                w.write_key("after_tokens"); w.write_int(p_ant);
+                w.write_key("changed_before_tokens");
+                w.write_int(p_bch_end - p_bch_start);
+                w.write_key("changed_after_tokens");
+                w.write_int(p_ach_end - p_ach_start);
+                w.write_key("excluded_path"); w.write_string(p_excl);
+            };
+            w.write_key("disclaimer");
+            w.write_string("structural review assistant: finds pre-fix sibling shapes, not a security oracle or auto-patcher; review manually");
+            w.write_key("matches"); w.write_array() {
+                let limit = min(top, pout.matches.len);
+                for mi in 0..limit {
+                    let m = pout.matches[mi];
+                    w.write_object() {
+                        w.write_key("path");
+                        w.write_string(pout.m_rel[m.poff..m.poff + m.plen]);
+                        w.write_key("mode"); w.write_string("patch");
+                        w.write_key("kind"); w.write_string("patch_sibling");
+                        w.write_key("language");
+                        w.write_string(lang_name(ld.file_lang[m.fid]));
+                        w.write_key("score"); w.write_number(round4(m.score));
+                        w.write_key("shape"); w.write_number(round4(m.shape));
+                        w.write_key("raw"); w.write_number(round4(m.raw));
+                        w.write_key("line"); w.write_int(m.line);
+                        w.write_key("matched_tokens"); w.write_int(m.run);
+                        w.write_key("query_tokens"); w.write_int(m.qlen);
+                        w.write_key("explanation");
+                        w.write_string("matches the pre-fix token shape across the changed region and lacks the post-fix signature; manual review required");
+                    };
+                }
+            };
+            w.write_key("stats"); w.write_object() {
+                w.write_key("root"); w.write_string(root);
+                w.write_key("mode"); w.write_string("patch");
+                w.write_key("index"); w.write_string(status);
+                w.write_key("index_bytes"); w.write_int(index_bytes);
+                w.write_key("files"); w.write_int(ld.n_files);
+                w.write_key("dirs"); w.write_int(ld.dir_mtime.len);
+                w.write_key("reused_files"); w.write_int(st_reused);
+                w.write_key("updated_files"); w.write_int(st_updated);
+                w.write_key("added_files"); w.write_int(st_added);
+                w.write_key("removed_files"); w.write_int(st_removed);
+                w.write_key("renamed_files"); w.write_int(st_renamed);
+                w.write_key("scanned"); w.write_int(p_scanned);
+                w.write_key("preflight_skipped"); w.write_int(p_skipped);
+                w.write_key("excluded_files"); w.write_int(p_excluded);
+                w.write_key("total_matches"); w.write_int(pout.matches.len);
+                w.write_key("returned"); w.write_int(min(top, pout.matches.len));
+                w.write_key("elapsed_ms"); w.write_number(elapsed_ms);
+            };
+        };
+        out.push('\n');
+        write_stdout(out);
+        return;
+    }
 
     if pattern {
         var pat = PatOut { .. };
