@@ -616,6 +616,29 @@ fn append_hex64(out: u8[>..]&, v: u64) {
     }
 }
 
+fn append_dec(out: u8[>..]&, v: i64) {
+    var x = v;
+    if x < 0 {
+        out.push('-');
+        x = -x;
+    }
+    var buf: u8[32] = [0; 32];
+    var n: i64 = 0;
+    if x == 0 {
+        out.push('0');
+        return;
+    }
+    while x > 0 && n < 32 {
+        buf[n] = (48 + (x % 10)) as u8;
+        x = x / 10;
+        n++;
+    }
+    while n > 0 {
+        n--;
+        out.push(buf[n]);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // language-aware lexer and token-shape fingerprints
 // ---------------------------------------------------------------------------
@@ -1802,6 +1825,298 @@ fn line_of(text: const u8[:], byte_off: i64) -> i64 {
     return line;
 }
 
+// ---------------------------------------------------------------------------
+// grammar-free block boundaries (braces, Python indentation, Ruby/Shell
+// keyword blocks).  These are heuristic spans over tokens, not an AST.
+// ---------------------------------------------------------------------------
+
+let BLOCK_NONE = 0;
+let BLOCK_BRACE = 1;
+let BLOCK_INDENT = 2;
+let BLOCK_KEYWORD = 3;
+
+struct BlockSpan {
+    kind: i32,
+    start: i32,
+    end: i32,
+}
+
+root struct Blocks {
+    spans: BlockSpan[>..] = [],
+}
+
+fn tok_raw_eq(text: const u8[:], roff: i32, rlen: i32,
+              lit: const u8[:]) -> bool {
+    let l = rlen as i64;
+    if l != lit.len { return false; }
+    let o = roff as i64;
+    for k in 0..l {
+        if text[o + k] != lit[k] { return false; }
+    }
+    return true;
+}
+
+fn block_raw_in(text: const u8[:], roff: i32, rlen: i32,
+                a: const u8[:], b: const u8[:], c: const u8[:],
+                d: const u8[:]) -> bool {
+    if tok_raw_eq(text, roff, rlen, a) { return true; }
+    if b.len > 0 && tok_raw_eq(text, roff, rlen, b) { return true; }
+    if c.len > 0 && tok_raw_eq(text, roff, rlen, c) { return true; }
+    if d.len > 0 && tok_raw_eq(text, roff, rlen, d) { return true; }
+    return false;
+}
+
+fn token_lines(data: const u8[:], roff: const i32[:],
+               lines: i32[>..]&, inds: i32[>..]&) {
+    var line: i64 = 1;
+    var pos: i64 = 0;
+    var last_nl: i64 = -1;
+    for ti in 0..roff.len {
+        let off = roff[ti] as i64;
+        while pos < off && pos < data.len {
+            if data[pos] == '\n' {
+                line++;
+                last_nl = pos;
+            }
+            pos++;
+        }
+        var ind: i64 = 0;
+        var p = last_nl + 1;
+        while p < data.len {
+            let b = data[p];
+            if b == ' ' { ind++; p++; }
+            else if b == '\t' { ind += 4; p++; }
+            else if b == '\r' { p++; }
+            else { break; }
+        }
+        lines.push(line as i32);
+        inds.push(ind as i32);
+    }
+}
+
+fn tok_is_line_first(data: const u8[:], roff: const i32[:],
+                     rlen: const i32[:], i: i64) -> bool {
+    if i <= 0 { return true; }
+    var p = (roff[i - 1] as i64) + (rlen[i - 1] as i64);
+    let e = roff[i] as i64;
+    while p < e {
+        if data[p] == '\n' { return true; }
+        p++;
+    }
+    return false;
+}
+
+fn line_first_tok(lines: const i32[:], i: i64) -> i64 {
+    var k = i;
+    while k > 0 && lines[k - 1] == lines[i] { k--; }
+    return k;
+}
+
+fn build_ruby_blocks(text: const u8[:], roff: const i32[:],
+                     rlen: const i32[:], lines: const i32[:],
+                     blocks: Blocks&) {
+    var st_start: i64[>..] = [];
+    var st_n = 0;
+    for i in 0..roff.len {
+        let first = tok_is_line_first(text, roff, rlen, i);
+        if tok_raw_eq(text, roff[i], rlen[i], "end") {
+            if st_n > 0 {
+                st_n--;
+                let s = st_start[st_n];
+                blocks.spans.push(BlockSpan {
+                    kind: BLOCK_KEYWORD, start: s as i32, end: (i + 1) as i32,
+                });
+            }
+            continue;
+        }
+        var opens = false;
+        if tok_raw_eq(text, roff[i], rlen[i], "def") ||
+           tok_raw_eq(text, roff[i], rlen[i], "class") ||
+           tok_raw_eq(text, roff[i], rlen[i], "module") ||
+           tok_raw_eq(text, roff[i], rlen[i], "begin") ||
+           tok_raw_eq(text, roff[i], rlen[i], "case") {
+            opens = true;
+        } else if tok_raw_eq(text, roff[i], rlen[i], "if") ||
+                  tok_raw_eq(text, roff[i], rlen[i], "unless") ||
+                  tok_raw_eq(text, roff[i], rlen[i], "while") ||
+                  tok_raw_eq(text, roff[i], rlen[i], "until") ||
+                  tok_raw_eq(text, roff[i], rlen[i], "for") {
+            opens = first;
+        } else if tok_raw_eq(text, roff[i], rlen[i], "do") {
+            let lf = line_first_tok(lines, i);
+            let lf_for = tok_raw_eq(text, roff[lf], rlen[lf], "for") ||
+                         tok_raw_eq(text, roff[lf], rlen[lf], "while") ||
+                         tok_raw_eq(text, roff[lf], rlen[lf], "until");
+            opens = !lf_for;
+        }
+        if opens {
+            if st_n < st_start.len { st_start[st_n] = i; }
+            else { st_start.push(i); }
+            st_n++;
+        }
+    }
+}
+
+fn build_shell_blocks(text: const u8[:], roff: const i32[:],
+                      rlen: const i32[:], blocks: Blocks&) {
+    var st_start: i64[>..] = [];
+    var st_close: i32[>..] = [];
+    var st_n = 0;
+    for i in 0..roff.len {
+        let off = roff[i];
+        let len = rlen[i];
+        if st_n > 0 {
+            let want = st_close[st_n - 1];
+            var hit = false;
+            if want == 1 && tok_raw_eq(text, off, len, "fi") { hit = true; }
+            if want == 2 && tok_raw_eq(text, off, len, "done") { hit = true; }
+            if want == 3 && tok_raw_eq(text, off, len, "esac") { hit = true; }
+            if hit {
+                st_n--;
+                let s = st_start[st_n];
+                blocks.spans.push(BlockSpan {
+                    kind: BLOCK_KEYWORD, start: s as i32, end: (i + 1) as i32,
+                });
+                continue;
+            }
+        }
+        var close: i32 = 0;
+        if tok_raw_eq(text, off, len, "if") { close = 1; }
+        else if tok_raw_eq(text, off, len, "for") ||
+                tok_raw_eq(text, off, len, "while") ||
+                tok_raw_eq(text, off, len, "until") { close = 2; }
+        else if tok_raw_eq(text, off, len, "case") { close = 3; }
+        if close > 0 {
+            if st_n < st_start.len {
+                st_start[st_n] = i;
+                st_close[st_n] = close;
+            } else {
+                st_start.push(i);
+                st_close.push(close);
+            }
+            st_n++;
+        }
+    }
+}
+
+fn build_blocks(text: const u8[:], lang: i32, norm: const u32[:],
+                roff: const i32[:], rlen: const i32[:], blocks: Blocks&) {
+    if norm.len == 0 { return; }
+    if lang == LANG_PYTHON {
+        var lines: i32[>..] = [];
+        var inds: i32[>..] = [];
+        token_lines(text, roff, lines, inds);
+        var st_ind: i64[>..] = [];
+        var st_start: i64[>..] = [];
+        var st_n = 0;
+        var li = 0;
+        while li < norm.len {
+            var le = li + 1;
+            while le < norm.len && lines[le] == lines[li] { le++; }
+            let ind = inds[li] as i64;
+            while st_n > 0 && ind <= st_ind[st_n - 1] {
+                st_n--;
+                let s = st_start[st_n];
+                blocks.spans.push(BlockSpan {
+                    kind: BLOCK_INDENT, start: s as i32, end: li as i32,
+                });
+            }
+            if norm[le - 1] == 512 + ':' {
+                if st_n < st_ind.len {
+                    st_ind[st_n] = ind;
+                    st_start[st_n] = li;
+                } else {
+                    st_ind.push(ind);
+                    st_start.push(li);
+                }
+                st_n++;
+            }
+            li = le;
+        }
+        while st_n > 0 {
+            st_n--;
+            let s = st_start[st_n];
+            blocks.spans.push(BlockSpan {
+                kind: BLOCK_INDENT, start: s as i32, end: norm.len as i32,
+            });
+        }
+        return;
+    }
+    if lang == LANG_RUBY {
+        var lines: i32[>..] = [];
+        var inds: i32[>..] = [];
+        token_lines(text, roff, lines, inds);
+        build_ruby_blocks(text, roff, rlen, lines, blocks);
+        return;
+    }
+    if lang == LANG_SHELL {
+        build_shell_blocks(text, roff, rlen, blocks);
+    }
+    if lang == LANG_YAML || lang == LANG_TOML { return; }
+    // Brace blocks for C-like languages, Go, Rust and unknown fallback.
+    var st_open: i64[>..] = [];
+    var st_n = 0;
+    for i in 0..norm.len {
+        let code = norm[i];
+        if code == 512 + '{' {
+            if st_n < st_open.len { st_open[st_n] = i; }
+            else { st_open.push(i); }
+            st_n++;
+        } else if code == 512 + '}' && st_n > 0 {
+            st_n--;
+            let open = st_open[st_n];
+            var hs = open;
+            while hs > 0 {
+                let prev = norm[hs - 1];
+                if prev == 512 + ';' || prev == 512 + '}' || prev == 512 + '{' {
+                    break;
+                }
+                hs--;
+            }
+            blocks.spans.push(BlockSpan {
+                kind: BLOCK_BRACE, start: hs as i32, end: (i + 1) as i32,
+            });
+        }
+    }
+}
+
+fn find_enclosing_block(blocks: const Blocks&, ts: i64, te: i64) -> i64 {
+    var best: i64 = -1;
+    var best_len: i64 = 0;
+    for bi in 0..blocks.spans.len {
+        let b = blocks.spans[bi];
+        let bs = b.start as i64;
+        let be = b.end as i64;
+        if bs <= ts && be >= te {
+            let ln = be - bs;
+            if best < 0 || ln < best_len ||
+               (ln == best_len && bs < (blocks.spans[best].start as i64)) {
+                best = bi;
+                best_len = ln;
+            }
+        }
+    }
+    return best;
+}
+
+// True when a gap from `from` to `start` leaves a block that contains `from`.
+fn block_gap_crossed(blocks: const Blocks&, from: i64, start: i64) -> bool {
+    for bi in 0..blocks.spans.len {
+        let b = blocks.spans[bi];
+        let bs = b.start as i64;
+        let be = b.end as i64;
+        if bs <= from && from < be && start >= be { return true; }
+    }
+    return false;
+}
+
+fn block_kind_name(k: i32) -> const u8[:] {
+    if k == BLOCK_BRACE { return "brace"; }
+    if k == BLOCK_INDENT { return "indent"; }
+    if k == BLOCK_KEYWORD { return "keyword"; }
+    return "none";
+}
+
 fn lookup_slot(ld: Loaded&, fp: u64) -> i64 {
     if ld.cap <= 0 { return -1; }
     let mask = ld.cap - 1;
@@ -1828,6 +2143,19 @@ struct Match {
     score: f64,
     shape: f64,
     exact: f64,
+    chg_off: i32,
+    chg_len: i32,
+    block_kind: i32,
+    block_start_line: i32,
+    block_end_line: i32,
+    sum_rename: i32,
+    sum_literal: i32,
+    sum_insert: i32,
+    sum_delete: i32,
+    sum_gap: i32,
+    sum_move: i32,
+    sum_unchanged: i32,
+    drift_truncated: bool,
 }
 
 struct Cand {
@@ -1835,9 +2163,47 @@ struct Cand {
     hits: i32,
 }
 
+struct RunCand {
+    run: i32,
+    qs: i32,
+    cs: i32,
+    kind: i32,
+    score: f64,
+    exact: f64,
+}
+
+let DOP_SAME = 0;
+let DOP_RENAME = 1;
+let DOP_LITERAL = 2;
+let DOP_INSERT = 3;
+let DOP_DELETE = 4;
+let DOP_GAP = 5;
+let DOP_MOVE = 6;
+
+struct DriftChange {
+    op: i32,
+    tokens: i32,
+    qoff: i64,
+    qlen: i64,
+    coff: i64,
+    clen: i64,
+    qline: i32,
+    cline: i32,
+}
+
+struct DriftRun {
+    side: i32,
+    a0: i64,
+    a1: i64,
+    t0: i64,
+    t1: i64,
+}
+
 root struct QOut {
     matches: Match[>..] = [],
     m_rel: u8[>..] = [],
+    chg: DriftChange[>..] = [],
+    chg_arena: u8[>..] = [],
 }
 
 fn partial_floor(qlen: i64) -> i64 {
@@ -1847,9 +2213,489 @@ fn partial_floor(qlen: i64) -> i64 {
     return (qlen * 65 + 99) / 100;
 }
 
+fn span_token_lines(text: const u8[:], roff: const i32[:],
+                     start: i64, end: i64, lines: i32[>..]&) {
+    var line: i64 = 1;
+    var pos: i64 = 0;
+    for ti in start..end {
+        let off = roff[ti] as i64;
+        while pos < off && pos < text.len {
+            if text[pos] == '\n' { line++; }
+            pos++;
+        }
+        lines.push(line as i32);
+    }
+}
+
+fn drift_append_tokens(arena: u8[>..]&, text: const u8[:],
+                       roff: const i32[:], rlen: const i32[:],
+                       start: i64, end: i64) -> i64, i64 {
+    let off = arena.len;
+    if end > start {
+        for ti in start..end {
+            if ti > start { arena.push(' '); }
+            let o = roff[ti] as i64;
+            let l = rlen[ti] as i64;
+            for k in 0..l { arena.push(text[o + k]); }
+        }
+    }
+    return off, arena.len - off;
+}
+
+fn drift_add_change(qout: QOut&, op: i32, tokens: i64,
+                    qtext: const u8[:], qroff: const i32[:], qrlen: const i32[:],
+                    q0: i64, q1: i64,
+                    ctext: const u8[:], croff: const i32[:], crlen: const i32[:],
+                    c0: i64, c1: i64, qline: i64, cline: i64) {
+    let qo, ql = drift_append_tokens(qout.chg_arena, qtext, qroff, qrlen, q0, q1);
+    let co, cl = drift_append_tokens(qout.chg_arena, ctext, croff, crlen, c0, c1);
+    qout.chg.push(DriftChange {
+        op: op, tokens: tokens as i32,
+        qoff: qo, qlen: ql, coff: co, clen: cl,
+        qline: qline as i32, cline: cline as i32,
+    });
+}
+
+// Deterministic token alignment and drift classification for one structural
+// match.  Context is bounded by grammar-free block spans and a small token cap.
+fn drift_shapes_reordered(qnorm: const u32[:], cnorm: const u32[:],
+                          q0: i64, c0: i64, len: i64) -> bool {
+    var used: i32[>..] = [];
+    for t in 0..len { used.push(0); }
+    for a in 0..len {
+        let sh = qnorm[q0 + a];
+        var found = false;
+        for b in 0..len {
+            if used[b] == 0 && cnorm[c0 + b] == sh {
+                used[b] = 1;
+                found = true;
+                break;
+            }
+        }
+        if !found { return false; }
+    }
+    return true;
+}
+
+fn compute_drift(qout: QOut&, mi: i64, full: bool, is_exact: bool,
+                 qtext: const u8[:], qnorm: const u32[:],
+                 qroff: const i32[:], qrlen: const i32[:],
+                 qblocks: const Blocks&, qs: i64, qe: i64,
+                 ctext: const u8[:], cnorm: const u32[:],
+                 croff: const i32[:], crlen: const i32[:],
+                 cblocks: const Blocks&, cs: i64, ce: i64) {
+    let qsline = line_of(qtext, qroff[qs] as i64);
+    let qeline = line_of(qtext, qroff[qe - 1] as i64);
+    var bkind: i32 = BLOCK_NONE;
+    var bsline = qsline;
+    var beline = qeline;
+    var qb0 = qs;
+    var qb1 = qe;
+    let qbi = find_enclosing_block(qblocks, qs, qe);
+    if qbi >= 0 {
+        let b = qblocks.spans[qbi];
+        qb0 = b.start as i64;
+        qb1 = b.end as i64;
+        bkind = b.kind;
+        bsline = line_of(qtext, qroff[qb0] as i64);
+        beline = line_of(qtext, qroff[qb1 - 1] as i64);
+    }
+    var cb0 = cs;
+    var cb1 = ce;
+    let cbi = find_enclosing_block(cblocks, cs, ce);
+    if cbi >= 0 {
+        let b = cblocks.spans[cbi];
+        cb0 = b.start as i64;
+        cb1 = b.end as i64;
+    }
+    qout.matches[mi].block_kind = bkind;
+    qout.matches[mi].block_start_line = bsline as i32;
+    qout.matches[mi].block_end_line = beline as i32;
+    qout.matches[mi].chg_off = qout.chg.len as i32;
+    qout.matches[mi].chg_len = 0;
+    qout.matches[mi].drift_truncated = false;
+    if is_exact {
+        qout.matches[mi].sum_unchanged = (qe - qs) as i32;
+        qout.matches[mi].sum_rename = 0;
+        qout.matches[mi].sum_literal = 0;
+        qout.matches[mi].sum_insert = 0;
+        qout.matches[mi].sum_delete = 0;
+        qout.matches[mi].sum_gap = 0;
+        qout.matches[mi].sum_move = 0;
+        return;
+    }
+
+    let MAXQ = 320;
+    let MAXC = 480;
+    var q0 = qb0;
+    var q1 = qb1;
+    var c0 = cb0;
+    var c1 = cb1;
+    var clipped = false;
+    if q1 - q0 > MAXQ {
+        q0 = max(qb0, qs - 32);
+        q1 = min(qb1, q0 + MAXQ);
+        clipped = true;
+    }
+    if c1 - c0 > MAXC {
+        c0 = max(cb0, cs - 48);
+        c1 = min(cb1, c0 + MAXC);
+        clipped = true;
+    }
+    if q0 < 0 { q0 = 0; }
+    if c0 < 0 { c0 = 0; }
+    if q1 > qnorm.len { q1 = qnorm.len; }
+    if c1 > cnorm.len { c1 = cnorm.len; }
+    if q1 <= q0 || c1 <= c0 {
+        qout.matches[mi].drift_truncated = true;
+        qout.matches[mi].sum_unchanged = 0;
+        qout.matches[mi].sum_rename = 0;
+        qout.matches[mi].sum_literal = 0;
+        qout.matches[mi].sum_insert = 0;
+        qout.matches[mi].sum_delete = 0;
+        qout.matches[mi].sum_gap = 0;
+        qout.matches[mi].sum_move = 0;
+        return;
+    }
+    let qn = q1 - q0;
+    let cn = c1 - c0;
+    let w = cn + 1;
+    var dp: i32[>..] = [];
+    for k in 0..((qn + 1) * w) { dp.push(0); }
+    for i in 1..qn + 1 { dp[i * w] = i as i32; }
+    for j in 1..cn + 1 { dp[j] = j as i32; }
+    for i in 1..qn + 1 {
+        let qidx = q0 + i - 1;
+        let qcode = qnorm[qidx];
+        for j in 1..cn + 1 {
+            let cidx = c0 + j - 1;
+            let ccode = cnorm[cidx];
+            var sub: i64 = 2;
+            if qcode == ccode {
+                if raw_token_equal(qtext, qroff[qidx], qrlen[qidx],
+                                   ctext, croff[cidx], crlen[cidx]) {
+                    sub = 0;
+                } else {
+                    sub = 1;
+                }
+            }
+            let a = (dp[(i - 1) * w + j] as i64) + 1;
+            let b = (dp[i * w + j - 1] as i64) + 1;
+            let c = (dp[(i - 1) * w + j - 1] as i64) + sub;
+            var v = min(a, b);
+            if c < v { v = c; }
+            dp[i * w + j] = v as i32;
+        }
+    }
+    var rop: i32[>..] = [];
+    var rqi: i32[>..] = [];
+    var rci: i32[>..] = [];
+    var bi = qn;
+    var bj = cn;
+    while bi > 0 || bj > 0 {
+        let cur = dp[bi * w + bj] as i64;
+        if bi > 0 && bj > 0 {
+            let qidx = q0 + bi - 1;
+            let cidx = c0 + bj - 1;
+            if qnorm[qidx] == cnorm[cidx] {
+                let sub: i64 = if raw_token_equal(qtext, qroff[qidx], qrlen[qidx],
+                                                  ctext, croff[cidx], crlen[cidx]) {
+                    0
+                } else {
+                    1
+                };
+                if cur == (dp[(bi - 1) * w + bj - 1] as i64) + sub {
+                    var op: i32 = DOP_SAME;
+                    if sub == 1 {
+                        if qnorm[qidx] == 1 { op = DOP_RENAME; }
+                        else { op = DOP_LITERAL; }
+                    }
+                    rop.push(op);
+                    rqi.push(qidx as i32);
+                    rci.push(cidx as i32);
+                    bi--;
+                    bj--;
+                    continue;
+                }
+            }
+        }
+        if bi > 0 && cur == (dp[(bi - 1) * w + bj] as i64) + 1 {
+            rop.push(DOP_DELETE);
+            rqi.push((q0 + bi - 1) as i32);
+            rci.push(-1);
+            bi--;
+        } else if bj > 0 && cur == (dp[bi * w + bj - 1] as i64) + 1 {
+            rop.push(DOP_INSERT);
+            rqi.push(-1);
+            rci.push((c0 + bj - 1) as i32);
+            bj--;
+        } else if bi > 0 {
+            rop.push(DOP_DELETE);
+            rqi.push((q0 + bi - 1) as i32);
+            rci.push(-1);
+            bi--;
+        } else {
+            rop.push(DOP_INSERT);
+            rqi.push(-1);
+            rci.push((c0 + bj - 1) as i32);
+            bj--;
+        }
+    }
+    let an = rop.len;
+    var fop: i32[>..] = [];
+    var fqi: i32[>..] = [];
+    var fci: i32[>..] = [];
+    for k in 0..an {
+        let ri = an - 1 - k;
+        fop.push(rop[ri]);
+        fqi.push(rqi[ri]);
+        fci.push(rci[ri]);
+    }
+    var qlines: i32[>..] = [];
+    var clines: i32[>..] = [];
+    span_token_lines(qtext, qroff, q0, q1, qlines);
+    span_token_lines(ctext, croff, c0, c1, clines);
+
+    // Deletions at the edges of a partial clone are unmatched query context
+    // (`gap`); deletions bracketed by aligned tokens are omitted code (`delete`).
+    for k in 0..an {
+        if fop[k] != DOP_DELETE { continue; }
+        var before = false;
+        var after = false;
+        for p in 0..k {
+            if fop[p] == DOP_SAME || fop[p] == DOP_RENAME || fop[p] == DOP_LITERAL {
+                before = true;
+                break;
+            }
+        }
+        for p in k + 1..an {
+            if fop[p] == DOP_SAME || fop[p] == DOP_RENAME || fop[p] == DOP_LITERAL {
+                after = true;
+                break;
+            }
+        }
+        if !full && !(before && after) { fop[k] = DOP_GAP; }
+    }
+
+    // Pair matching query-only and candidate-only runs as moved blocks.
+    var runs: DriftRun[>..] = [];
+    var rk = 0;
+    while rk < an {
+        let op = fop[rk];
+        if op == DOP_DELETE {
+            let a0 = rk;
+            var t0 = fqi[rk] as i64;
+            var t1 = t0 + 1;
+            while rk < an && fop[rk] == DOP_DELETE {
+                t1 = (fqi[rk] as i64) + 1;
+                rk++;
+            }
+            runs.push(DriftRun { side: 0, a0: a0, a1: rk, t0: t0, t1: t1 });
+        } else if op == DOP_INSERT {
+            let a0 = rk;
+            var t0 = fci[rk] as i64;
+            var t1 = t0 + 1;
+            while rk < an && fop[rk] == DOP_INSERT {
+                t1 = (fci[rk] as i64) + 1;
+                rk++;
+            }
+            runs.push(DriftRun { side: 1, a0: a0, a1: rk, t0: t0, t1: t1 });
+        } else {
+            rk++;
+        }
+    }
+    var paired: i32[>..] = [];
+    for k in 0..an { paired.push(0); }
+    var mv_ds: i64[>..] = [];
+    var mv_de: i64[>..] = [];
+    var mv_is: i64[>..] = [];
+    var mv_ie: i64[>..] = [];
+    for r1 in 0..runs.len {
+        let d = runs[r1];
+        if d.side != 0 { continue; }
+        let dlen = d.a1 - d.a0;
+        let dtn = d.t1 - d.t0;
+        if dlen < 2 || dtn != dlen { continue; }
+        for r2 in 0..runs.len {
+            let ins = runs[r2];
+            if ins.side != 1 { continue; }
+            let ilen = ins.a1 - ins.a0;
+            if ilen != dlen { continue; }
+            var already = false;
+            for p in ins.a0..ins.a1 {
+                if paired[p] != 0 { already = true; break; }
+            }
+            if already { continue; }
+            if !drift_shapes_reordered(qnorm, cnorm, d.t0, ins.t0, dlen) {
+                continue;
+            }
+            for p in d.a0..d.a1 { paired[p] = 1; }
+            for p in ins.a0..ins.a1 { paired[p] = 2; }
+            mv_ds.push(d.a0);
+            mv_de.push(d.a1);
+            mv_is.push(ins.a0);
+            mv_ie.push(ins.a1);
+            break;
+        }
+    }
+
+    var s_rename: i64 = 0;
+    var s_literal: i64 = 0;
+    var s_insert: i64 = 0;
+    var s_delete: i64 = 0;
+    var s_gap: i64 = 0;
+    var s_move: i64 = 0;
+    var s_unchanged: i64 = 0;
+    let cap_changes = 256;
+    var pushed: i64 = 0;
+    var dropped = false;
+    var k = 0;
+    while k < an {
+        let op = fop[k];
+        if op == DOP_SAME {
+            s_unchanged++;
+            k++;
+            continue;
+        }
+        if op == DOP_INSERT {
+            if paired[k] == 2 { k++; continue; }
+            let s = k;
+            while k < an && fop[k] == DOP_INSERT && paired[k] == 0 { k++; }
+            let cnt = k - s;
+            s_insert += cnt;
+            if pushed < cap_changes {
+                let c0t = fci[s] as i64;
+                let c1t = (fci[k - 1] as i64) + 1;
+                drift_add_change(qout, DOP_INSERT, cnt,
+                                 qtext, qroff, qrlen, 0, 0,
+                                 ctext, croff, crlen, c0t, c1t,
+                                 0, clines[c0t - c0]);
+                pushed++;
+            } else { dropped = true; }
+            continue;
+        }
+        if op == DOP_DELETE && paired[k] == 1 {
+            var pi: i64 = -1;
+            for p in 0..mv_ds.len {
+                if mv_ds[p] == k { pi = p; break; }
+            }
+            if pi >= 0 {
+                let a0 = mv_ds[pi];
+                let a1 = mv_de[pi];
+                let cnt = a1 - a0;
+                let q0t = fqi[a0] as i64;
+                let q1t = (fqi[a1 - 1] as i64) + 1;
+                let is0 = mv_is[pi];
+                let is1 = mv_ie[pi];
+                let c0t = fci[is0] as i64;
+                let c1t = (fci[is1 - 1] as i64) + 1;
+                s_move += cnt;
+                if pushed < cap_changes {
+                    drift_add_change(qout, DOP_MOVE, cnt,
+                                     qtext, qroff, qrlen, q0t, q1t,
+                                     ctext, croff, crlen, c0t, c1t,
+                                     qlines[q0t - q0], clines[c0t - c0]);
+                    pushed++;
+                } else { dropped = true; }
+                k = a1;
+                continue;
+            }
+        }
+        if op == DOP_RENAME || op == DOP_LITERAL {
+            let s = k;
+            while k < an && fop[k] == op { k++; }
+            let cnt = k - s;
+            if op == DOP_RENAME { s_rename += cnt; } else { s_literal += cnt; }
+            if pushed < cap_changes {
+                let q0t = fqi[s] as i64;
+                let q1t = (fqi[k - 1] as i64) + 1;
+                let c0t = fci[s] as i64;
+                let c1t = (fci[k - 1] as i64) + 1;
+                drift_add_change(qout, op, cnt,
+                                 qtext, qroff, qrlen, q0t, q1t,
+                                 ctext, croff, crlen, c0t, c1t,
+                                 qlines[q0t - q0], clines[c0t - c0]);
+                pushed++;
+            } else { dropped = true; }
+            continue;
+        }
+        if op == DOP_DELETE || op == DOP_GAP {
+            if paired[k] == 1 { k++; continue; }
+            let s = k;
+            while k < an && fop[k] == op && paired[k] == 0 { k++; }
+            let cnt = k - s;
+            if op == DOP_DELETE { s_delete += cnt; } else { s_gap += cnt; }
+            if pushed < cap_changes {
+                let q0t = fqi[s] as i64;
+                let q1t = (fqi[k - 1] as i64) + 1;
+                drift_add_change(qout, op, cnt,
+                                 qtext, qroff, qrlen, q0t, q1t,
+                                 ctext, croff, crlen, 0, 0,
+                                 qlines[q0t - q0], 0);
+                pushed++;
+            } else { dropped = true; }
+            continue;
+        }
+        k++;
+    }
+    // chg_off was captured before this match; compute its stored length.
+    qout.matches[mi].chg_len = (qout.chg.len as i64 - (qout.matches[mi].chg_off as i64)) as i32;
+    qout.matches[mi].sum_rename = s_rename as i32;
+    qout.matches[mi].sum_literal = s_literal as i32;
+    qout.matches[mi].sum_insert = s_insert as i32;
+    qout.matches[mi].sum_delete = s_delete as i32;
+    qout.matches[mi].sum_gap = s_gap as i32;
+    qout.matches[mi].sum_move = s_move as i32;
+    qout.matches[mi].sum_unchanged = s_unchanged as i32;
+    qout.matches[mi].drift_truncated = clipped || dropped;
+}
+
+fn push_q_match(qout: QOut&, fid: i64, rel: const u8[:],
+                qtext: const u8[:], qnorm: const u32[:],
+                qroff: const i32[:], qrlen: const i32[:],
+                qblocks: const Blocks&,
+                ctext: const u8[:], cnorm: const u32[:],
+                croff: const i32[:], crlen: const i32[:],
+                cblocks: const Blocks&,
+                qstart: i64, run: i64, cstart: i64,
+                full: bool, want_explain: bool) {
+    let qlen = qnorm.len;
+    let shape = (run as f64) / (qlen as f64);
+    let agree = raw_agreement(qtext, qroff, qrlen, qstart,
+                              ctext, croff, crlen, cstart, run);
+    let exact = (agree as f64) / (run as f64);
+    let score = 0.70 * shape + 0.30 * exact;
+    var kind: i32 = 2;
+    if full {
+        if agree == run { kind = 0; } else { kind = 1; }
+    }
+    let line = line_of(ctext, croff[cstart] as i64);
+    let poff = qout.m_rel.len;
+    qout.m_rel.append(rel);
+    let plen = qout.m_rel.len - poff;
+    let mi = qout.matches.len;
+    qout.matches.push(Match {
+        fid: fid as i32, kind: kind, line: line as i32, run: run as i32,
+        qlen: qlen as i32, poff: poff, plen: plen,
+        score: score, shape: shape, exact: exact,
+        chg_off: 0, chg_len: 0, block_kind: BLOCK_NONE,
+        block_start_line: 0, block_end_line: 0,
+        sum_rename: 0, sum_literal: 0, sum_insert: 0, sum_delete: 0,
+        sum_gap: 0, sum_move: 0, sum_unchanged: 0, drift_truncated: false,
+    });
+    if want_explain {
+        compute_drift(qout, mi, full, full && agree == run,
+                      qtext, qnorm, qroff, qrlen, qblocks,
+                      qstart, qstart + run,
+                      ctext, cnorm, croff, crlen, cblocks,
+                      cstart, cstart + run);
+    }
+}
+
 fn run_verify(ld: Loaded&, root: const u8[:], qtext: const u8[:],
               qnorm: const u32[:], qroff: const i32[:], qrlen: const i32[:],
               kw: dictionary<const u8[:], u32>&, top: i64, min_shape: f64,
+              per_file: i64, want_explain: bool, qblocks: const Blocks&,
               cands: const Cand[:], qout: QOut&, verified_out: i64&) {
     let qlen = qnorm.len;
     let pfloor = partial_floor(qlen);
@@ -1862,14 +2708,16 @@ fn run_verify(ld: Loaded&, root: const u8[:], qtext: const u8[:],
         let rl = ld.dir_len[dir_id];
         let no = ld.file_noff[fid];
         let nl = ld.file_nlen[fid];
+        var relbuf: u8[>..] = [];
+        if rl > 0 {
+            relbuf.append(ld.relbuf[ro..ro + rl]);
+            relbuf.push('/');
+        }
+        relbuf.append(ld.file_name[no..no + nl]);
         var path: u8[>..] = [];
         path.append(root);
-        if rl > 0 {
-            path.push('/');
-            path.append(ld.relbuf[ro..ro + rl]);
-        }
         path.push('/');
-        path.append(ld.file_name[no..no + nl]);
+        path.append(relbuf);
         var text: u8[>..] = [];
         if !read_file(path, text) { continue; }
         if text.len == 0 || text.len > MAX_FILE_BYTES { continue; }
@@ -1882,69 +2730,148 @@ fn run_verify(ld: Loaded&, root: const u8[:], qtext: const u8[:],
         if cnt < 0 { continue; }
         verified++;
         if cnorm.len == 0 { continue; }
+        var cblocks = Blocks { .. };
+        if want_explain || per_file > 1 {
+            build_blocks(text, lang, cnorm, croff, crlen, cblocks);
+        }
 
-        var run: i64 = 0;
-        var qstart: i64 = 0;
-        var cstart: i64 = 0;
-        var full = false;
-        let pos = find_sub(cnorm, qnorm);
-        if pos >= 0 {
-            run = qlen;
-            qstart = 0;
-            cstart = pos;
-            full = true;
-        } else {
-            if qlen == 0 || cnorm.len == 0 { continue; }
+        if per_file <= 1 {
+            var run: i64 = 0;
+            var qstart: i64 = 0;
+            var cstart: i64 = 0;
+            var full = false;
+            let pos = find_sub(cnorm, qnorm);
+            if pos >= 0 {
+                run = qlen;
+                qstart = 0;
+                cstart = pos;
+                full = true;
+            } else {
+                if qlen == 0 || cnorm.len == 0 { continue; }
+                var prev: i32[>..] = [];
+                var cur: i32[>..] = [];
+                for j in 0..cnorm.len {
+                    prev.push(0);
+                    cur.push(0);
+                }
+                var best: i64 = 0;
+                var bi: i64 = 0;
+                var bj: i64 = 0;
+                var qi = 0;
+                while qi < qlen {
+                    if qi % 2 == 0 {
+                        let b, x, y = dp_row(qnorm[qi], cnorm, prev, cur, qi);
+                        if b > best { best = b; bi = x; bj = y; }
+                    } else {
+                        let b, x, y = dp_row(qnorm[qi], cnorm, cur, prev, qi);
+                        if b > best { best = b; bi = x; bj = y; }
+                    }
+                    qi++;
+                }
+                if best <= 0 { continue; }
+                run = best;
+                qstart = bi - best + 1;
+                cstart = bj - best + 1;
+            }
+            if !full && run < pfloor { continue; }
+            let shape = (run as f64) / (qlen as f64);
+            if shape < min_shape { continue; }
+            push_q_match(qout, fid, relbuf, qtext, qnorm, qroff, qrlen, qblocks,
+                         text, cnorm, croff, crlen, cblocks,
+                         qstart, run, cstart, full, want_explain);
+            continue;
+        }
+
+        // Configurable multi-match: collect non-overlapping full occurrences
+        // and maximal shape-equal partial runs, rank them, then select up to
+        // `per_file` occurrences within this file.
+        var rcs: RunCand[>..] = [];
+        if qlen > 0 && qlen <= cnorm.len {
+            var scan: i64 = 0;
+            while scan + qlen <= cnorm.len {
+                let sub = cnorm[scan..cnorm.len];
+                let p = find_sub(sub, qnorm);
+                if p < 0 { break; }
+                let cs = scan + p;
+                let agree = raw_agreement(qtext, qroff, qrlen, 0,
+                                          text, croff, crlen, cs, qlen);
+                let ex = agree as f64 / qlen as f64;
+                let sc = 0.70 + 0.30 * ex;
+                let kd: i32 = if agree == qlen { 0 } else { 1 };
+                rcs.push(RunCand {
+                    run: qlen as i32, qs: 0, cs: cs as i32,
+                    kind: kd, score: sc, exact: ex,
+                });
+                scan = cs + qlen;
+            }
+        }
+        if qlen > 0 && cnorm.len >= pfloor {
             var prev: i32[>..] = [];
             var cur: i32[>..] = [];
-            for j in 0..cnorm.len {
-                prev.push(0);
-                cur.push(0);
-            }
-            var best: i64 = 0;
-            var bi: i64 = 0;
-            var bj: i64 = 0;
+            for j in 0..cnorm.len { prev.push(0); cur.push(0); }
             var qi = 0;
-            while qi < qlen {
-                if qi % 2 == 0 {
-                    let b, x, y = dp_row(qnorm[qi], cnorm, prev, cur, qi);
-                    if b > best { best = b; bi = x; bj = y; }
-                } else {
-                    let b, x, y = dp_row(qnorm[qi], cnorm, cur, prev, qi);
-                    if b > best { best = b; bi = x; bj = y; }
+            while qi < qlen && rcs.len < 8192 {
+                let even = qi % 2 == 0;
+                for j in 0..cnorm.len {
+                    var v: i64 = 0;
+                    if qnorm[qi] == cnorm[j] {
+                        v = 1;
+                        if j > 0 {
+                            let pv = if even { prev[j - 1] } else { cur[j - 1] };
+                            v += pv as i64;
+                        }
+                    }
+                    if even { cur[j] = v as i32; } else { prev[j] = v as i32; }
+                    if v >= pfloor && v < qlen && rcs.len < 8192 {
+                        let no_ext = (qi + 1 >= qlen) || (j + 1 >= cnorm.len) ||
+                                     (qnorm[qi + 1] != cnorm[j + 1]);
+                        if no_ext {
+                            let qs = qi - v + 1;
+                            let cs = j - v + 1;
+                            let shape = v as f64 / qlen as f64;
+                            if shape >= min_shape {
+                                let agree = raw_agreement(qtext, qroff, qrlen,
+                                                          qs, text, croff, crlen,
+                                                          cs, v);
+                                let ex = agree as f64 / v as f64;
+                                let sc = 0.70 * shape + 0.30 * ex;
+                                rcs.push(RunCand {
+                                    run: v as i32, qs: qs as i32,
+                                    cs: cs as i32, kind: 2,
+                                    score: sc, exact: ex,
+                                });
+                            }
+                        }
+                    }
                 }
                 qi++;
             }
-            if best <= 0 { continue; }
-            run = best;
-            qstart = bi - best + 1;
-            cstart = bj - best + 1;
         }
-        if !full {
-            if run < pfloor { continue; }
+        sort(rcs) { a, b =>
+            if a.score != b.score { a.score > b.score }
+            else if a.exact != b.exact { a.exact > b.exact }
+            else { a.cs < b.cs }
+        };
+        var sel_s: i64[>..] = [];
+        var sel_e: i64[>..] = [];
+        var chosen: i64 = 0;
+        for c in rcs {
+            if chosen >= per_file { break; }
+            let cs = c.cs as i64;
+            let ce = cs + (c.run as i64);
+            var overlap = false;
+            for s in 0..sel_s.len {
+                if cs < sel_e[s] && ce > sel_s[s] { overlap = true; break; }
+            }
+            if overlap { continue; }
+            sel_s.push(cs);
+            sel_e.push(ce);
+            chosen++;
+            push_q_match(qout, fid, relbuf, qtext, qnorm, qroff, qrlen, qblocks,
+                         text, cnorm, croff, crlen, cblocks,
+                         c.qs as i64, c.run as i64, cs,
+                         c.kind != 2, want_explain);
         }
-        let shape = (run as f64) / (qlen as f64);
-        if shape < min_shape { continue; }
-        let agree = raw_agreement(qtext, qroff, qrlen, qstart, text, croff, crlen, cstart, run);
-        let exact = (agree as f64) / (run as f64);
-        let score = 0.70 * shape + 0.30 * exact;
-        var kind: i32 = 2;
-        if full {
-            if agree == run { kind = 0; } else { kind = 1; }
-        }
-        let line = line_of(text, croff[cstart] as i64);
-        let poff = qout.m_rel.len;
-        if rl > 0 {
-            qout.m_rel.append(ld.relbuf[ro..ro + rl]);
-            qout.m_rel.push('/');
-        }
-        qout.m_rel.append(ld.file_name[no..no + nl]);
-        let plen = qout.m_rel.len - poff;
-        qout.matches.push(Match {
-            fid: fid as i32, kind: kind, line: line as i32, run: run as i32,
-            qlen: qlen as i32, poff: poff, plen: plen,
-            score: score, shape: shape, exact: exact,
-        });
     }
     verified_out = verified;
 }
@@ -2725,7 +3652,7 @@ recursive fn pat_try_from(plan: PatPlan&, seg_i: i64, from: i64,
                           suffix_min: const i64[:],
                           qtext: const u8[:], ctext: const u8[:],
                           cnorm: const u32[:], croff: const i32[:], crlen: const i32[:],
-                          pref: const i64[:], use_classes: bool,
+                          pref: const i64[:], blocks: const Blocks&, use_classes: bool,
                           id_class: const i32[:],
                           b_off: i64[>..]&, b_len: i64[>..]&, b_cls: i32[>..]&,
                           memo: PatMemo&, nvars: i64,
@@ -2744,7 +3671,10 @@ recursive fn pat_try_from(plan: PatPlan&, seg_i: i64, from: i64,
         // consume a token that drops delimiter depth below the depth at the
         // start of the gap.  A closing delimiter can still be matched by the
         // next pattern segment at `start`.
-        if seg_i > 0 && pref[start] < base { break; }
+        if seg_i > 0 {
+            if pref[start] < base { break; }
+            if block_gap_crossed(blocks, from, start) { break; }
+        }
         var nnew: i64 = 0;
         if pat_segment_at(plan, seg_i, start, qtext, ctext, cnorm, croff, crlen,
                           use_classes, id_class, b_off, b_len, b_cls,
@@ -2756,7 +3686,7 @@ recursive fn pat_try_from(plan: PatPlan&, seg_i: i64, from: i64,
                 return true;
             }
             if pat_try_from(plan, seg_i + 1, next, suffix_min, qtext, ctext,
-                            cnorm, croff, crlen, pref, use_classes, id_class,
+                            cnorm, croff, crlen, pref, blocks, use_classes, id_class,
                             b_off, b_len, b_cls, memo, nvars,
                             out_start, out_end) {
                 if seg_i == 0 { out_start = start; }
@@ -2917,10 +3847,14 @@ fn run_pattern(ld: Loaded&, root: const u8[:],
         }
         var memo = PatMemo { .. };
         if nseg > 1 { pat_memo_init(memo, nvars, cnorm.len); }
+        var cblocks = Blocks { .. };
+        if nseg > 1 {
+            build_blocks(text, lang, cnorm, croff, crlen, cblocks);
+        }
         var out_start: i64 = 0;
         var out_end: i64 = 0;
         if !pat_try_from(plan, 0, 0, suffix_min, qtext, text, cnorm, croff, crlen,
-                         pref, use_classes, id_class, b_off, b_len, b_cls,
+                         pref, cblocks, use_classes, id_class, b_off, b_len, b_cls,
                          memo, nvars, out_start, out_end) {
             continue;
         }
@@ -3482,13 +4416,159 @@ fn emit_error(code: const u8[:], msg: const u8[:]) {
     exit(2);
 }
 
+fn drift_op_name(op: i32) -> const u8[:] {
+    if op == DOP_RENAME { return "rename"; }
+    if op == DOP_LITERAL { return "literal"; }
+    if op == DOP_INSERT { return "insert"; }
+    if op == DOP_DELETE { return "delete"; }
+    if op == DOP_GAP { return "gap"; }
+    if op == DOP_MOVE { return "move"; }
+    return "unchanged";
+}
+
+fn append_fixed4(out: u8[>..]&, x: f64) {
+    var v = x;
+    if v < 0.0 { out.push('-'); v = -v; }
+    let scaled = (v * 10000.0 + 0.5) as i64;
+    append_dec(out, scaled / 10000);
+    out.push('.');
+    let frac = scaled % 10000;
+    out.push((48 + (frac / 1000) % 10) as u8);
+    out.push((48 + (frac / 100) % 10) as u8);
+    out.push((48 + (frac / 10) % 10) as u8);
+    out.push((48 + frac % 10) as u8);
+}
+
+fn ansi_sgr(out: u8[>..]&, code: const u8[:]) {
+    out.push(27);
+    out.push('[');
+    out.append(code);
+    out.push('m');
+}
+
+fn render_structural_ansi(out: u8[>..]&, root: const u8[:],
+                          qpath: const u8[:], qlang: i32, qnt: i64,
+                          nfps: i64, min_shape: f64, per_file: i64,
+                          explain: bool, qout: const QOut&, top: i64,
+                          elapsed_ms: f64) {
+    ansi_sgr(out, "1");
+    out.append("gprobe query");
+    ansi_sgr(out, "0");
+    out.push(' ');
+    out.append(root);
+    out.append(" mode=structural tokens=");
+    append_dec(out, qnt);
+    out.append(" fingerprints=");
+    append_dec(out, nfps);
+    out.append(" min_shape=");
+    append_fixed4(out, min_shape);
+    if per_file > 1 {
+        out.append(" per_file=");
+        append_dec(out, per_file);
+    }
+    out.append(" total_matches=");
+    append_dec(out, qout.matches.len as i64);
+    out.append(" elapsed_ms=");
+    append_fixed4(out, elapsed_ms);
+    out.push('\n');
+    let limit = min(top, qout.matches.len);
+    for mi in 0..limit {
+        let m = qout.matches[mi];
+        out.append("  ");
+        ansi_sgr(out, "36");
+        out.append(qout.m_rel[m.poff..m.poff + m.plen]);
+        ansi_sgr(out, "0");
+        out.push(':');
+        append_dec(out, m.line as i64);
+        out.append("  ");
+        ansi_sgr(out, if m.kind == 0 { "32" } else if m.kind == 1 { "33" } else { "35" });
+        out.append(kind_name(m.kind));
+        ansi_sgr(out, "0");
+        out.append(" score=");
+        append_fixed4(out, round4(m.score));
+        out.append(" shape=");
+        append_fixed4(out, round4(m.shape));
+        out.append(" exact=");
+        append_fixed4(out, round4(m.exact));
+        out.append(" tokens=");
+        append_dec(out, m.run as i64);
+        out.append("/");
+        append_dec(out, m.qlen as i64);
+        out.push('\n');
+        if !explain { continue; }
+        out.append("    block=");
+        out.append(block_kind_name(m.block_kind));
+        out.append(" lines ");
+        append_dec(out, m.block_start_line as i64);
+        out.append("-");
+        append_dec(out, m.block_end_line as i64);
+        out.append("  drift: ");
+        ansi_sgr(out, "36");
+        append_dec(out, m.sum_rename as i64); out.append(" rename");
+        ansi_sgr(out, "0"); out.append(", ");
+        ansi_sgr(out, "33");
+        append_dec(out, m.sum_literal as i64); out.append(" literal");
+        ansi_sgr(out, "0"); out.append(", ");
+        ansi_sgr(out, "32");
+        append_dec(out, m.sum_insert as i64); out.append(" insert");
+        ansi_sgr(out, "0"); out.append(", ");
+        ansi_sgr(out, "31");
+        append_dec(out, m.sum_delete as i64); out.append(" delete");
+        ansi_sgr(out, "0"); out.append(", ");
+        ansi_sgr(out, "35");
+        append_dec(out, m.sum_gap as i64); out.append(" gap");
+        ansi_sgr(out, "0"); out.append(", ");
+        ansi_sgr(out, "34");
+        append_dec(out, m.sum_move as i64); out.append(" move");
+        ansi_sgr(out, "0"); out.append(", ");
+        append_dec(out, m.sum_unchanged as i64); out.append(" unchanged");
+        if m.drift_truncated { out.append(" (truncated)"); }
+        out.push('\n');
+        let c0 = m.chg_off as i64;
+        let c1 = c0 + (m.chg_len as i64);
+        for ci in c0..c1 {
+            let c = qout.chg[ci];
+            let col = if c.op == DOP_RENAME { "36" }
+                      else if c.op == DOP_LITERAL { "33" }
+                      else if c.op == DOP_INSERT { "32" }
+                      else if c.op == DOP_DELETE { "31" }
+                      else if c.op == DOP_GAP { "35" }
+                      else { "34" };
+            if c.qlen > 0 {
+                out.append("    ");
+                ansi_sgr(out, col);
+                out.append("- ");
+                out.append(drift_op_name(c.op));
+                out.append(" [q:");
+                append_dec(out, c.qline as i64);
+                out.append("] ");
+                out.append(qout.chg_arena[c.qoff..c.qoff + c.qlen]);
+                ansi_sgr(out, "0");
+                out.push('\n');
+            }
+            if c.clen > 0 {
+                out.append("    ");
+                ansi_sgr(out, "32");
+                out.append("+ ");
+                out.append(drift_op_name(c.op));
+                out.append(" [c:");
+                append_dec(out, c.cline as i64);
+                out.append("] ");
+                out.append(qout.chg_arena[c.coff..c.coff + c.clen]);
+                ansi_sgr(out, "0");
+                out.push('\n');
+            }
+        }
+    }
+}
+
 fn main() {
     let t0 = clock_ns();
     let a = args();
     if a.len < 2 { emit_error("usage", "usage: gprobe index|query|patch <root> ..."); }
     let cmd = a[1];
     if cmd == "version" {
-        print("gprobe 1.5 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, fix-sibling patch search, advisory bloom prefilter)");
+        print("gprobe 1.6 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, fix-sibling patch search, explainable drift diff, advisory bloom prefilter)");
         return;
     }
     if cmd != "index" && cmd != "query" && cmd != "patch" {
@@ -3540,6 +4620,11 @@ fn main() {
     var full_flag = false;
     var incremental = false;
     var trust = false;
+    var explain_flag = false;
+    var diff_flag = false;
+    var per_file: i64 = 1;
+    var per_file_set = false;
+    var format_ansi = false;
     var i = 2;
     while i < a.len {
         let arg = a[i];
@@ -3564,9 +4649,20 @@ fn main() {
             if !ok || r < 0.0 || r > 1.0 { emit_error("usage", "--min-score expects 0.0..1.0"); }
             min_score = r;
             i += 2;
-        } else if arg == "--diff" && i + 1 < a.len {
-            diff_arg = a[i + 1];
-            i += 2;
+        } else if arg == "--diff" {
+            // In patch mode `--diff` takes a unified-diff file.  In structural
+            // query mode a bare `--diff` is the drift-diff switch; a value
+            // after it remains a usage error for query mode.
+            if cmd == "query" &&
+               (i + 1 >= a.len || (a[i + 1].len > 0 && a[i + 1][0] == '-')) {
+                diff_flag = true;
+                i++;
+            } else if i + 1 < a.len {
+                diff_arg = a[i + 1];
+                i += 2;
+            } else {
+                emit_error("usage", "option requires a value");
+            }
         } else if arg == "--before" && i + 1 < a.len {
             before_arg = a[i + 1];
             i += 2;
@@ -3593,9 +4689,33 @@ fn main() {
         } else if arg == "--trust" {
             trust = true;
             i++;
+        } else if arg == "--explain" {
+            explain_flag = true;
+            i++;
+        } else if arg == "--ansi" {
+            format_ansi = true;
+            i++;
+        } else if arg == "--format" && i + 1 < a.len {
+            if a[i + 1] == "json" {
+                format_ansi = false;
+            } else if a[i + 1] == "ansi" {
+                format_ansi = true;
+            } else {
+                emit_error("usage", "--format expects json or ansi");
+            }
+            i += 2;
+        } else if arg == "--per-file" && i + 1 < a.len {
+            let pf, ok = parse_int(a[i + 1]);
+            if !ok || pf < 1 || pf > 100 {
+                emit_error("usage", "--per-file expects 1..100");
+            }
+            per_file = pf;
+            per_file_set = true;
+            i += 2;
         } else if arg == "--query" || arg == "--cache" || arg == "--top" ||
                   arg == "--min-shape" || arg == "--min-score" || arg == "--mode" ||
-                  arg == "--diff" || arg == "--before" || arg == "--after" {
+                  arg == "--before" || arg == "--after" ||
+                  arg == "--format" || arg == "--per-file" {
             emit_error("usage", "option requires a value");
         } else if arg.len > 0 && arg[0] == '-' {
             emit_error("usage", "unknown option");
@@ -3623,6 +4743,15 @@ fn main() {
     } else if has_diff || has_ba {
         emit_error("usage", "--diff/--before/--after are only valid with patch");
     }
+    if (explain_flag || diff_flag || per_file_set || format_ansi) &&
+       cmd != "query" {
+        emit_error("usage", "--explain/--diff/--per-file/--format are only valid with query");
+    }
+    if cmd == "query" && mode_arg != "structural" &&
+       (explain_flag || diff_flag || per_file_set || format_ansi) {
+        emit_error("usage", "--explain/--diff/--per-file/ANSI require structural query mode");
+    }
+    if diff_flag { explain_flag = true; }
     if incremental && trust { emit_error("usage", "--incremental and --trust conflict"); }
     while root.len > 1 && root[root.len - 1] == '/' {
         root = root[..root.len - 1];
@@ -4192,14 +5321,28 @@ fn main() {
 
     var qout = QOut { .. };
     var verified: i64 = 0;
-    run_verify(ld, root, qtext, qnorm, qroff, qrlen, kw, top, min_shape, cands, qout, verified);
+    var qblocks = Blocks { .. };
+    if explain_flag || per_file > 1 {
+        build_blocks(qtext, qlang, qnorm, qroff, qrlen, qblocks);
+    }
+    run_verify(ld, root, qtext, qnorm, qroff, qrlen, kw, top, min_shape,
+               per_file, explain_flag, qblocks, cands, qout, verified);
     sort(qout.matches) { a, b =>
         if a.score != b.score { a.score > b.score }
         else if a.exact != b.exact { a.exact > b.exact }
-        else { a.fid < b.fid }
+        else if a.fid != b.fid { a.fid < b.fid }
+        else { a.line < b.line }
     };
 
     let elapsed_ms = ((clock_ns() - t0) as f64) / 1000000.0;
+    if format_ansi {
+        var aout: u8[>..] = [];
+        render_structural_ansi(aout, root, qpath, qlang, qnt, qfps.len,
+                               min_shape, per_file, explain_flag, qout,
+                               top, elapsed_ms);
+        write_stdout(aout);
+        return;
+    }
     var out: u8[>..] = [];
     var w = json::Writer { out: out, .. };
     w.write_object() {
@@ -4213,6 +5356,9 @@ fn main() {
             w.write_key("tokens"); w.write_int(qnt);
             w.write_key("fingerprints"); w.write_int(qfps.len);
             w.write_key("min_shape"); w.write_number(min_shape);
+            if explain_flag { w.write_key("explain"); w.write_bool(true); }
+            if diff_flag { w.write_key("diff"); w.write_bool(true); }
+            if per_file > 1 { w.write_key("per_file"); w.write_int(per_file); }
         };
         w.write_key("matches"); w.write_array() {
             let limit = min(top, qout.matches.len);
@@ -4230,6 +5376,84 @@ fn main() {
                     w.write_key("line"); w.write_int(m.line);
                     w.write_key("matched_tokens"); w.write_int(m.run);
                     w.write_key("query_tokens"); w.write_int(m.qlen);
+                    if explain_flag {
+                        var expl: u8[>..] = [];
+                        expl.append(kind_name(m.kind));
+                        expl.append(" token-shape match; block ");
+                        expl.append(block_kind_name(m.block_kind));
+                        expl.append(" ");
+                        append_dec(expl, m.block_start_line as i64);
+                        expl.append("-");
+                        append_dec(expl, m.block_end_line as i64);
+                        expl.append("; drift ");
+                        append_dec(expl, m.sum_rename as i64); expl.append(" rename, ");
+                        append_dec(expl, m.sum_literal as i64); expl.append(" literal, ");
+                        append_dec(expl, m.sum_insert as i64); expl.append(" insert, ");
+                        append_dec(expl, m.sum_delete as i64); expl.append(" delete, ");
+                        append_dec(expl, m.sum_gap as i64); expl.append(" gap, ");
+                        append_dec(expl, m.sum_move as i64); expl.append(" move, ");
+                        append_dec(expl, m.sum_unchanged as i64); expl.append(" unchanged");
+                        w.write_key("explanation"); w.write_string(expl);
+                        w.write_key("drift"); w.write_object() {
+                            w.write_key("block"); w.write_object() {
+                                w.write_key("kind"); w.write_string(block_kind_name(m.block_kind));
+                                w.write_key("start_line"); w.write_int(m.block_start_line);
+                                w.write_key("end_line"); w.write_int(m.block_end_line);
+                            };
+                            w.write_key("summary"); w.write_object() {
+                                w.write_key("rename"); w.write_int(m.sum_rename);
+                                w.write_key("literal"); w.write_int(m.sum_literal);
+                                w.write_key("insert"); w.write_int(m.sum_insert);
+                                w.write_key("delete"); w.write_int(m.sum_delete);
+                                w.write_key("gap"); w.write_int(m.sum_gap);
+                                w.write_key("move"); w.write_int(m.sum_move);
+                                w.write_key("unchanged"); w.write_int(m.sum_unchanged);
+                            };
+                            w.write_key("changes"); w.write_array() {
+                                let c0 = m.chg_off as i64;
+                                let c1 = c0 + (m.chg_len as i64);
+                                for ci in c0..c1 {
+                                    let c = qout.chg[ci];
+                                    w.write_object() {
+                                        w.write_key("op"); w.write_string(drift_op_name(c.op));
+                                        w.write_key("tokens"); w.write_int(c.tokens as i64);
+                                        w.write_key("query");
+                                        w.write_string(qout.chg_arena[c.qoff..c.qoff + c.qlen]);
+                                        w.write_key("candidate");
+                                        w.write_string(qout.chg_arena[c.coff..c.coff + c.clen]);
+                                        w.write_key("query_line"); w.write_int(c.qline as i64);
+                                        w.write_key("candidate_line"); w.write_int(c.cline as i64);
+                                    };
+                                }
+                            };
+                            w.write_key("truncated"); w.write_bool(m.drift_truncated);
+                            if diff_flag {
+                                w.write_key("diff"); w.write_array() {
+                                    let c0 = m.chg_off as i64;
+                                    let c1 = c0 + (m.chg_len as i64);
+                                    for ci in c0..c1 {
+                                        let c = qout.chg[ci];
+                                        if c.qlen > 0 {
+                                            w.write_object() {
+                                                w.write_key("tag"); w.write_string("-");
+                                                w.write_key("op"); w.write_string(drift_op_name(c.op));
+                                                w.write_key("line"); w.write_int(c.qline as i64);
+                                                w.write_key("text"); w.write_string(qout.chg_arena[c.qoff..c.qoff + c.qlen]);
+                                            };
+                                        }
+                                        if c.clen > 0 {
+                                            w.write_object() {
+                                                w.write_key("tag"); w.write_string("+");
+                                                w.write_key("op"); w.write_string(drift_op_name(c.op));
+                                                w.write_key("line"); w.write_int(c.cline as i64);
+                                                w.write_key("text"); w.write_string(qout.chg_arena[c.coff..c.coff + c.clen]);
+                                            };
+                                        }
+                                    }
+                                };
+                            }
+                        };
+                    }
                 };
             }
         };

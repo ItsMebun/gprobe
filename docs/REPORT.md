@@ -1,10 +1,10 @@
 # gprobe — Structural Retrieval Engine: Query-by-Example Clones, Relational Shape Patterns, and Deterministic Lexical-Semantic Search
 
-**Deliverable:** native Goose tool + persistent incremental index + language-aware heuristic lexer + short-snippet support + relational token-shape pattern mode + deterministic lexical-semantic mode + advisory bloom live-scan prefilter (v1.4) + fix-sibling patch search (v1.5) + OpenCode V2 typed tool
+**Deliverable:** native Goose tool + persistent incremental index + language-aware heuristic lexer + short-snippet support + relational token-shape pattern mode + deterministic lexical-semantic mode + advisory bloom live-scan prefilter (v1.4) + fix-sibling patch search (v1.5) + explainable drift diff, block-aware gaps, and multi-match (v1.6) + OpenCode V2 typed tool
 **Date:** 2026-12-24 (30,000-file fixture benchmark captures in §5.2 are from the earlier 2026-12-22 build; §5.4 adds a v1.4 real-repository comparison)
 **Source tree:** repository root (this report is `docs/REPORT.md`)
 **Installed artifacts:** `~/.local/bin/gprobe`, `~/.config/opencode/plugins/gprobe.ts`
-**Verdict:** **SHIP** — correctness gate **43/43** on the current build (Goose v2026.6, Linux aarch64). The §5.2 synthetic-fixture numbers are historical pre-upgrade captures and were not re-run; §5.4 reports a current v1.4 vs v1.3 comparison on two real GitHub repositories.
+**Verdict:** **SHIP** — correctness gate **46/46** on the current build (Goose v2026.6, Linux aarch64). The §5.2 synthetic-fixture numbers are historical pre-upgrade captures and were not re-run; §5.4 reports a current v1.4 vs v1.3 comparison on two real GitHub repositories.
 
 ---
 
@@ -26,6 +26,7 @@ exposed to OpenCode v2.6.6 as a first-class typed tool `gprobe_search` in the
 
 Current implementation changes in this revision:
 
+- **Explainable drift, block context, block-aware gaps, and multi-match (v1.6):** structural queries gain gated options `--explain` (per-match `explanation` plus deterministic token `drift` over grammar-free block context), bare `--diff` (implies explain and adds unified-style token diff lines), `--per-file N` (1–100 non-overlapping occurrences per file, default 1), and `--format ansi`/`--ansi` (colored terminal output). Drift aligns query and candidate tokens inside the smallest enclosing block — `brace`, Python `indent`, Ruby/Shell `keyword`, or `none` — and classifies `rename` (same shape, identifier raw change), `literal` (same shape, non-identifier raw change), `insert`, `delete`, `gap` (edge query-only tokens of a partial match), and `move` (equal-length reordered-shape delete/insert runs). Context is capped at 320 query / 480 candidate tokens, changes at 256 entries, with `drift.truncated`. Pattern gaps are now also block-aware: a `...` gap cannot cross out of the enclosing grammar-free block that contains its start. All new fields/options are gated and structural-only so the default structural/semantic/pattern/patch JSON schemas and `GPIDX003` remain unchanged; invalid option combinations return structured `usage` errors. The plugin exposes typed `explain`/`diff`/`per_file`/`format` options and a Markdown renderer.
 - **Advisory bloom live-scan prefilter (v1.4):** pattern and semantic queries keep their live-scan correctness contract but consult an optional best-effort sidecar at `<cache>.bloom` (magic `GPBLM005`) containing per-file metadata, a 4096-bit raw-token bloom (pattern anchors), a 4096-bit canonical-word bloom (semantic terms), and a trailing FNV-1a 64-bit checksum. A file is skipped only when the sidecar is valid, its entry metadata matches the index, the bloom proves the query cannot match, and a live `lstat` confirms the same size/mtime/ctime; bloom positives, metadata changes, and missing/corrupt/old sidecars fall back to reading and tokenizing the live file. `finalize_index` writes the sidecar atomically after a successful index write and migrates/rebuilds entries for reused files. `GPIDX003` is unchanged. `stats.scanned` in pattern/semantic now counts files actually re-read/tokenized after preflight instead of all indexed files (intentional v1.4 semantics change).
 
 - **Fix-sibling patch search (v1.5):** `gprobe patch <root> (--diff <file> | --before <file> --after <file>)` parses unified diff text directly or accepts before/after files (no git subprocess), tokenizes pre/post spans (4–1000 tokens each), trims common raw tokens to the changed span (returning `patch_nochange` if identical), and live-scans indexed files with a bloom preflight built only from stable keyword/punctuation anchors inside the changed span (literal/identifier-only changes scan all files). It excludes the diff target path and already-fixed copies (post-fix raw tokens for same-shape changes; post-fix changed shape near the match for structural changes), enforces the adaptive partial floor, `--min-shape`, and `--min-score` (`0.70*shape + 0.30*raw`), returns additive `mode: "patch"` / `kind: "patch_sibling"` results with a review-assistant disclaimer, and adds tests for diff/before-after parsing, fixed-site exclusion, bloom skips, live `--trust` edits, and error paths. It is a review assistant, not a dataflow/taint analyzer, security oracle, or auto-patcher.
@@ -85,11 +86,11 @@ Current implementation changes in this revision:
 Current build version output:
 
 ```text
-gprobe 1.5 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, fix-sibling patch search, advisory bloom prefilter)
+gprobe 1.6 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, fix-sibling patch search, explainable drift diff, advisory bloom prefilter)
 ```
 
 Correctness on the current build: `python3 tests/run_tests.py` reports
-**43/43 tests passed** (fresh run on 2026-12-24). Differential checks compare
+**46/46 tests passed** (fresh run on 2026-12-24). Differential checks compare
 against `tests/ref_impl.py`, which mirrors the language-aware lexer, adaptive
 partial floor, deterministic semantic search, and relational pattern
 compilation/matching.
@@ -277,7 +278,7 @@ Flag scope/precedence notes:
   missing values for value-taking options (`--query`, `--cache`, `--top`,
   `--min-shape`, `--min-score`, `--mode`, `--diff`, `--before`, `--after`)
   return a structured `usage` error with exit code 2. `gprobe version` prints
-  `gprobe 1.5 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, fix-sibling patch search, advisory bloom prefilter)`.
+  `gprobe 1.6 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, fix-sibling patch search, explainable drift diff, advisory bloom prefilter)`.
 - `<root>` trims all trailing `/` characters while retaining `/` itself.
 - `--refresh`/`--full` win over `--incremental` when both are passed (no
   conflict error).
@@ -329,14 +330,20 @@ Example fresh capture from a temporary relative-path demo (current build):
   (`"structural"`/`"pattern"`/`"semantic"`), `query`, `matches`, `stats`; on error
   `{schema, ok:false, error:{code,message}}`.
 - `query`: `path` (query path as supplied), `mode`, `language`,
-  `tokens`, `fingerprints`; structural adds `min_shape`; pattern adds
+  `tokens`, `fingerprints`; structural adds `min_shape` and, only when
+  requested, `explain: true`, `diff: true`, and `per_file: N`; pattern adds
   `pattern_tokens`, `wildcards`, `variables`; semantic adds `terms` and
   `min_score`.
 - Structural match: `path` (relative, `/` separators), `mode`
   (`"structural"`), `kind` (`"exact"` | `"renamed"` | `"partial"`),
   `language` (indexed file language), `score`, `shape`, `exact`, `line`
   (1-based line of first matched candidate raw token), `matched_tokens`
-  (run length), `query_tokens`.
+  (run length), `query_tokens`; with `--explain`/`--diff` only, adds
+  `explanation` and `drift: {block: {kind, start_line, end_line}, summary:
+  {rename, literal, insert, delete, gap, move, unchanged}, changes:
+  [{op, tokens, query, candidate, query_line, candidate_line}], truncated}`,
+  plus `diff: [{tag, op, line, text}]` with `--diff`. Default schemas omit
+  these keys.
 - Pattern match: `path`, `mode` (`"pattern"`), `kind` (`"pattern"`),
   `language`, `score` (compactness `pattern_tokens / matched_tokens`), `line`
   (1-based first matched token line), `matched_tokens` (span including gap
@@ -537,9 +544,28 @@ Fresh captures and full compact examples are in `README.md`.
    byte-identical raw tokens: `exact = agree / run`,
    `score = 0.70·shape + 0.30·exact`. Full containment + all raw tokens equal
    → `exact`; full containment + some raw difference → `renamed`; otherwise
-   `partial`. `line = 1 + newline count before candidate run start`. One match
-   per file (full containment preferred; otherwise first maximum DP run).
-   Sort by `score` desc, `exact` desc, file id asc; emit up to `top`.
+   `partial`. `line = 1 + newline count before candidate run start`. Default
+   is one match per file (full containment preferred; otherwise first maximum
+   DP run). With `--per-file N` (1–100), `run_verify` collects all full-shape
+   occurrences plus maximal partial runs per candidate, sorts by
+   score/exactness/file id, selects up to N non-overlapping occurrences, then
+   globally sorts and applies `--top`. With `--explain`/`--diff`, each match
+   additionally computes deterministic token drift against the matched
+   occurrence inside the smallest grammar-free enclosing block (`brace`,
+   Python `indent`, Ruby/Shell `keyword`, or `none`; blocks are built over
+   tokens, not an AST). Drift uses a global edit-distance alignment over
+   normalized shape codes with raw-byte equality, classifies `rename`
+   (identifier shape, raw change), `literal` (other shape, raw change),
+   `insert`, `delete`, `gap` (unbracketed edge query-only tokens on partial
+   matches), and `move` (paired equal-length ≥2-token delete/insert runs whose
+   shape multisets are reorderings). Context is capped at 320 query / 480
+   candidate tokens around the match, changes at 256 entries, setting
+   `drift.truncated` when clipped. `--diff` implies `--explain` and adds
+   unified-style query/candidate token diff lines; `--format ansi`/`--ansi`
+   renders a colored report without changing matching or ranking. Default
+   structural JSON keys remain unchanged when these options are absent.
+   Sort by `score` desc, `exact` desc, file id asc (then line for multi-match);
+   emit up to `top`.
 9. **Deterministic semantic query (`--mode semantic`).** Tokenize query with
    the same language rules (≥4 tokens). Extract canonical terms from `ID`
    tokens (weight `1.0`) and keyword tokens `100..183` (weight `0.15`): split
@@ -592,7 +618,8 @@ Fresh captures and full compact examples are in `README.md`.
     For gaps after the first segment, break out of the start loop once the
     depth prefix at `start` is below the depth at the gap start (scope-aware
     gap), while still allowing the next segment to match at a closing
-    delimiter start. Literal matching: keyword/NUM/STR/punctuation match
+    delimiter start; also break when the gap would cross out of any
+    grammar-free block span containing the gap start (v1.6 block-aware gaps). Literal matching: keyword/NUM/STR/punctuation match
     shape code; literal identifier (code `ID`) matches raw bytes; `$name`
     matches one `ID` and either binds its raw token bytes or must equal the
     existing binding (backtracking unbinds newly-created bindings on
@@ -626,17 +653,17 @@ Fresh captures and full compact examples are in `README.md`.
 | `gprobe.goose` — lexer/sketch | `tokenize` (language-aware comments/strings/triple/Python/Go/shell rules), `kgram_hash`, `fingerprints` (winnowing ring buffer). |
 | `gprobe.goose` — index build/incremental | `Idx`, `Scan`, `walk_scan`, `build_old_path_map`, `finalize_index` (DF filter, hash table, postings, `GPIDX003` serialization via `write_file_atomic`), `build_from_scan` (path/metadata reuse, rename heuristic, tokenization), `build_full`, `update_incremental`. |
 | `gprobe.goose` — load/validate | `Loaded`, `valid_rel_path`, `valid_file_name`, `rel_file_hash`, `parse_index` (bounds/schema/root/path/posting-acyclicity validation), `Val`, `walk_validate`, `validate_index`, `dirs_same`. |
-| `gprobe.goose` — structural verify/rank | `find_sub` (KMP), `dp_row`, `raw_agreement`, `line_of`, `partial_floor`, `run_verify`, `round4`, `kind_name`. |
+| `gprobe.goose` — structural verify/rank | `find_sub` (KMP), `dp_row`, `raw_agreement`, `line_of`, `partial_floor`, `run_verify` (single/multi-match), grammar-free block builders (`build_blocks`, brace/Python/Ruby/Shell spans), `find_enclosing_block`, `block_gap_crossed`, deterministic drift alignment/classifiers, `push_q_match`, `round4`, `kind_name`. |
 | `gprobe.goose` — bloom sidecar | `BloomCache`, `bloom_sidecar_path`, `bloom_h2`, `bloom_mark`, `bloom_probe`, `bloom_set_token`, `bloom_set_word`, `bloom_build_file`, `load_bloom_cache` (magic/root/bounds/UTF-8/checksum), `bloom_map_build`, `bloom_tokens_may_match`, `bloom_words_may_match`, `bloom_preflight_skip` (metadata + live `lstat` guard). |
-| `gprobe.goose` — pattern | `PatElem`/`PatPlan`/`PatMatch`/`PatOut`, `compile_pattern` (wildcards/segments/limits/var uses), `depth_delta`, `bytes_contains`, `pat_anchors_present`, `pat_elem_matches`, `pat_segment_at`, `pat_try_from` (recursive scope-aware binding matcher with lazy memo), `run_pattern` (preflight, live scan, captures, sorting/output support). |
+| `gprobe.goose` — pattern | `PatElem`/`PatPlan`/`PatMatch`/`PatOut`, `compile_pattern` (wildcards/segments/limits/var uses), `depth_delta`, `bytes_contains`, `pat_anchors_present`, `pat_elem_matches`, `pat_segment_at`, `pat_try_from` (recursive scope-aware binding matcher with lazy memo and block-crossing guard), `run_pattern` (preflight, live scan, captures, sorting/output support). |
 | `gprobe.goose` — semantic | synonym table (`SynTable`, `build_synonyms`, `syn_name`, `syn_put`), `TermBag`, identifier word splitting (`add_sem_word`, `extract_terms`), `sem_anchor_add`, `sem_build_anchors`, `sem_file_has_anchor`, `bag_norm`, `run_semantic` (preflight, live scan, sorting/output). |
 | `gprobe.goose` — patch | `PatchMatch`/`PatchOut`, `patch_line_end`, `patch_starts`, `patch_dec`, `patch_hunk_counts`, `patch_find_hunk` (largest changed hunk + `+++` path), `patch_fill_hunk`, `patch_tok_equal`, `patch_norm_equal`, `patch_anchors_present_any`, `best_sub_match`, `patch_shape_occurs`, `run_patch` (live scan, changed-span bloom anchors, fixed-site exclusion, scoring, counters). |
 | `gprobe.goose` — CLI | CLI parsing/validation, default cache path, ratio parser, structured JSON error emitter, `main` handling `index`, `query`, `patch`, `version`. |
 | `sys.c` | Only POSIX directory/stat adapter (`copy_path` + 4 exported functions). No indexing, hashing, matching, or ranking. |
 | `gprobe.build` | `c_sources = ["sys.c"]; output = "gprobe";` |
-| `opencode-plugin/index.ts` | OpenCode V2 server plugin registering `gprobe_search` with updated input schema/argv mapping. |
+| `opencode-plugin/index.ts` | OpenCode V2 server plugin registering `gprobe_search` with typed input schema/argv mapping, drift interfaces, structural-only `explain`/`diff`/`per_file` validation, and `renderMarkdown`. |
 
-`gprobe.goose` is currently about 4,100 lines including the v1.5 patch mode plus the v1.4 bloom sidecar and preflights; `sys.c` remains a small 84-line POSIX adapter (its `gs_lstat` also returns `st_ctim`).
+`gprobe.goose` is currently about 5,480 lines including v1.6 drift/blocks/multi-match, v1.5 patch mode, and the v1.4 bloom sidecar/preflights; `sys.c` remains a small 84-line POSIX adapter (its `gs_lstat` also returns `st_ctim`).
 
 ### 3.4 Feasibility against constraints
 
@@ -670,8 +697,10 @@ Fresh captures and full compact examples are in `README.md`.
 - **Pattern mode is token-shape matching, not AST matching.** Keywords match
   their exact keyword code (`function` does not match `def`); identifiers/
   numbers/strings/punctuation follow the heuristic lexer; gaps are scope-aware
-  only through `()`/`[]`/`{}` delimiter depth, so unbalanced delimiters or
-  scopes not delimited by those characters can yield false positives/negatives;
+  through `()`/`[]`/`{}` delimiter depth and (v1.6) grammar-free enclosing
+  block spans (brace, Python indentation, Ruby/Shell keyword blocks), so
+  unbalanced delimiters, unusual indentation, or scopes outside those
+  heuristics can still yield false positives/negatives;
   matching is leftmost/non-greedy and reports at most one match per file;
   pattern queries live-scan indexed files (no pattern postings) with the
   advisory bloom prefilter skipping unchanged files proven not to contain any
@@ -743,6 +772,22 @@ Fresh captures and full compact examples are in `README.md`.
   cache). Sidecar generation adds index-build work and roughly 1 KB + path
   overhead per file; `stats.scanned` counts files actually re-read/tokenized
   after preflight, not all indexed files.
+- **Explainable drift, blocks, and multi-match are heuristic.** Drift aligns
+  tokens over the smallest enclosing block, not statements/AST nodes, with
+  query/candidate context caps of 320/480 tokens and at most 256 change
+  entries (`truncated` signals clipping). Block spans for Ruby/Shell keywords
+  and Python indentation use token-based heuristics (Ruby block-header
+  keywords including first-token `if`/`unless`/`while`/`until`/`for`/`do` and
+  `end`; shell `if/fi`, `for|while|until/done`, `case/esac`, plus braces);
+  unrecognized constructs may produce `none` or imperfect line spans. `move`
+  requires equal-length ≥2-token delete/insert runs with reordered shape
+  multisets; other reorderings appear as insert/delete and aligned renames are
+  never moves. `gap` labels unbracketed edge deletions only for partial
+  matches. `--per-file N` selects at most N non-overlapping occurrences per
+  file by score ranking; overlapping occurrences can be under-reported.
+  `--explain`/`--diff` only affect output on verified matches and do not alter
+  matching/ranking. ANSI output is structural-only; `--ansi` alone does not
+  enable drift.
 - **Tie ordering.** Equal structural scores/exactness, pattern scores/spans,
   or semantic score/dot are ordered by index file id, which follows directory
   traversal order and can change across rebuilds; JSON scores are rounded to 4
@@ -769,8 +814,8 @@ Fresh captures and full compact examples are in `README.md`.
   `goose build gprobe.goose` (Goose v2026.6, runtime `946b329085cc`, gcc
   13.3.0). The test harness and benchmarks execute `./gprobe` directly; none
   use `goose run`.
-- **Tests:** `python3 tests/run_tests.py` — **43/43 passed** on 2026-12-24
-  (the previous 40 tests plus 3 fix-sibling patch tests listed below).
+- **Tests:** `python3 tests/run_tests.py` — **46/46 passed** on 2026-12-24
+  (the previous 40 tests plus 3 fix-sibling patch tests and 3 v1.6 drift/block/multi-match tests listed below).
   `tests/ref_impl.py` is an independent brute-force implementation (scans
   directly, no index/winnowing, mirrors language-aware lexer rules, adaptive
   partial floor, deterministic semantic term extraction/cosine, and pattern
@@ -821,9 +866,15 @@ Fresh captures and full compact examples are in `README.md`.
 | 38 | `test_bloom_sidecar_pattern_live_safety_and_recovery` | Sidecar skips definite pattern misses (`scanned=0`); in-place edit under `--trust` still matches despite stale sidecar; missing and old/corrupt sidecars fall back to live scanning; index rebuild restores `GPBLM005`. |
 | 39 | `test_bloom_sidecar_semantic_synonym_and_live_edit` | Canonical semantic bloom respects the synonym table; bloom-negative file gaining query terms in place is still scanned live under `--trust` and matches. |
 | 40 | `test_bloom_sidecar_migration_checksum_and_rename` | Trailing checksum flip rejects sidecar; missing sidecar is regenerated for reused unchanged files without marking index updated; renamed file gets rekeyed bloom entry and still skips correctly. |
+| 41 | `test_patch_diff_rename_fixed_exclusion_and_schema` | Patch diff derives pre-fix span, excludes diff target and already-fixed copies, returns ranked siblings with stable schema. |
+| 42 | `test_patch_literal_bloom_live_scan_and_preflight` | Literal-only changes have no bloom anchors and scan all files; structural anchors enable bloom skips while stale bloom still live-scans edits. |
+| 43 | `test_patch_before_after_multilang_and_errors` | Before/after Python works; patch validates usage/read/diff/no-change/short/empty/limit errors; plugin exposes patch inputs. |
+| 44 | `test_drift_explain_diff_blocks_and_ansi` | Default structural schema unchanged; gated `--explain`/`--diff` fields, brace block 1–9, rename/literal/insert/delete/move classes and diff lines; ANSI format/`--ansi` gating; invalid option combinations return `usage`. |
+| 45 | `test_drift_blocks_python_ruby_shell_and_gap` | Python `indent`, Ruby `keyword`, shell `brace` and nested shell `keyword` block spans; partial-edge `gap` classification; keyword-stack scope bounds. |
+| 46 | `test_multimatch_per_file_options_and_plugin_contract` | `--per-file` multi-match lines, top cap, non-overlapping behavior, per-match drift against the matched occurrence, and plugin drift interfaces/validation/Markdown contract. |
 
 Reproduce with `python3 tests/run_tests.py` after building; the current run
-reported 40 PASS, 0 FAIL.
+reported 46 PASS, 0 FAIL.
 
 ---
 
@@ -895,7 +946,7 @@ structural clones across the tree, ranked with typed results.
   only enumerate paths and perform no query matching; reported for context, not
   equivalent matching tools.
 - **Gate result: PASS on the historical capture.** The current revision passed
-  the 43/43 correctness suite; the historical synthetic performance gate was
+  the 46/46 correctness suite; the historical synthetic performance gate was
   not re-run, so it should not be assumed unchanged without re-running §5.1.
   The current v1.4 comparison in §5.4 measures relative speedups over v1.3 on
   real repositories, not absolute gates versus `rg`/`grep`.
@@ -1077,7 +1128,7 @@ desired.
 | No modification of `/usr/bin`, `/bin`, `/etc`, or system configuration for deliverable | Satisfied; only `~/.local/bin`, `~/.config/opencode/plugins`, `~/.cache` used. |
 | Do not shadow GNU/OpenCode tools | Satisfied; tool is `gprobe_search` in separate `gprobe` namespace. |
 | Hot path must not call `rg`, `fd`, `grep`, `find` | Satisfied; verified by source imports/externs and `ldd` (libc/libm only). |
-| Correctness ≥ 10 tests incl. empty, Unicode, binary, symlinks, permission-denied, reference comparison | Satisfied; 43/43 pass on current build (plus incremental, language, short-snippet, pattern, semantic, patch, bloom sidecar, corruption, schema tests). |
+| Correctness ≥ 10 tests incl. empty, Unicode, binary, symlinks, permission-denied, reference comparison | Satisfied; 46/46 pass on current build (plus incremental, language, short-snippet, pattern, semantic, patch, drift/block/multi-match, bloom sidecar, corruption, schema tests). |
 | Benchmark 10k–100k files, warm cache median + p95 vs listed tools | Historical pre-upgrade capture exists (30k files, hyperfine exports/summary table); not re-run for current build. §5.4 adds a current v1.4 vs v1.3 real-repository comparison. |
 | Ship only if faster than closest existing tool on defined workload | Historical pre-upgrade gate PASS (§5.3); v1.4 improves pattern/semantic live scans over v1.3 on two real repositories (§5.4). |
 | First-class typed OpenCode tool calling Goose binary with structured args and parsed typed JSON; no name collision | Satisfied in source and contract test; prior live test predates new options; no live server re-test this revision. |
@@ -1085,12 +1136,12 @@ desired.
 
 ## 8. Artifacts
 
-- `gprobe.goose` — implementation (3,529 lines of Goose)
+- `gprobe.goose` — implementation (5,481 lines of Goose)
 - `sys.c` — POSIX adapter (84 lines)
 - `gprobe.build` — build manifest
-- `tests/run_tests.py` — 40-test suite (1,740 lines)
+- `tests/run_tests.py` — 46-test suite (2,378 lines)
 - `tests/ref_impl.py` — independent structural + pattern + semantic reference (617 lines)
-- `opencode-plugin/index.ts` — OpenCode V2 plugin (317 lines)
+- `opencode-plugin/index.ts` — OpenCode V2 plugin (531 lines)
 - `bench/gen_fixture.py`, `query.ts`, `query_renamed.ts`, `oracle_names.txt`, `run_bench.sh`, `summarize.py`, `bench/results/res-*.json` (pre-upgrade benchmark captures)
 - `bench/real_repo_bench.sh`, `bench/real_repo_pattern.txt`, `bench/real_repo_semantic.py` (v1.4 real-repository comparison script and queries)
 - `README.md`, `LICENSE` (MIT for the original source), `THIRD_PARTY_NOTICES.md`

@@ -1931,6 +1931,386 @@ def test_patch_before_after_multilang_and_errors():
     return "before/after Python works; patch validates usage/read/diff/no-change/short/empty/limit errors; plugin exposes patch inputs"
 
 
+def test_drift_explain_diff_blocks_and_ansi():
+    env = Env()
+    qpath = os.path.join(env.base, "query.js")
+    q = '''function compute(x) {
+  let base = 2;
+  let wait = base;
+  if (wait < x) {
+    wait = wait * 2;
+  }
+  let done = wait + 1;
+  return done;
+}
+'''
+    write(qpath, q)
+    write(os.path.join(env.root, "ren.js"), q.replace("compute", "calc").replace("= 2", "= 7"))
+    write(os.path.join(env.root, "ins.js"), '''function compute(x) {
+  let base = 2;
+  let wait = base;
+  if (wait < x) {
+    wait = wait * 2;
+  }
+  log(wait);
+  let done = wait + 1;
+  return done;
+}
+''')
+    write(os.path.join(env.root, "del.js"), '''function compute(x) {
+  let base = 2;
+  if (wait < x) {
+    wait = wait * 2;
+  }
+  let done = wait + 1;
+  return done;
+}
+''')
+    write(os.path.join(env.root, "mov.js"), '''function compute(x) {
+  let base = 2;
+  let wait = base;
+  let done = wait + 1;
+  if (wait < x) {
+    wait = wait * 2;
+  }
+  return done;
+}
+''')
+    base_args = ["query", env.root, "--query", qpath, "--cache", env.cache]
+    default, _ = env.run(base_args + ["--top", "100"])
+    assert set(default) == {"schema", "ok", "mode", "query", "matches", "stats"}
+    assert set(default["query"]) == {
+        "path", "mode", "language", "tokens", "fingerprints", "min_shape"}
+    assert set(default["stats"]) == {
+        "root", "mode", "index", "index_bytes", "files", "dirs", "reused_files",
+        "updated_files", "added_files", "removed_files", "renamed_files",
+        "candidates", "verified", "total_matches", "returned", "elapsed_ms"}
+    for m in default["matches"]:
+        assert set(m) == {
+            "path", "mode", "kind", "language", "score", "shape", "exact",
+            "line", "matched_tokens", "query_tokens"}
+        assert "drift" not in m and "explanation" not in m
+    assert {m["path"] for m in default["matches"]} == {"ren.js", "ins.js"}
+
+    doc, _ = env.run(base_args + ["--explain", "--diff", "--min-shape", "0.0",
+                                  "--top", "20"])
+    assert set(doc) == {"schema", "ok", "mode", "query", "matches", "stats"}
+    assert set(doc["query"]) == {
+        "path", "mode", "language", "tokens", "fingerprints", "min_shape",
+        "explain", "diff"}
+    assert doc["query"]["explain"] is True and doc["query"]["diff"] is True
+    assert set(doc["stats"]) == set(default["stats"])
+    assert doc["stats"]["total_matches"] == 4
+    got = {m["path"]: m for m in doc["matches"]}
+    assert set(got) == {"ren.js", "ins.js", "del.js", "mov.js"}
+    summary_keys = {"rename", "literal", "insert", "delete", "gap", "move", "unchanged"}
+    change_keys = {"op", "tokens", "query", "candidate", "query_line", "candidate_line"}
+    for m in got.values():
+        assert set(m) == {
+            "path", "mode", "kind", "language", "score", "shape", "exact",
+            "line", "matched_tokens", "query_tokens", "explanation", "drift"}
+        assert "token-shape match; block brace 1-9; drift " in m["explanation"]
+        assert set(m["drift"]) == {"block", "summary", "changes", "diff", "truncated"}
+        assert m["drift"]["truncated"] is False
+        assert m["drift"]["block"] == {"kind": "brace", "start_line": 1, "end_line": 9}
+        assert set(m["drift"]["summary"]) == summary_keys
+        for c in m["drift"]["changes"]:
+            assert set(c) == change_keys
+        for d in m["drift"]["diff"]:
+            assert set(d) == {"tag", "op", "line", "text"}
+            assert d["tag"] in ("-", "+")
+
+    ren = got["ren.js"]
+    assert ren["kind"] == "renamed"
+    assert ren["drift"]["summary"] == {
+        "rename": 1, "literal": 1, "insert": 0, "delete": 0,
+        "gap": 0, "move": 0, "unchanged": 39}
+    assert ren["drift"]["changes"] == [
+        {"op": "rename", "tokens": 1, "query": "compute", "candidate": "calc",
+         "query_line": 1, "candidate_line": 1},
+        {"op": "literal", "tokens": 1, "query": "2", "candidate": "7",
+         "query_line": 2, "candidate_line": 2},
+    ]
+    assert ren["drift"]["diff"] == [
+        {"tag": "-", "op": "rename", "line": 1, "text": "compute"},
+        {"tag": "+", "op": "rename", "line": 1, "text": "calc"},
+        {"tag": "-", "op": "literal", "line": 2, "text": "2"},
+        {"tag": "+", "op": "literal", "line": 2, "text": "7"},
+    ]
+    ins = got["ins.js"]
+    assert ins["kind"] == "partial"
+    assert ins["drift"]["summary"] == {
+        "rename": 0, "literal": 0, "insert": 5, "delete": 0,
+        "gap": 0, "move": 0, "unchanged": 41}
+    assert ins["drift"]["changes"] == [
+        {"op": "insert", "tokens": 5, "query": "", "candidate": "log ( wait ) ;",
+         "query_line": 0, "candidate_line": 7}]
+    assert ins["drift"]["diff"] == [
+        {"tag": "+", "op": "insert", "line": 7, "text": "log ( wait ) ;"}]
+    delm = got["del.js"]
+    assert delm["kind"] == "partial"
+    assert delm["drift"]["summary"] == {
+        "rename": 0, "literal": 0, "insert": 0, "delete": 5,
+        "gap": 0, "move": 0, "unchanged": 36}
+    assert delm["drift"]["changes"] == [
+        {"op": "delete", "tokens": 5, "query": "; let wait = base", "candidate": "",
+         "query_line": 2, "candidate_line": 0}]
+    assert delm["drift"]["diff"] == [
+        {"tag": "-", "op": "delete", "line": 2, "text": "; let wait = base"}]
+    mov = got["mov.js"]
+    assert mov["kind"] == "partial"
+    assert mov["drift"]["summary"] == {
+        "rename": 0, "literal": 0, "insert": 0, "delete": 0,
+        "gap": 0, "move": 7, "unchanged": 34}
+    assert mov["drift"]["changes"] == [
+        {"op": "move", "tokens": 7, "query": "let done = wait + 1 ;",
+         "candidate": "; let done = wait + 1", "query_line": 7, "candidate_line": 3}]
+    assert [d["tag"] for d in mov["drift"]["diff"]] == ["-", "+"]
+    assert all(d["op"] == "move" for d in mov["drift"]["diff"])
+
+    only_explain, _ = env.run(base_args + ["--explain", "--min-shape", "0.0",
+                                           "--top", "20"])
+    assert set(only_explain["query"]) == {
+        "path", "mode", "language", "tokens", "fingerprints", "min_shape", "explain"}
+    for m in only_explain["matches"]:
+        assert set(m["drift"]) == {"block", "summary", "changes", "truncated"}
+
+    envvars = dict(os.environ)
+    envvars.pop("GPROBE_CACHE_DIR", None)
+    ansi = subprocess.run(
+        [GPROBE] + base_args + ["--explain", "--diff", "--format", "ansi",
+                                "--min-shape", "0.0", "--top", "4"],
+        capture_output=True, text=True, env=envvars, timeout=90)
+    assert ansi.returncode == 0 and not ansi.stderr, ansi.stderr
+    assert not ansi.stdout.lstrip().startswith("{")
+    assert "\x1b[" in ansi.stdout
+    for needle in ("gprobe query", "block=brace", "drift:", "rename", "literal",
+                   "insert", "delete", "move", "compute", "calc", "log ( wait ) ;"):
+        assert needle in ansi.stdout, needle
+    bare_ansi = subprocess.run(
+        [GPROBE] + base_args + ["--ansi", "--top", "1"],
+        capture_output=True, text=True, env=envvars, timeout=90)
+    assert bare_ansi.returncode == 0 and "\x1b[" in bare_ansi.stdout
+    assert "drift:" not in bare_ansi.stdout
+    json_doc, _ = env.run(base_args + ["--format", "json", "--explain", "--top", "1"])
+    assert "matches" in json_doc and len(json_doc["matches"]) == 1
+
+    invalid = [
+        ["--per-file", "0"], ["--per-file", "101"], ["--per-file", "abc"],
+        ["--per-file"], ["--format", "xml"], ["--format"],
+        ["--diff", qpath],
+        ["--mode", "semantic", "--explain"],
+        ["--mode", "semantic", "--diff"],
+        ["--mode", "semantic", "--per-file", "1"],
+        ["--mode", "semantic", "--format", "ansi"],
+    ]
+    for extra in invalid:
+        err, rc = env.run(base_args + extra, expect_ok=False)
+        assert rc == 2 and err["error"]["code"] == "usage", (extra, err)
+        assert set(err) == {"schema", "ok", "error"}
+        assert set(err["error"]) == {"code", "message"}
+    pat_err, rc = env.run(["query", env.root, "--pattern", "foo bar", "--per-file", "2",
+                           "--cache", env.cache], expect_ok=False)
+    assert rc == 2 and pat_err["error"]["code"] == "usage", pat_err
+    return "braces drift explain/diff classes; default schema stable; ANSI gated; option errors"
+
+
+def test_drift_blocks_python_ruby_shell_and_gap():
+    env = Env()
+
+    def fixture(name, ext, query_text, files, extra_top=20):
+        root = os.path.join(env.base, name + "_root")
+        cache = os.path.join(env.base, name + ".gpb")
+        query = os.path.join(env.base, name + "_query" + ext)
+        write(query, query_text)
+        for path, text in files.items():
+            write(os.path.join(root, path), text)
+        doc, _ = env.run(["query", root, "--query", query, "--cache", cache,
+                          "--explain", "--min-shape", "0.0", "--top", str(extra_top)])
+        return doc
+
+    py_q = '''def compute(x):
+    base = 2
+    wait = base
+    if wait < x:
+        wait = wait * 2
+    done = wait + 1
+    return done
+'''
+    py = fixture("py", ".py", py_q, {"p_ren.py": "def helper():\n    return 1\n\n" + py_q.replace(
+        "def compute(x):", "def calc(x):").replace("base = 2", "base = 7")})
+    assert len(py["matches"]) == 1 and py["matches"][0]["path"] == "p_ren.py"
+    pm = py["matches"][0]
+    assert pm["kind"] == "renamed" and pm["line"] == 4
+    assert pm["drift"]["block"] == {"kind": "indent", "start_line": 1, "end_line": 7}
+    assert pm["drift"]["summary"] == {
+        "rename": 1, "literal": 1, "insert": 0, "delete": 0,
+        "gap": 0, "move": 0, "unchanged": 27}
+    assert [c["op"] for c in pm["drift"]["changes"]] == ["rename", "literal"]
+
+    rb_q = '''def compute(x)
+  base = 2
+  wait = base
+  if wait < x
+    wait = wait * 2
+  end
+  done = wait + 1
+  return done
+end
+'''
+    rb = fixture("rb", ".rb", rb_q, {"r_ren.rb": "def helper\n  return 1\nend\n\n" + rb_q.replace(
+        "def compute(x)", "def calc(x)").replace("base = 2", "base = 7")})
+    assert len(rb["matches"]) == 1 and rb["matches"][0]["path"] == "r_ren.rb"
+    rm = rb["matches"][0]
+    assert rm["kind"] == "renamed" and rm["line"] == 5
+    assert rm["drift"]["block"] == {"kind": "keyword", "start_line": 1, "end_line": 9}
+    assert rm["drift"]["summary"] == {
+        "rename": 1, "literal": 1, "insert": 0, "delete": 0,
+        "gap": 0, "move": 0, "unchanged": 27}
+
+    sh_q = '''compute() {
+  base=2
+  wait=$base
+  if [ "$wait" -lt "$1" ]; then
+    wait=$((wait * 2))
+  fi
+  done=$((wait + 1))
+  echo "$done"
+}
+'''
+    sh = fixture("sh", ".sh", sh_q, {"s_ins.sh": '''compute() {
+  base=2
+  wait=$base
+  echo "$wait"
+  if [ "$wait" -lt "$1" ]; then
+    wait=$((wait * 2))
+  fi
+  done=$((wait + 1))
+  echo "$done"
+}
+'''})
+    assert len(sh["matches"]) == 1 and sh["matches"][0]["path"] == "s_ins.sh"
+    sm = sh["matches"][0]
+    assert sm["kind"] == "partial"
+    assert sm["drift"]["block"] == {"kind": "brace", "start_line": 1, "end_line": 9}
+    assert sm["drift"]["summary"] == {
+        "rename": 0, "literal": 0, "insert": 2, "delete": 0,
+        "gap": 0, "move": 0, "unchanged": 43}
+    assert sm["drift"]["changes"] == [
+        {"op": "insert", "tokens": 2, "query": "", "candidate": 'echo "$wait"',
+         "query_line": 0, "candidate_line": 4}]
+
+    # Shell keyword block: query is an if/fi block nested inside a function that
+    # has an earlier if/fi block (verifies keyword stack reuse/scope bounds).
+    sh_if_q = '''if [ "$wait" -lt "$1" ]; then
+  wait=$((wait * 2))
+fi
+'''
+    sh_if = fixture("shif", ".sh", sh_if_q, {"s_if.sh": '''compute() {
+  if [ "$other" -lt 1 ]; then
+    other=1
+  fi
+  if [ "$pause" -lt "$1" ]; then
+    pause=$((pause * 3))
+  fi
+  echo "$pause"
+}
+'''})
+    assert len(sh_if["matches"]) == 1 and sh_if["matches"][0]["path"] == "s_if.sh"
+    sim = sh_if["matches"][0]
+    assert sim["kind"] == "renamed" and sim["line"] == 5
+    assert sim["drift"]["block"] == {"kind": "keyword", "start_line": 1, "end_line": 3}
+    smm = sim["drift"]["summary"]
+    # Double-quoted shell "$var" tokens are string literals; identifier wait
+    # and literal 2/3 are separate drift classes.
+    assert smm == {
+        "rename": 2, "literal": 2, "insert": 0, "delete": 0,
+        "gap": 0, "move": 0, "unchanged": 16}
+    assert set(c["op"] for c in sim["drift"]["changes"]) == {"rename", "literal"}
+
+    gap_q = '''async function compute(x) {
+  let base = 2;
+  let wait = base;
+  if (wait < x) {
+    wait = wait * 2;
+  }
+  let done = wait + 1;
+  return done;
+}
+'''
+    gap = fixture("gap", ".js", gap_q, {"c.js": gap_q.replace("async ", "", 1)})
+    assert len(gap["matches"]) == 1 and gap["matches"][0]["path"] == "c.js"
+    gm = gap["matches"][0]
+    assert gm["kind"] == "partial"
+    assert gm["drift"]["block"] == {"kind": "brace", "start_line": 1, "end_line": 9}
+    assert gm["drift"]["summary"] == {
+        "rename": 0, "literal": 0, "insert": 0, "delete": 0,
+        "gap": 1, "move": 0, "unchanged": 41}
+    assert gm["drift"]["changes"] == [
+        {"op": "gap", "tokens": 1, "query": "async", "candidate": "",
+         "query_line": 1, "candidate_line": 0}]
+    return "indent/brace/keyword block scopes; gap classification on partial edges"
+
+
+def test_multimatch_per_file_options_and_plugin_contract():
+    env = Env()
+    query = os.path.join(env.base, "q.js")
+    q = "function compute(x) { let base = 2; let wait = base; return wait + 1; }\n"
+    write(query, q)
+    write(os.path.join(env.root, "m.js"), '''function alpha(x) { let base = 9; let wait = base; return wait + 1; }
+function beta(x) { let base = 5; let wait = base; return wait + 1; }
+function gamma(x) { let base = 7; let wait = base; return wait + 1; }
+''')
+    base_args = ["query", env.root, "--query", query, "--cache", env.cache, "--explain"]
+
+    one, _ = env.run(base_args)
+    assert len(one["matches"]) == 1 and one["matches"][0]["line"] == 1
+    assert "per_file" not in one["query"]
+    assert set(one["matches"][0]["drift"]) == {"block", "summary", "changes", "truncated"}
+
+    names = {1: "alpha", 2: "beta", 3: "gamma"}
+    for per_file, expected_lines in ((2, [1, 2]), (3, [1, 2, 3]), (4, [1, 2, 3])):
+        doc, _ = env.run(base_args + ["--per-file", str(per_file)])
+        assert doc["query"]["per_file"] == per_file
+        assert doc["stats"]["total_matches"] == len(expected_lines)
+        assert len(doc["matches"]) == len(expected_lines)
+        lines = [m["line"] for m in doc["matches"]]
+        assert sorted(lines) == expected_lines and len(lines) == len(set(lines))
+        for m in doc["matches"]:
+            assert m["path"] == "m.js" and m["kind"] == "renamed"
+            assert m["matched_tokens"] == m["query_tokens"]
+            assert m["drift"]["block"] == {"kind": "brace", "start_line": 1,
+                                           "end_line": 1}
+            assert m["drift"]["summary"] == {
+                "rename": 1, "literal": 1, "insert": 0, "delete": 0,
+                "gap": 0, "move": 0, "unchanged": 20}
+            changed_names = [c["candidate"] for c in m["drift"]["changes"]
+                             if c["op"] == "rename"]
+            assert changed_names == [names[m["line"]]]
+
+    capped, _ = env.run(base_args + ["--per-file", "3", "--top", "2"])
+    assert capped["stats"]["total_matches"] == 3
+    assert capped["stats"]["returned"] == 2 and len(capped["matches"]) == 2
+    many, _ = env.run(base_args + ["--per-file", "100", "--top", "100"])
+    assert len(many["matches"]) == 3 and many["query"]["per_file"] == 100
+
+    plugin = open(os.path.join(HERE, "..", "opencode-plugin", "index.ts"),
+                  encoding="utf-8").read()
+    for needle in (
+        "interface GprobeDrift", "interface GprobeDriftChange",
+        "interface GprobeDriftDiffLine", "drift?: GprobeDrift",
+        "explain?: boolean", "diff?: boolean", "per_file?: number",
+        'format?: "json" | "markdown"', "explain: {", "diff: {", "per_file: {",
+        "format: {", "renderMarkdown", 'format === "markdown"',
+        'args.push("--explain")', 'args.push("--per-file"', 'args.push("--diff")',
+        "explain, diff, and per_file are only valid in structural mode.",
+        "token drift classifications", "rename, literal, insert, delete, gap, move",
+        "multiple non-overlapping occurrences per file",
+    ):
+        assert needle in plugin, f"plugin missing {needle}"
+    return "per-file multi-match, top cap, overlapping-free lines, and plugin schema/render contract"
+
+
 TESTS = [
     test_empty_dir,
     test_no_match,
@@ -1975,6 +2355,9 @@ TESTS = [
     test_patch_diff_rename_fixed_exclusion_and_schema,
     test_patch_literal_bloom_live_scan_and_preflight,
     test_patch_before_after_multilang_and_errors,
+    test_drift_explain_diff_blocks_and_ansi,
+    test_drift_blocks_python_ruby_shell_and_gap,
+    test_multimatch_per_file_options_and_plugin_contract,
 ]
 
 

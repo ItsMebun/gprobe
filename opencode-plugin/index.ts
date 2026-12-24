@@ -13,6 +13,38 @@ import { constants as fsConstants } from "node:fs"
 import { tmpdir, homedir } from "node:os"
 import { join, resolve, isAbsolute } from "node:path"
 
+interface GprobeDriftChange {
+  op: "rename" | "literal" | "insert" | "delete" | "gap" | "move"
+  tokens: number
+  query: string
+  candidate: string
+  query_line: number
+  candidate_line: number
+}
+
+interface GprobeDriftDiffLine {
+  tag: "-" | "+"
+  op: string
+  line: number
+  text: string
+}
+
+interface GprobeDrift {
+  block: { kind: "brace" | "indent" | "keyword" | "none"; start_line: number; end_line: number }
+  summary: {
+    rename: number
+    literal: number
+    insert: number
+    delete: number
+    gap: number
+    move: number
+    unchanged: number
+  }
+  changes: GprobeDriftChange[]
+  diff?: GprobeDriftDiffLine[]
+  truncated: boolean
+}
+
 interface GprobeMatch {
   path: string
   mode?: "structural" | "semantic" | "pattern" | "patch"
@@ -35,6 +67,7 @@ interface GprobeMatch {
   shared_terms?: string[]
   shared_count?: number
   explanation?: string
+  drift?: GprobeDrift
 }
 
 interface GprobeResult {
@@ -61,6 +94,9 @@ interface GprobeResult {
     changed_before_tokens?: number
     changed_after_tokens?: number
     excluded_path?: string
+    explain?: boolean
+    diff?: boolean
+    per_file?: number
   }
   matches?: GprobeMatch[]
   stats?: Record<string, unknown>
@@ -81,6 +117,10 @@ interface SearchInput {
   top?: number
   min_shape?: number
   min_score?: number
+  explain?: boolean
+  diff?: boolean
+  per_file?: number
+  format?: "json" | "markdown"
 }
 
 interface RunOutcome {
@@ -122,6 +162,66 @@ async function fileExists(p: string): Promise<boolean> {
   }
 }
 
+function renderMarkdown(doc: GprobeResult): string {
+  const lines: string[] = []
+  const mode = doc.mode ?? doc.query?.mode ?? "structural"
+  lines.push(`# gprobe ${mode} results`)
+  lines.push("")
+  if (doc.disclaimer) {
+    lines.push(`> ${doc.disclaimer}`)
+    lines.push("")
+  }
+  if (mode === "structural" && doc.query) {
+    lines.push(
+      `Query: \`${doc.query.path ?? "(snippet)"}\` (${doc.query.language ?? "unknown"}, ` +
+      `${doc.query.tokens ?? 0} tokens, min_shape ${doc.query.min_shape ?? 0.65})`,
+    )
+    lines.push("")
+  }
+  const matches = doc.matches ?? []
+  if (matches.length === 0) {
+    lines.push("No matches.")
+    return lines.join("\n")
+  }
+  for (const m of matches) {
+    const where = m.line !== undefined ? `${m.path}:${m.line}` : m.path
+    const score = typeof m.score === "number" ? m.score.toFixed(4) : "?"
+    lines.push(`## ${where} — ${m.kind} (score ${score})`)
+    const meta: string[] = []
+    if (m.language) meta.push(`language=${m.language}`)
+    if (m.shape !== undefined) meta.push(`shape=${m.shape.toFixed(4)}`)
+    if (m.exact !== undefined) meta.push(`exact=${m.exact.toFixed(4)}`)
+    if (m.raw !== undefined) meta.push(`raw=${m.raw.toFixed(4)}`)
+    if (m.matched_tokens !== undefined) meta.push(`matched_tokens=${m.matched_tokens}`)
+    if (meta.length > 0) lines.push(`- ${meta.join(", ")}`)
+    if (m.explanation) lines.push(`- ${m.explanation}`)
+    if (m.drift) {
+      const d = m.drift
+      lines.push(
+        `- block: ${d.block.kind} lines ${d.block.start_line}-${d.block.end_line}; ` +
+        `rename=${d.summary.rename}, literal=${d.summary.literal}, ` +
+        `insert=${d.summary.insert}, delete=${d.summary.delete}, ` +
+        `gap=${d.summary.gap}, move=${d.summary.move}, unchanged=${d.summary.unchanged}`,
+      )
+      if (d.changes.length > 0) {
+        lines.push("")
+        lines.push("```diff")
+        for (const c of d.changes) {
+          if (c.query.length > 0) {
+            lines.push(`- ${c.op} [query:${c.query_line}] ${c.query}`)
+          }
+          if (c.candidate.length > 0) {
+            lines.push(`+ ${c.op} [candidate:${c.candidate_line}] ${c.candidate}`)
+          }
+        }
+        lines.push("```")
+      }
+      lines.push("")
+    }
+  }
+  return lines.join("\n")
+}
+
 export default Plugin.define({
   id: "gprobe",
   async setup(ctx) {
@@ -158,6 +258,11 @@ export default Plugin.define({
           "live-scans indexed files for unfixed structural siblings, excludes the diff target and " +
           "post-fix matches, and returns kind=patch_sibling with shape/raw scores and a review-only " +
           "disclaimer; it is not a security oracle or auto-patcher. " +
+          "Structural queries can set explain=true for token drift classifications " +
+          "(rename, literal, insert, delete, gap, move), grammar-free block context " +
+          "(brace, Python indentation, Ruby/Shell keyword blocks), and diff=true for token diff lines; " +
+          "format=\"markdown\" renders an OpenCode Markdown report, and per_file=1..100 returns " +
+          "multiple non-overlapping occurrences per file. " +
           "Use structural/semantic when you have an example snippet (>=4 tokens); use pattern when " +
           "you know the desired token shape or relational structure; use native grep for exact " +
           "text/regex queries. Returns typed JSON (schema gprobe.result.v1) with mode, per-match " +
@@ -245,6 +350,29 @@ export default Plugin.define({
               description:
                 "Semantic mode only: minimum cosine similarity score for a match (default 0.15). Ignored in structural and pattern modes.",
             },
+            explain: {
+              type: "boolean",
+              description:
+                "Structural mode only: include per-match explanation, block context (brace/indent/keyword), and token drift classifications (rename, literal, insert, delete, gap, move).",
+            },
+            diff: {
+              type: "boolean",
+              description:
+                "Structural mode only: include unified-style token diff lines in drift.diff (implies explain).",
+            },
+            per_file: {
+              type: "integer",
+              minimum: 1,
+              maximum: 100,
+              description:
+                "Structural mode only: maximum non-overlapping matches to return per file (default 1).",
+            },
+            format: {
+              type: "string",
+              enum: ["json", "markdown"],
+              description:
+                "Output rendering: json (default; schema gprobe.result.v1) or markdown (readable report with drift diff).",
+            },
           },
           additionalProperties: false,
         },
@@ -294,6 +422,18 @@ export default Plugin.define({
                 input.mode !== "semantic" && input.mode !== "pattern") {
               return fail("invalid_mode", "mode must be structural, semantic, or pattern.")
             }
+            if ((input.explain || input.diff || input.per_file !== undefined) &&
+                input.mode !== undefined && input.mode !== "structural") {
+              return fail("invalid_options",
+                "explain, diff, and per_file are only valid in structural mode.")
+            }
+          }
+          if (input.format !== undefined && input.format !== "json" && input.format !== "markdown") {
+            return fail("invalid_options", "format must be json or markdown.")
+          }
+          if (input.per_file !== undefined &&
+              (!Number.isInteger(input.per_file) || input.per_file < 1 || input.per_file > 100)) {
+            return fail("invalid_options", "per_file must be an integer from 1 to 100.")
           }
           if (input.incremental && input.trust_index) {
             return fail("invalid_options", "incremental and trust_index cannot be combined.")
@@ -333,6 +473,7 @@ export default Plugin.define({
               }
               args = ["query", root, "--query", queryFile]
               if (input.mode !== undefined) args.push("--mode", input.mode)
+              if (input.explain || input.diff) args.push("--explain")
             }
             if (input.refresh) args.push("--refresh")
             if (input.full) args.push("--full")
@@ -341,6 +482,12 @@ export default Plugin.define({
             if (typeof input.top === "number") args.push("--top", String(Math.trunc(input.top)))
             if (typeof input.min_shape === "number") args.push("--min-shape", String(input.min_shape))
             if (typeof input.min_score === "number") args.push("--min-score", String(input.min_score))
+            if (!wantsPatch && input.per_file !== undefined) {
+              args.push("--per-file", String(Math.trunc(input.per_file)))
+            }
+            // Bare --diff is the structural drift-diff switch; place it last so
+            // the CLI cannot mistake a following valued option for a diff path.
+            if (!wantsPatch && input.diff) args.push("--diff")
 
             const outcome = await runGprobe(binary, args, context.signal)
             if (outcome.spawnError) {
@@ -364,6 +511,9 @@ export default Plugin.define({
             }
             if (doc.ok && !Array.isArray(doc.matches)) {
               return fail("gprobe_output_invalid", "gprobe result is missing the matches array.")
+            }
+            if (input.format === "markdown" && doc.ok) {
+              return { content: renderMarkdown(doc) }
             }
             return { content: JSON.stringify(doc) }
           } catch (err) {
