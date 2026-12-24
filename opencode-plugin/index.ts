@@ -54,6 +54,8 @@ interface GprobeMatch {
   // structural fields
   shape?: number
   exact?: number
+  token_shape?: number
+  role_shape?: number
   line?: number
   matched_tokens?: number
   query_tokens?: number
@@ -97,6 +99,7 @@ interface GprobeResult {
     explain?: boolean
     diff?: boolean
     per_file?: number
+    cross_language?: boolean
   }
   matches?: GprobeMatch[]
   stats?: Record<string, unknown>
@@ -120,6 +123,7 @@ interface SearchInput {
   explain?: boolean
   diff?: boolean
   per_file?: number
+  cross_language?: boolean
   format?: "json" | "markdown"
 }
 
@@ -191,6 +195,8 @@ function renderMarkdown(doc: GprobeResult): string {
     if (m.language) meta.push(`language=${m.language}`)
     if (m.shape !== undefined) meta.push(`shape=${m.shape.toFixed(4)}`)
     if (m.exact !== undefined) meta.push(`exact=${m.exact.toFixed(4)}`)
+    if (m.token_shape !== undefined) meta.push(`token_shape=${m.token_shape.toFixed(4)}`)
+    if (m.role_shape !== undefined) meta.push(`role_shape=${m.role_shape.toFixed(4)}`)
     if (m.raw !== undefined) meta.push(`raw=${m.raw.toFixed(4)}`)
     if (m.matched_tokens !== undefined) meta.push(`matched_tokens=${m.matched_tokens}`)
     if (meta.length > 0) lines.push(`- ${meta.join(", ")}`)
@@ -262,7 +268,11 @@ export default Plugin.define({
           "(rename, literal, insert, delete, gap, move), grammar-free block context " +
           "(brace, Python indentation, Ruby/Shell keyword blocks), and diff=true for token diff lines; " +
           "format=\"markdown\" renders an OpenCode Markdown report, and per_file=1..100 returns " +
-          "multiple non-overlapping occurrences per file. " +
+          "multiple non-overlapping occurrences per file. Structural mode can also set " +
+          "cross_language=true for opt-in lexical keyword/literal/assignment/CALL role normalization " +
+          "(e.g. def/function/fn/func share FUNC_DECL) with token_shape and role_shape reported " +
+          "together and an explicit cross-language structural similarity, not semantic equivalence " +
+          "caveat; it verifies all indexed files live and is heuristic, not an AST or semantic translator. " +
           "Use structural/semantic when you have an example snippet (>=4 tokens); use pattern when " +
           "you know the desired token shape or relational structure; use native grep for exact " +
           "text/regex queries. Returns typed JSON (schema gprobe.result.v1) with mode, per-match " +
@@ -367,6 +377,11 @@ export default Plugin.define({
               description:
                 "Structural mode only: maximum non-overlapping matches to return per file (default 1).",
             },
+            cross_language: {
+              type: "boolean",
+              description:
+                "Structural mode only: opt-in lexical role normalization (FUNC_DECL/TYPE_DECL/LOOP/BRANCH/RETURN/TRY/THROW/ASSIGN/CALL and LITERAL_BOOL/NULL) so def/function/fn/func and similar keywords can align across languages. Reports both token_shape and role_shape with an explicit not-semantic-equivalence caveat; verifies all indexed files live (no role postings in GPIDX003).",
+            },
             format: {
               type: "string",
               enum: ["json", "markdown"],
@@ -408,6 +423,11 @@ export default Plugin.define({
               return fail("missing_patch_input",
                 "Patch mode requires diff_path or both before_path and after_path.")
             }
+            if (input.cross_language || input.explain || input.diff ||
+                input.per_file !== undefined) {
+              return fail("invalid_options",
+                "explain, diff, per_file, and cross_language are not valid with patch inputs.")
+            }
           } else {
             if (!input.query_path && !input.snippet) {
               return fail(
@@ -422,10 +442,11 @@ export default Plugin.define({
                 input.mode !== "semantic" && input.mode !== "pattern") {
               return fail("invalid_mode", "mode must be structural, semantic, or pattern.")
             }
-            if ((input.explain || input.diff || input.per_file !== undefined) &&
+            if ((input.explain || input.diff || input.per_file !== undefined ||
+                 input.cross_language) &&
                 input.mode !== undefined && input.mode !== "structural") {
               return fail("invalid_options",
-                "explain, diff, and per_file are only valid in structural mode.")
+                "explain, diff, and per_file are only valid in structural mode. cross_language is structural-only too.")
             }
           }
           if (input.format !== undefined && input.format !== "json" && input.format !== "markdown") {
@@ -484,6 +505,9 @@ export default Plugin.define({
             if (typeof input.min_score === "number") args.push("--min-score", String(input.min_score))
             if (!wantsPatch && input.per_file !== undefined) {
               args.push("--per-file", String(Math.trunc(input.per_file)))
+            }
+            if (!wantsPatch && input.cross_language) {
+              args.push("--cross-language")
             }
             // Bare --diff is the structural drift-diff switch; place it last so
             // the CLI cannot mistake a following valued option for a diff path.

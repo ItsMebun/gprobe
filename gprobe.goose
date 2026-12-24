@@ -2117,6 +2117,164 @@ fn block_kind_name(k: i32) -> const u8[:] {
     return "none";
 }
 
+// ---------------------------------------------------------------------------
+// cross-language lexical role shapes (v1.7)
+//
+// This is an opt-in, audited lexical role map, not a parser or semantic
+// equivalence layer.  It collapses language-specific keywords and literal
+// classes into stable structural roles while preserving original token shapes
+// and raw token bytes for comparison/drift.  Role mapping is intentionally
+// small and word-based; tokens outside the table keep their original shape
+// (identifiers stay identifiers, punctuation stays punctuation except `=` ->
+// ASSIGN).  Identifiers immediately followed by `(` become CALL unless the
+// previous token is a declaration keyword/type.  This is a heuristic: e.g.
+// K&R-style declarations with an unkeyworded return type are classified by
+// their context, and role shapes are not ASTs.
+// ---------------------------------------------------------------------------
+
+let ROLE_ID = 1;
+let ROLE_LITERAL_NUM = 2;
+let ROLE_LITERAL_STR = 3;
+let ROLE_LITERAL_BOOL = 4;
+let ROLE_LITERAL_NULL = 5;
+let ROLE_FUNC_DECL = 20;
+let ROLE_TYPE_DECL = 21;
+let ROLE_LOOP = 22;
+let ROLE_BRANCH = 23;
+let ROLE_RETURN = 24;
+let ROLE_TRY = 25;
+let ROLE_THROW = 26;
+let ROLE_ASSIGN = 27;
+let ROLE_CALL = 28;
+
+fn role_raw_eq(text: const u8[:], off: i64, len: i64,
+               lit: const u8[:]) -> bool {
+    return tok_raw_eq(text, off as i32, len as i32, lit);
+}
+
+fn role_prev_type_kw(p: u32) -> bool {
+    return p == 133 || p == 134 || p == 135 || p == 140 ||
+           p == 141 || p == 142 || p == 143 || p == 144 ||
+           p == 145 || p == 146 || p == 147;
+}
+
+fn role_prev_decl(norm: const u32[:], i: i64) -> bool {
+    if i <= 0 { return false; }
+    let p = norm[i - 1];
+    if p == 100 || p == 109 || p == 120 || p == 121 || p == 127 ||
+       p == 128 || p == 163 || p == 164 || p == 170 {
+        return true;
+    }
+    return role_prev_type_kw(p);
+}
+
+// Returns 0 when the token has no audited semantic role.
+fn role_of_word(text: const u8[:], off: i64, len: i64,
+                code: u32, lang: i32) -> u32 {
+    // Core keyword vocabulary already recognized by the global lexer.
+    if code >= 100 && code <= 183 {
+        if role_raw_eq(text, off, len, "function") ||
+           role_raw_eq(text, off, len, "def") ||
+           role_raw_eq(text, off, len, "fn") ||
+           role_raw_eq(text, off, len, "func") ||
+           role_raw_eq(text, off, len, "lambda") { return ROLE_FUNC_DECL; }
+        if role_raw_eq(text, off, len, "class") ||
+           role_raw_eq(text, off, len, "struct") ||
+           role_raw_eq(text, off, len, "enum") ||
+           role_raw_eq(text, off, len, "interface") ||
+           role_raw_eq(text, off, len, "type") { return ROLE_TYPE_DECL; }
+        if role_raw_eq(text, off, len, "for") ||
+           role_raw_eq(text, off, len, "while") ||
+           role_raw_eq(text, off, len, "loop") ||
+           role_raw_eq(text, off, len, "do") { return ROLE_LOOP; }
+        if role_raw_eq(text, off, len, "if") ||
+           role_raw_eq(text, off, len, "else") ||
+           role_raw_eq(text, off, len, "elif") ||
+           role_raw_eq(text, off, len, "switch") ||
+           role_raw_eq(text, off, len, "case") ||
+           role_raw_eq(text, off, len, "default") ||
+           role_raw_eq(text, off, len, "match") { return ROLE_BRANCH; }
+        if role_raw_eq(text, off, len, "return") ||
+           role_raw_eq(text, off, len, "yield") { return ROLE_RETURN; }
+        if role_raw_eq(text, off, len, "try") ||
+           role_raw_eq(text, off, len, "catch") { return ROLE_TRY; }
+        if role_raw_eq(text, off, len, "throw") { return ROLE_THROW; }
+        if role_raw_eq(text, off, len, "true") ||
+           role_raw_eq(text, off, len, "false") ||
+           role_raw_eq(text, off, len, "True") ||
+           role_raw_eq(text, off, len, "False") { return ROLE_LITERAL_BOOL; }
+        if role_raw_eq(text, off, len, "None") ||
+           role_raw_eq(text, off, len, "null") ||
+           role_raw_eq(text, off, len, "nil") { return ROLE_LITERAL_NULL; }
+        return 0;
+    }
+    // Language-specific keywords not present in the shared keyword table.
+    if code == 1 {
+        if role_raw_eq(text, off, len, "except") && lang == LANG_PYTHON {
+            return ROLE_TRY;
+        }
+        if role_raw_eq(text, off, len, "finally") &&
+           (lang == LANG_PYTHON || lang == LANG_JS || lang == LANG_TS ||
+            lang == LANG_JAVA) { return ROLE_TRY; }
+        if (role_raw_eq(text, off, len, "rescue") ||
+            role_raw_eq(text, off, len, "ensure") ||
+            role_raw_eq(text, off, len, "begin")) && lang == LANG_RUBY {
+            return ROLE_TRY;
+        }
+        if (role_raw_eq(text, off, len, "elsif") ||
+            role_raw_eq(text, off, len, "unless") ||
+            role_raw_eq(text, off, len, "when")) && lang == LANG_RUBY {
+            return ROLE_BRANCH;
+        }
+        if role_raw_eq(text, off, len, "until") &&
+           (lang == LANG_RUBY || lang == LANG_SHELL) { return ROLE_LOOP; }
+        if role_raw_eq(text, off, len, "raise") &&
+           (lang == LANG_PYTHON || lang == LANG_RUBY) { return ROLE_THROW; }
+        if role_raw_eq(text, off, len, "NULL") &&
+           (lang == LANG_C || lang == LANG_CPP) { return ROLE_LITERAL_NULL; }
+    }
+    return 0;
+}
+
+fn build_roles(text: const u8[:], lang: i32, norm: const u32[:],
+               roff: const i32[:], rlen: const i32[:],
+               roles: u32[>..]&) {
+    let n = norm.len;
+    for ti in 0..n {
+        let code = norm[ti];
+        let off = roff[ti] as i64;
+        let len = rlen[ti] as i64;
+        var role = code;
+        if code == 2 {
+            role = ROLE_LITERAL_NUM;
+        } else if code == 3 {
+            role = ROLE_LITERAL_STR;
+        } else if code >= 512 {
+            if code == (512 + ('=' as u32)) {
+                role = ROLE_ASSIGN;
+            } else {
+                role = code;
+            }
+        } else if code == 1 || (code >= 100 && code <= 183) {
+            let r = role_of_word(text, off, len, code, lang);
+            if r != 0 {
+                role = r;
+            } else if code == 1 {
+                if ti + 1 < n &&
+                   norm[ti + 1] == (512 + ('(' as u32)) &&
+                   !role_prev_decl(norm, ti) {
+                    role = ROLE_CALL;
+                } else {
+                    role = ROLE_ID;
+                }
+            } else {
+                role = code;
+            }
+        }
+        roles.push(role);
+    }
+}
+
 fn lookup_slot(ld: Loaded&, fp: u64) -> i64 {
     if ld.cap <= 0 { return -1; }
     let mask = ld.cap - 1;
@@ -2143,6 +2301,8 @@ struct Match {
     score: f64,
     shape: f64,
     exact: f64,
+    token_shape: f64,
+    role_shape: f64,
     chg_off: i32,
     chg_len: i32,
     block_kind: i32,
@@ -2658,13 +2818,23 @@ fn push_q_match(qout: QOut&, fid: i64, rel: const u8[:],
                 croff: const i32[:], crlen: const i32[:],
                 cblocks: const Blocks&,
                 qstart: i64, run: i64, cstart: i64,
-                full: bool, want_explain: bool) {
+                full: bool, want_explain: bool, cross_language: bool) {
     let qlen = qnorm.len;
-    let shape = (run as f64) / (qlen as f64);
+    let cov = (run as f64) / (qlen as f64);
     let agree = raw_agreement(qtext, qroff, qrlen, qstart,
                               ctext, croff, crlen, cstart, run);
     let exact = (agree as f64) / (run as f64);
-    let score = 0.70 * shape + 0.30 * exact;
+    var token_agree: i64 = 0;
+    for k in 0..run {
+        if qnorm[qstart + k] == cnorm[cstart + k] { token_agree++; }
+    }
+    let token_shape = if cross_language {
+        (token_agree as f64) / (qlen as f64)
+    } else {
+        cov
+    };
+    let role_shape = cov;
+    let score = 0.70 * cov + 0.30 * exact;
     var kind: i32 = 2;
     if full {
         if agree == run { kind = 0; } else { kind = 1; }
@@ -2677,7 +2847,8 @@ fn push_q_match(qout: QOut&, fid: i64, rel: const u8[:],
     qout.matches.push(Match {
         fid: fid as i32, kind: kind, line: line as i32, run: run as i32,
         qlen: qlen as i32, poff: poff, plen: plen,
-        score: score, shape: shape, exact: exact,
+        score: score, shape: token_shape, exact: exact,
+        token_shape: token_shape, role_shape: role_shape,
         chg_off: 0, chg_len: 0, block_kind: BLOCK_NONE,
         block_start_line: 0, block_end_line: 0,
         sum_rename: 0, sum_literal: 0, sum_insert: 0, sum_delete: 0,
@@ -2696,9 +2867,12 @@ fn run_verify(ld: Loaded&, root: const u8[:], qtext: const u8[:],
               qnorm: const u32[:], qroff: const i32[:], qrlen: const i32[:],
               kw: dictionary<const u8[:], u32>&, top: i64, min_shape: f64,
               per_file: i64, want_explain: bool, qblocks: const Blocks&,
+              qroles: const u32[:], cross_language: bool,
               cands: const Cand[:], qout: QOut&, verified_out: i64&) {
     let qlen = qnorm.len;
     let pfloor = partial_floor(qlen);
+    var qseq: const u32[:] = qnorm;
+    if cross_language { qseq = qroles; }
     var verified: i64 = 0;
     for cand in cands {
         let fid = cand.fid as i64;
@@ -2730,6 +2904,12 @@ fn run_verify(ld: Loaded&, root: const u8[:], qtext: const u8[:],
         if cnt < 0 { continue; }
         verified++;
         if cnorm.len == 0 { continue; }
+        var croles: u32[>..] = [];
+        var cseq: const u32[:] = cnorm;
+        if cross_language {
+            build_roles(text, lang, cnorm, croff, crlen, croles);
+            cseq = croles;
+        }
         var cblocks = Blocks { .. };
         if want_explain || per_file > 1 {
             build_blocks(text, lang, cnorm, croff, crlen, cblocks);
@@ -2740,17 +2920,17 @@ fn run_verify(ld: Loaded&, root: const u8[:], qtext: const u8[:],
             var qstart: i64 = 0;
             var cstart: i64 = 0;
             var full = false;
-            let pos = find_sub(cnorm, qnorm);
+            let pos = find_sub(cseq, qseq);
             if pos >= 0 {
                 run = qlen;
                 qstart = 0;
                 cstart = pos;
                 full = true;
             } else {
-                if qlen == 0 || cnorm.len == 0 { continue; }
+                if qlen == 0 || cseq.len == 0 { continue; }
                 var prev: i32[>..] = [];
                 var cur: i32[>..] = [];
-                for j in 0..cnorm.len {
+                for j in 0..cseq.len {
                     prev.push(0);
                     cur.push(0);
                 }
@@ -2760,10 +2940,10 @@ fn run_verify(ld: Loaded&, root: const u8[:], qtext: const u8[:],
                 var qi = 0;
                 while qi < qlen {
                     if qi % 2 == 0 {
-                        let b, x, y = dp_row(qnorm[qi], cnorm, prev, cur, qi);
+                        let b, x, y = dp_row(qseq[qi], cseq, prev, cur, qi);
                         if b > best { best = b; bi = x; bj = y; }
                     } else {
-                        let b, x, y = dp_row(qnorm[qi], cnorm, cur, prev, qi);
+                        let b, x, y = dp_row(qseq[qi], cseq, cur, prev, qi);
                         if b > best { best = b; bi = x; bj = y; }
                     }
                     qi++;
@@ -2778,7 +2958,8 @@ fn run_verify(ld: Loaded&, root: const u8[:], qtext: const u8[:],
             if shape < min_shape { continue; }
             push_q_match(qout, fid, relbuf, qtext, qnorm, qroff, qrlen, qblocks,
                          text, cnorm, croff, crlen, cblocks,
-                         qstart, run, cstart, full, want_explain);
+                         qstart, run, cstart, full, want_explain,
+                         cross_language);
             continue;
         }
 
@@ -2786,11 +2967,11 @@ fn run_verify(ld: Loaded&, root: const u8[:], qtext: const u8[:],
         // and maximal shape-equal partial runs, rank them, then select up to
         // `per_file` occurrences within this file.
         var rcs: RunCand[>..] = [];
-        if qlen > 0 && qlen <= cnorm.len {
+        if qlen > 0 && qlen <= cseq.len {
             var scan: i64 = 0;
-            while scan + qlen <= cnorm.len {
-                let sub = cnorm[scan..cnorm.len];
-                let p = find_sub(sub, qnorm);
+            while scan + qlen <= cseq.len {
+                let sub = cseq[scan..cseq.len];
+                let p = find_sub(sub, qseq);
                 if p < 0 { break; }
                 let cs = scan + p;
                 let agree = raw_agreement(qtext, qroff, qrlen, 0,
@@ -2805,16 +2986,16 @@ fn run_verify(ld: Loaded&, root: const u8[:], qtext: const u8[:],
                 scan = cs + qlen;
             }
         }
-        if qlen > 0 && cnorm.len >= pfloor {
+        if qlen > 0 && cseq.len >= pfloor {
             var prev: i32[>..] = [];
             var cur: i32[>..] = [];
-            for j in 0..cnorm.len { prev.push(0); cur.push(0); }
+            for j in 0..cseq.len { prev.push(0); cur.push(0); }
             var qi = 0;
             while qi < qlen && rcs.len < 8192 {
                 let even = qi % 2 == 0;
-                for j in 0..cnorm.len {
+                for j in 0..cseq.len {
                     var v: i64 = 0;
-                    if qnorm[qi] == cnorm[j] {
+                    if qseq[qi] == cseq[j] {
                         v = 1;
                         if j > 0 {
                             let pv = if even { prev[j - 1] } else { cur[j - 1] };
@@ -2823,8 +3004,8 @@ fn run_verify(ld: Loaded&, root: const u8[:], qtext: const u8[:],
                     }
                     if even { cur[j] = v as i32; } else { prev[j] = v as i32; }
                     if v >= pfloor && v < qlen && rcs.len < 8192 {
-                        let no_ext = (qi + 1 >= qlen) || (j + 1 >= cnorm.len) ||
-                                     (qnorm[qi + 1] != cnorm[j + 1]);
+                        let no_ext = (qi + 1 >= qlen) || (j + 1 >= cseq.len) ||
+                                     (qseq[qi + 1] != cseq[j + 1]);
                         if no_ext {
                             let qs = qi - v + 1;
                             let cs = j - v + 1;
@@ -2870,7 +3051,7 @@ fn run_verify(ld: Loaded&, root: const u8[:], qtext: const u8[:],
             push_q_match(qout, fid, relbuf, qtext, qnorm, qroff, qrlen, qblocks,
                          text, cnorm, croff, crlen, cblocks,
                          c.qs as i64, c.run as i64, cs,
-                         c.kind != 2, want_explain);
+                         c.kind != 2, want_explain, cross_language);
         }
     }
     verified_out = verified;
@@ -4449,7 +4630,8 @@ fn ansi_sgr(out: u8[>..]&, code: const u8[:]) {
 fn render_structural_ansi(out: u8[>..]&, root: const u8[:],
                           qpath: const u8[:], qlang: i32, qnt: i64,
                           nfps: i64, min_shape: f64, per_file: i64,
-                          explain: bool, qout: const QOut&, top: i64,
+                          explain: bool, cross_language: bool,
+                          qout: const QOut&, top: i64,
                           elapsed_ms: f64) {
     ansi_sgr(out, "1");
     out.append("gprobe query");
@@ -4462,6 +4644,9 @@ fn render_structural_ansi(out: u8[>..]&, root: const u8[:],
     append_dec(out, nfps);
     out.append(" min_shape=");
     append_fixed4(out, min_shape);
+    if cross_language {
+        out.append(" cross_language=role_shape(not semantic equivalence)");
+    }
     if per_file > 1 {
         out.append(" per_file=");
         append_dec(out, per_file);
@@ -4490,6 +4675,12 @@ fn render_structural_ansi(out: u8[>..]&, root: const u8[:],
         append_fixed4(out, round4(m.shape));
         out.append(" exact=");
         append_fixed4(out, round4(m.exact));
+        if cross_language {
+            out.append(" token_shape=");
+            append_fixed4(out, round4(m.token_shape));
+            out.append(" role_shape=");
+            append_fixed4(out, round4(m.role_shape));
+        }
         out.append(" tokens=");
         append_dec(out, m.run as i64);
         out.append("/");
@@ -4568,7 +4759,7 @@ fn main() {
     if a.len < 2 { emit_error("usage", "usage: gprobe index|query|patch <root> ..."); }
     let cmd = a[1];
     if cmd == "version" {
-        print("gprobe 1.6 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, fix-sibling patch search, explainable drift diff, advisory bloom prefilter)");
+        print("gprobe 1.7 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, fix-sibling patch search, explainable drift diff, cross-language role shapes, advisory bloom prefilter)");
         return;
     }
     if cmd != "index" && cmd != "query" && cmd != "patch" {
@@ -4622,6 +4813,7 @@ fn main() {
     var trust = false;
     var explain_flag = false;
     var diff_flag = false;
+    var cross_language = false;
     var per_file: i64 = 1;
     var per_file_set = false;
     var format_ansi = false;
@@ -4692,6 +4884,9 @@ fn main() {
         } else if arg == "--explain" {
             explain_flag = true;
             i++;
+        } else if arg == "--cross-language" {
+            cross_language = true;
+            i++;
         } else if arg == "--ansi" {
             format_ansi = true;
             i++;
@@ -4750,6 +4945,9 @@ fn main() {
     if cmd == "query" && mode_arg != "structural" &&
        (explain_flag || diff_flag || per_file_set || format_ansi) {
         emit_error("usage", "--explain/--diff/--per-file/ANSI require structural query mode");
+    }
+    if cross_language && (cmd != "query" || mode_arg != "structural") {
+        emit_error("usage", "--cross-language requires structural query mode");
     }
     if diff_flag { explain_flag = true; }
     if incremental && trust { emit_error("usage", "--incremental and --trust conflict"); }
@@ -4824,6 +5022,7 @@ fn main() {
     var qnorm: u32[>..] = [];
     var qroff: i32[>..] = [];
     var qrlen: i32[>..] = [];
+    var qroles: u32[>..] = [];
     var qnt: i64 = 0;
     var qfps: u64[>..] = [];
     var pat_plan = PatPlan { .. };
@@ -4863,6 +5062,9 @@ fn main() {
         if qnt < 0 { emit_error("query_too_large", "query exceeds 4000 tokens"); }
         if !pattern && qnt < MIN_QUERY_TOKENS {
             emit_error("query_too_short", "query needs at least 4 tokens");
+        }
+        if cross_language {
+            build_roles(qtext, qlang, qnorm, qroff, qrlen, qroles);
         }
         fingerprints(qnorm, qfps);
         if pattern {
@@ -5294,20 +5496,29 @@ fn main() {
     // candidate accumulation from rare-fingerprint postings
     var hits = dictionary<i32, i32> {};
     var matched_query_fps = 0;
-    for qf in qfps {
-        let slot = lookup_slot(ld, qf);
-        if slot >= 0 {
-            matched_query_fps += 1;
-            var pi = ld.theads[slot];
-            while pi >= 0 {
-                let fid = ld.p_fid[pi];
-                hits.update(fid, 0) { it += 1; };
-                pi = ld.p_next[pi];
+    if !cross_language {
+        for qf in qfps {
+            let slot = lookup_slot(ld, qf);
+            if slot >= 0 {
+                matched_query_fps += 1;
+                var pi = ld.theads[slot];
+                while pi >= 0 {
+                    let fid = ld.p_fid[pi];
+                    hits.update(fid, 0) { it += 1; };
+                    pi = ld.p_next[pi];
+                }
             }
         }
     }
     var cands: Cand[>..] = [];
-    if matched_query_fps == 0 && ld.n_files > 0 {
+    if cross_language {
+        // GPIDX003 stores token-shape fingerprints, not role fingerprints.
+        // Cross-language queries therefore verify every indexed file live so
+        // candidates whose keywords differ cannot be missed by postings.
+        for fid in 0..ld.n_files {
+            cands.push(Cand { fid: fid as i32, hits: 0 });
+        }
+    } else if matched_query_fps == 0 && ld.n_files > 0 {
         // Every query fingerprint is absent or too common to index
         // (df > DF_CAP), or the query has fewer than 14 tokens and thus
         // zero winnowed fingerprints.  Fall back to verifying all indexed
@@ -5326,7 +5537,8 @@ fn main() {
         build_blocks(qtext, qlang, qnorm, qroff, qrlen, qblocks);
     }
     run_verify(ld, root, qtext, qnorm, qroff, qrlen, kw, top, min_shape,
-               per_file, explain_flag, qblocks, cands, qout, verified);
+               per_file, explain_flag, qblocks, qroles, cross_language,
+               cands, qout, verified);
     sort(qout.matches) { a, b =>
         if a.score != b.score { a.score > b.score }
         else if a.exact != b.exact { a.exact > b.exact }
@@ -5338,8 +5550,8 @@ fn main() {
     if format_ansi {
         var aout: u8[>..] = [];
         render_structural_ansi(aout, root, qpath, qlang, qnt, qfps.len,
-                               min_shape, per_file, explain_flag, qout,
-                               top, elapsed_ms);
+                               min_shape, per_file, explain_flag, cross_language,
+                               qout, top, elapsed_ms);
         write_stdout(aout);
         return;
     }
@@ -5356,6 +5568,7 @@ fn main() {
             w.write_key("tokens"); w.write_int(qnt);
             w.write_key("fingerprints"); w.write_int(qfps.len);
             w.write_key("min_shape"); w.write_number(min_shape);
+            if cross_language { w.write_key("cross_language"); w.write_bool(true); }
             if explain_flag { w.write_key("explain"); w.write_bool(true); }
             if diff_flag { w.write_key("diff"); w.write_bool(true); }
             if per_file > 1 { w.write_key("per_file"); w.write_int(per_file); }
@@ -5373,10 +5586,41 @@ fn main() {
                     w.write_key("score"); w.write_number(round4(m.score));
                     w.write_key("shape"); w.write_number(round4(m.shape));
                     w.write_key("exact"); w.write_number(round4(m.exact));
+                    if cross_language {
+                        w.write_key("token_shape"); w.write_number(round4(m.token_shape));
+                        w.write_key("role_shape"); w.write_number(round4(m.role_shape));
+                    }
                     w.write_key("line"); w.write_int(m.line);
                     w.write_key("matched_tokens"); w.write_int(m.run);
                     w.write_key("query_tokens"); w.write_int(m.qlen);
-                    if explain_flag {
+                    if cross_language {
+                        var expl: u8[>..] = [];
+                        expl.append("cross-language structural similarity, not semantic equivalence; role_shape=");
+                        append_fixed4(expl, round4(m.role_shape));
+                        expl.append(", token_shape=");
+                        append_fixed4(expl, round4(m.token_shape));
+                        expl.append(", exact=");
+                        append_fixed4(expl, round4(m.exact));
+                        if explain_flag {
+                            expl.append("; ");
+                            expl.append(kind_name(m.kind));
+                            expl.append(" role-shape match; block ");
+                            expl.append(block_kind_name(m.block_kind));
+                            expl.append(" ");
+                            append_dec(expl, m.block_start_line as i64);
+                            expl.append("-");
+                            append_dec(expl, m.block_end_line as i64);
+                            expl.append("; drift ");
+                            append_dec(expl, m.sum_rename as i64); expl.append(" rename, ");
+                            append_dec(expl, m.sum_literal as i64); expl.append(" literal, ");
+                            append_dec(expl, m.sum_insert as i64); expl.append(" insert, ");
+                            append_dec(expl, m.sum_delete as i64); expl.append(" delete, ");
+                            append_dec(expl, m.sum_gap as i64); expl.append(" gap, ");
+                            append_dec(expl, m.sum_move as i64); expl.append(" move, ");
+                            append_dec(expl, m.sum_unchanged as i64); expl.append(" unchanged");
+                        }
+                        w.write_key("explanation"); w.write_string(expl);
+                    } else if explain_flag {
                         var expl: u8[>..] = [];
                         expl.append(kind_name(m.kind));
                         expl.append(" token-shape match; block ");
@@ -5394,6 +5638,8 @@ fn main() {
                         append_dec(expl, m.sum_move as i64); expl.append(" move, ");
                         append_dec(expl, m.sum_unchanged as i64); expl.append(" unchanged");
                         w.write_key("explanation"); w.write_string(expl);
+                    }
+                    if explain_flag {
                         w.write_key("drift"); w.write_object() {
                             w.write_key("block"); w.write_object() {
                                 w.write_key("kind"); w.write_string(block_kind_name(m.block_kind));

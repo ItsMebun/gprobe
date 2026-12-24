@@ -2311,6 +2311,154 @@ function gamma(x) { let base = 7; let wait = base; return wait + 1; }
     return "per-file multi-match, top cap, overlapping-free lines, and plugin schema/render contract"
 
 
+def test_cross_language_role_shapes_and_conformance():
+    env = Env()
+    qflow = os.path.join(env.base, "flow.js")
+    flow = "function flow() { if (true) { return; } else { return; } }\n"
+    write(qflow, flow)
+    write(os.path.join(env.root, "src/js.js"), flow)
+    write(os.path.join(env.root, "src/rust.rs"),
+          "fn flow() { if (true) { return; } else { return; } }\n")
+    write(os.path.join(env.root, "src/go.go"),
+          "func flow() { if (true) { return; } else { return; } }\n")
+    write(os.path.join(env.root, "src/py.py"),
+          "a = True; b = None; c = False\n")
+    write(os.path.join(env.root, "src/lit.js"),
+          "a = true; b = null; c = false;\n")
+    write(os.path.join(env.root, "src/decoy.rb"),
+          "class TotallyDifferent; end; puts 1;\n")
+
+    # Default mode keeps its exact schema and does not match fn/func variants
+    # under a token-shape threshold above their token_shape.
+    default, _ = env.query_run(query_path=qflow,
+                               extra=["--min-shape", "0.98", "--top", "10"],
+                               refresh=True)
+    assert set(default["query"]) == {
+        "path", "mode", "language", "tokens", "fingerprints", "min_shape"}
+    assert set(default["matches"][0]) == {
+        "path", "mode", "kind", "language", "score", "shape", "exact",
+        "line", "matched_tokens", "query_tokens"}
+    assert {m["path"] for m in default["matches"]} == {"src/js.js"}
+
+    cross, _ = env.query_run(query_path=qflow,
+                             extra=["--cross-language", "--min-shape", "0.98",
+                                    "--top", "10"])
+    assert cross["query"]["cross_language"] is True
+    assert set(cross["query"]) == {
+        "path", "mode", "language", "tokens", "fingerprints", "min_shape",
+        "cross_language"}
+    assert cross["stats"]["candidates"] == cross["stats"]["files"]
+    assert cross["stats"]["verified"] == cross["stats"]["files"]
+    by_path = {m["path"]: m for m in cross["matches"]}
+    assert {"src/js.js", "src/rust.rs", "src/go.go"} <= set(by_path), by_path
+    assert by_path["src/js.js"]["kind"] == "exact"
+    assert by_path["src/js.js"]["role_shape"] == 1.0
+    for pth in ("src/rust.rs", "src/go.go"):
+        m = by_path[pth]
+        assert m["kind"] == "renamed", m
+        assert m["role_shape"] == 1.0, m
+        # 18 of 19 tokens match; role threshold passes while token_shape < 0.98.
+        assert abs(m["token_shape"] - 18 / 19) < 2e-3, m
+        assert m["shape"] == m["token_shape"] == m["exact"], m
+        assert abs(m["score"] - (0.70 + 0.30 * m["exact"])) < 2e-3, m
+        assert "cross-language structural similarity, not semantic equivalence" in m["explanation"]
+        assert set(m) == {
+            "path", "mode", "kind", "language", "score", "shape", "exact",
+            "token_shape", "role_shape", "line", "matched_tokens",
+            "query_tokens", "explanation"}
+
+    # Python bool/null literal roles align with JS true/null/false while the
+    # original token shapes remain visibly different.
+    pyq = os.path.join(env.root, "src/py.py")
+    py_cross, _ = env.query_run(query_path=pyq,
+                                extra=["--cross-language", "--top", "10"])
+    by_path = {m["path"]: m for m in py_cross["matches"]}
+    assert "src/lit.js" in by_path, by_path
+    lit = by_path["src/lit.js"]
+    assert lit["role_shape"] == 1.0 and lit["kind"] == "renamed", lit
+    assert abs(lit["token_shape"] - 8 / 11) < 2e-3, lit
+    assert abs(lit["exact"] - 8 / 11) < 2e-3, lit
+    assert "not semantic equivalence" in lit["explanation"]
+    py_default, _ = env.query_run(query_path=pyq, extra=["--top", "10"])
+    assert "src/lit.js" not in {m["path"] for m in py_default["matches"]}
+
+    # Gated drift and ANSI rendering combine with cross-language matching.
+    exp, _ = env.run(["query", env.root, "--query", qflow, "--cache", env.cache,
+                      "--cross-language", "--explain", "--diff", "--min-shape",
+                      "0.98", "--top", "1"])
+    em = exp["matches"][0]
+    assert exp["query"]["cross_language"] is True
+    assert exp["query"]["explain"] is True and exp["query"]["diff"] is True
+    assert "cross-language structural similarity, not semantic equivalence" in em["explanation"]
+    assert "role_shape=1.0000" in em["explanation"]
+    assert set(em["drift"]) == {"block", "summary", "changes", "truncated", "diff"}
+    proc = subprocess.run(
+        [GPROBE, "query", env.root, "--query", qflow, "--cache", env.cache,
+         "--cross-language", "--format", "ansi", "--min-shape", "0.98", "--top", "3"],
+        capture_output=True, text=True, timeout=60,
+        env={k: v for k, v in os.environ.items() if k != "GPROBE_CACHE_DIR"})
+    assert proc.returncode == 0, proc.stderr
+    assert "\x1b[" in proc.stdout
+    assert "cross_language=role_shape(not semantic equivalence)" in proc.stdout
+    assert "token_shape=0.9474" in proc.stdout and "role_shape=1.0000" in proc.stdout
+
+    # Per-language conformance: every existing language profile tokenizes and
+    # produces role/token fields with the explicit caveat on a self-match.
+    samples = {
+        "python": ("py", "def f(x):\n    try:\n        return x\n    except:\n        raise\n"),
+        "c": ("c", "int f(int x) { if (x) { return 1; } else { return 0; } }\n"),
+        "cpp": ("cpp", "class A { int f(int x) { return x + 1; } };\n"),
+        "java": ("java", "class A { int f(int x) { try { return x; } catch (Exception e) { throw e; } } }\n"),
+        "typescript": ("ts", "function f(x: number): number { if (x) { return x; } else { return 0; } }\n"),
+        "javascript": ("js", "function f(x) { if (x) { return x; } else { return 0; } }\n"),
+        "rust": ("rs", "fn f(x) -> i32 { if (x) { return x; } else { return 0; } }\n"),
+        "go": ("go", "func f(x int) int { if (x) { return x; } else { return 0; } }\n"),
+        "shell": ("sh", "for x in a; do\n  if [ \"$x\" ]; then\n    echo \"$x\"\n  fi\ndone\n"),
+        "yaml": ("yaml", "a: true\nb: null\nc: 1\n"),
+        "toml": ("toml", "a = true\nb = 1\nc = \"x\"\n"),
+        "ruby": ("rb", "def f(x)\n  begin\n    return x\n  rescue\n    raise\n  end\nend\n"),
+    }
+    for name, (ext, body) in samples.items():
+        broot = os.path.join(env.base, "lang-" + name)
+        bq = os.path.join(env.base, "q-" + name + "." + ext)
+        bcache = os.path.join(env.base, "idx-" + name + ".gpb")
+        write(os.path.join(broot, "sample." + ext), body)
+        write(bq, body)
+        doc, _ = env.run(["query", broot, "--query", bq, "--cache", bcache,
+                          "--cross-language", "--top", "5", "--refresh"])
+        assert doc["query"]["cross_language"] is True, name
+        assert len(doc["matches"]) == 1, (name, doc["matches"])
+        m = doc["matches"][0]
+        assert m["path"] == "sample." + ext and m["kind"] == "exact", (name, m)
+        assert m["token_shape"] == 1.0 and m["role_shape"] == 1.0, (name, m)
+        assert "cross-language structural similarity, not semantic equivalence" in m["explanation"], (name, m)
+
+    # Invalid combinations are rejected as structured usage errors.
+    for extra in (["--cross-language", "--mode", "semantic"],
+                  ["--cross-language", "--mode", "pattern"]):
+        err, rc = env.run(["query", env.root, "--query", qflow, "--cache",
+                           env.cache] + extra, expect_ok=False)
+        assert rc == 2 and err["error"]["code"] == "usage", (extra, err)
+    err, rc = env.run(["index", env.root, "--cache", env.cache,
+                       "--cross-language"], expect_ok=False)
+    assert rc == 2 and err["error"]["code"] == "usage", err
+    err, rc = env.run(["patch", env.root, "--diff", qflow,
+                       "--cross-language"], expect_ok=False)
+    assert rc == 2 and err["error"]["code"] == "usage", err
+
+    plugin = open(os.path.join(HERE, "..", "opencode-plugin", "index.ts"),
+                  encoding="utf-8").read()
+    for needle in (
+        "token_shape?: number", "role_shape?: number", "cross_language?: boolean",
+        "cross_language: {", 'args.push("--cross-language")',
+        "explain, diff, and per_file are only valid in structural mode. cross_language is structural-only too.",
+        "cross-language structural similarity, not semantic equivalence",
+        "not-semantic-equivalence caveat",
+    ):
+        assert needle in plugin, f"plugin missing {needle}"
+    return "cross-language role shapes, both similarity fields, 12-language conformance, gating, and plugin contract"
+
+
 TESTS = [
     test_empty_dir,
     test_no_match,
@@ -2358,6 +2506,7 @@ TESTS = [
     test_drift_explain_diff_blocks_and_ansi,
     test_drift_blocks_python_ruby_shell_and_gap,
     test_multimatch_per_file_options_and_plugin_contract,
+    test_cross_language_role_shapes_and_conformance,
 ]
 
 

@@ -1,8 +1,8 @@
 # gprobe
 
-**Query-by-example structural clone search, relational shape patterns, a deterministic lexical-semantic mode, fix-sibling patch search, and explainable drift diff, built in Goose and embedded as a typed OpenCode tool.**
+**Query-by-example structural clone search, relational shape patterns, a deterministic lexical-semantic mode, fix-sibling patch search, explainable drift diff, and cross-language role shapes, built in Goose and embedded as a typed OpenCode tool.**
 
-`gprobe` takes a code block and finds files with the same **token structure** — exact copies, renamed copies, and close partial clones — ranked by shape and literal similarity. It also has `--mode pattern`, a language-agnostic relational token-shape pattern mode with metavariable captures and scope-aware gaps (for questions like “find recursive functions that call themselves”), `--mode semantic`, a deterministic lexical-term cosine similarity search over canonical identifier/keyword terms (**not** neural embeddings), and `gprobe patch`, which infers the pre-fix shape and fix delta from a unified diff or before/after files to find unfixed structural siblings for review. Structural queries can opt into explainable token drift over grammar-free block context (`--explain`, bare `--diff`), multiple non-overlapping matches per file (`--per-file N`), and human-readable ANSI output (`--format ansi` / `--ansi`). It has a persistent versioned fingerprint index with incremental per-file metadata reuse, a language-aware heuristic lexer, and exposes results through the first-class OpenCode tool `gprobe_search`. Pattern, semantic, and patch modes keep a live-scan correctness contract, with a v1.4 advisory per-file bloom sidecar that lets unchanged files proven non-matching be skipped without losing live-edit detection.
+`gprobe` takes a code block and finds files with the same **token structure** — exact copies, renamed copies, and close partial clones — ranked by shape and literal similarity. It also has `--mode pattern`, a language-agnostic relational token-shape pattern mode with metavariable captures and scope-aware gaps (for questions like “find recursive functions that call themselves”), `--mode semantic`, a deterministic lexical-term cosine similarity search over canonical identifier/keyword terms (**not** neural embeddings), and `gprobe patch`, which infers the pre-fix shape and fix delta from a unified diff or before/after files to find unfixed structural siblings for review. Structural queries can opt into explainable token drift over grammar-free block context (`--explain`, bare `--diff`), multiple non-overlapping matches per file (`--per-file N`), human-readable ANSI output (`--format ansi` / `--ansi`), and `--cross-language` role normalization (reporting both `token_shape` and `role_shape` with an explicit *not semantic equivalence* caveat). It has a persistent versioned fingerprint index with incremental per-file metadata reuse, a language-aware heuristic lexer, and exposes results through the first-class OpenCode tool `gprobe_search`. Pattern, semantic, and patch modes keep a live-scan correctness contract, with a v1.4 advisory per-file bloom sidecar that lets unchanged files proven non-matching be skipped without losing live-edit detection.
 
 Example output from a small temporary demo tree with relative paths (current build, `elapsed_ms` varies per run; see [CLI usage](#cli-usage) for the full schema):
 
@@ -25,6 +25,7 @@ $ gprobe query tree --query query.ts --cache index.gpb --top 3
 - [CLI usage](#cli-usage)
 - [Pattern mode](#relational-shape-pattern-mode)
 - [Explainable drift and multi-match](#explainable-drift-blocks-and-multi-match-v16)
+- [Cross-language role shapes](#cross-language-role-shapes-v17)
 - [Patch mode](#fix-sibling-patch-mode-gprobe-patch)
 - [Semantic mode](#semantic-mode)
 - [Incremental index updates](#incremental-index-updates)
@@ -86,6 +87,7 @@ See [Prior art and scope](#prior-art-and-scope) for an honest discussion of what
 - **Three structural match classes** — `exact`, `renamed`, and `partial`; pattern mode returns `kind: "pattern"`; semantic mode returns `kind: "semantic"`; patch mode returns `kind: "patch_sibling"`.
 - **Fix-sibling patch search (`gprobe patch`)** — accepts a unified diff (`--diff <file>`) or before/after files (`--before <file> --after <file>`), parses/tokenizes the pre-fix and post-fix spans directly without invoking git, requires 4–1000 tokens on each side, and live-scans indexed files for unfixed structural siblings. It excludes the diff target path and already-fixed copies (post-fix raw tokens for same-shape changes, post-fix changed shape near the match for structural changes), uses the advisory bloom prefilter when the changed pre-fix span contains stable keyword/punctuation anchors, ranks matches by `0.70 * shape_coverage + 0.30 * raw_agreement`, and includes a review-only disclaimer. It is a review assistant, not a dataflow/taint analyzer, security oracle, or auto-patcher; see [Fix-sibling patch mode](#fix-sibling-patch-mode-gprobe-patch).
 - **Explainable drift, block context, and multi-match (v1.6)** — structural queries can add `--explain` to include a deterministic token-drift classification (`rename`, `literal`, `insert`, `delete`, `gap`, `move`), grammar-free enclosing block context (`brace`, `indent`, `keyword`, or `none`), and a human-readable `explanation`; bare `--diff` adds unified-style token diff lines. `--per-file N` (1–100) returns multiple non-overlapping occurrences per file, and `--format ansi`/`--ansi` renders a colored terminal report. All of these are gated so the default structural JSON schema is unchanged. See [Explainable drift and multi-match](#explainable-drift-blocks-and-multi-match-v16).
+- **Cross-language role shapes (v1.7)** — structural queries can add `--cross-language` to normalize a small audited vocabulary of declaration/control-flow/keyword and literal tokens to structural roles (`FUNC_DECL`, `TYPE_DECL`, `LOOP`, `BRANCH`, `RETURN`, `TRY`, `THROW`, `ASSIGN`, `CALL`, `LITERAL_BOOL`, `LITERAL_NULL`), so `function`/`fn`/`func` and `true`/`True` can align across languages while raw tokens are retained for exact matching. Both `token_shape` and `role_shape` are reported and every match carries an explicit `cross-language structural similarity, not semantic equivalence` explanation. It is a lexical heuristic, scans every indexed file live, and keeps `GPIDX003` unchanged. See [Cross-language role shapes](#cross-language-role-shapes-v17).
 - **Language-aware heuristic lexer** — extension and interpreter-basename shebang detection select comment/string rules for Python, C, C++, Java, TypeScript, JavaScript, Rust, Go, shell, YAML, TOML, Ruby, and an unknown-language fallback. It is still a tokenizer, not a grammar-aware parser.
 - **Persistent fingerprint index (v3)** — `GPIDX003`, storing per-file metadata (size, mtime and ctime in ns, language, token count, fingerprint range) and per-file fingerprints so unchanged files can be reused without re-tokenization. Same-size + same-mtime in-place edits are detected through ctime changes.
 - **Advisory bloom prefilter for live scans (v1.4)** — pattern and semantic queries may use a best-effort sidecar at `cache + ".bloom"` (`GPBLM005`) holding per-file raw-token and canonical-term 4096-bit blooms, metadata, and a checksum. A file is skipped only when its sidecar metadata matches the index, the bloom proves the query cannot match, and a live `lstat` confirms the same size/mtime/ctime; bloom candidates, metadata changes, and missing/corrupt/old sidecars fall back to reading and tokenizing the live file. `stats.scanned` now counts files actually re-read/tokenized after this preflight (an intentional v1.4 change from counting all indexed files).
@@ -97,7 +99,7 @@ See [Prior art and scope](#prior-art-and-scope) for an honest discussion of what
 - **Structured JSON** with stable schema tags (`gprobe.result.v1`, `gprobe.index.v1`) and structured error codes. Additive `mode: "patch"` results include a `disclaimer`, changed-span metadata, and `shape`/`raw` scores.
 - **Cache validation** — directory manifest (mtime + ctime) + validated per-file metadata and acyclic posting chains; `--trust` skips directory validation for the fastest snapshot query but still rejects structurally corrupt caches.
 - **No external search process** — the hot path never invokes `rg`, `fd`, `grep`, or `find`. Only a small POSIX adapter for directory traversal/stat is written in C.
-- **OpenCode V2 plugin** — registers the typed tool `gprobe_search` in the `gprobe` namespace with mode, incremental, full/refresh, snippet, score, explain/diff/per-file/format, and patch (`diff_path` or `before_path`+`after_path`) options.
+- **OpenCode V2 plugin** — registers the typed tool `gprobe_search` in the `gprobe` namespace with mode, incremental, full/refresh, snippet, score, explain/diff/per-file/format, cross-language role shapes, and patch (`diff_path` or `before_path`+`after_path`) options.
 
 ---
 
@@ -379,6 +381,36 @@ Gated schema additions (only present when requested):
 
 ---
 
+### Cross-language role shapes (v1.7)
+
+`--cross-language` (plugin `cross_language: true`) is an opt-in structural query mode for locating code with similar structure across languages when keywords/literals differ. It is **lexical role normalization, not translation and not semantic equivalence**: it never parses syntax trees, infers types, or checks behavior.
+
+- **Normalization** — after the normal language-aware tokenizer, every token keeps its original shape for `token_shape`/exact checks, and a parallel role code is built for matching:
+  - literals: number → `LITERAL_NUM`, string → `LITERAL_STR`, boolean keywords → `LITERAL_BOOL`, null-like keywords → `LITERAL_NULL`;
+  - core keywords: `function`/`def`/`fn`/`func`/`lambda` → `FUNC_DECL`; `class`/`struct`/`enum`/`interface`/`type` → `TYPE_DECL`; `for`/`while`/`loop`/`do` → `LOOP`; `if`/`else`/`elif`/`switch`/`case`/`default`/`match` → `BRANCH`; `return`/`yield` → `RETURN`; `try`/`catch` → `TRY`; `throw` → `THROW`; `true`/`false`/`True`/`False` → `LITERAL_BOOL`; `None`/`null`/`nil` → `LITERAL_NULL`;
+  - language-gated keywords: Python `except`/`raise`; Python/JS/TS/Java `finally`; Ruby `begin`/`rescue`/`ensure`/`elsif`/`unless`/`when`/`until`/`raise`; shell `until`; C/C++ `NULL` (all mapped to the matching role above);
+  - `=` → `ASSIGN`; an identifier immediately followed by `(` → `CALL` unless the previous token is a declaration/type keyword (heuristic); other identifiers → `ID`; all other tokens keep their original shape code.
+- **Matching and scoring** — candidates are every indexed file because `GPIDX003` stores only token-shape fingerprints; each candidate is read, tokenized, and role-built live (`stats.candidates == stats.verified == stats.files`). KMP/DP runs operate on role sequences, preserving the same full/partial/adaptive-floor rules. `role_shape = matched_role_tokens / query_tokens` (also exposed as `shape` and used for `--min-shape`/`kind` gating). `token_shape` is the fraction of query length where the aligned original normalized shape codes agree (so inserted/deleted tokens count against it); `exact` is raw-token agreement over the aligned run. `score = 0.70 * role_shape + 0.30 * exact`; `kind` remains based on original raw equality (`exact` only when all aligned raw tokens match). Every match always includes `explanation` beginning with `cross-language structural similarity, not semantic equivalence`, and `--explain`/`--diff`/`--per-file`/ANSI remain available (drift itself still describes token-level changes).
+- **Gating** — `--cross-language` is valid only for structural `query`; combining it with `index`, `patch`, `semantic`, or `pattern` returns a structured `usage` error. Non-cross structural/semantic/pattern/patch JSON schemas are unchanged.
+
+Captured example (temporary demo tree with relative paths; `elapsed_ms`/byte counts vary). `query.js` has `function flow() ...`, `src/rust.rs` has `fn flow() ...`, and `src/go.go` has `func flow() ...`:
+
+```sh
+$ gprobe query tree --query query.js --cache index.gpb --cross-language --min-shape 0.9 --top 10
+{"schema":"gprobe.result.v1","ok":true,"mode":"structural","query":{"path":"query.js","mode":"structural","language":"javascript","tokens":19,"fingerprints":2,"min_shape":0.9,"cross_language":true},"matches":[{"path":"src/rust.rs","mode":"structural","kind":"renamed","language":"rust","score":0.9842,"shape":0.9474,"exact":0.9474,"token_shape":0.9474,"role_shape":1.0,"line":1,"matched_tokens":19,"query_tokens":19,"explanation":"cross-language structural similarity, not semantic equivalence; role_shape=1.0000, token_shape=0.9474, exact=0.9474"},{"path":"src/go.go","mode":"structural","kind":"renamed","language":"go","score":0.9842,"shape":0.9474,"exact":0.9474,"token_shape":0.9474,"role_shape":1.0,"line":1,"matched_tokens":19,"query_tokens":19,"explanation":"cross-language structural similarity, not semantic equivalence; role_shape=1.0000, token_shape=0.9474, exact=0.9474"}],"stats":{"root":"tree","mode":"structural","index":"rebuilt","index_bytes":597,"files":4,"dirs":2,"reused_files":0,"updated_files":0,"added_files":4,"removed_files":0,"renamed_files":0,"candidates":4,"verified":4,"total_matches":2,"returned":2,"elapsed_ms":47.362462}}
+```
+
+Python literals `a = True; b = None; c = False` align with JS `a = true; b = null; c = false;` (role shape `1.0`, token shape `0.7273`), and `--explain --diff` composes with cross-language matching. ANSI output adds `cross_language=role_shape(not semantic equivalence)` and both similarity fields.
+
+Gated schema additions for cross-language structural queries:
+
+| Path | Fields |
+| --- | --- |
+| `query` | `cross_language: true` |
+| match | `token_shape: number`, `role_shape: number`, and always `explanation: string` starting with `cross-language structural similarity, not semantic equivalence` (drift appendices when `--explain`/`--diff` is set) |
+
+---
+
 ### Fix-sibling patch mode (`gprobe patch`)
 
 `gprobe patch` is a flanking-edit **review assistant**: given a unified diff or a before/after pair, it infers the pre-fix token shape and changed span, then finds indexed files that still look like the pre-fix code rather than the fixed code. It does **not** run git or any external search process, does **not** perform dataflow/taint analysis, and does **not** prove that a sibling is vulnerable or patch files.
@@ -463,7 +495,7 @@ goose build gprobe.goose
 Current version output:
 
 ```text
-gprobe 1.6 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, fix-sibling patch search, explainable drift diff, advisory bloom prefilter)
+gprobe 1.7 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, fix-sibling patch search, explainable drift diff, cross-language role shapes, advisory bloom prefilter)
 ```
 
 `goose build` reads `gprobe.build`:
@@ -518,6 +550,7 @@ gprobe query <root> --query <file> [--cache <file>] [--top N]
                     [--min-shape 0.65] [--min-score 0.15]
                     [--mode structural|pattern|semantic]
                     [--explain] [--diff] [--per-file N]
+                    [--cross-language]
                     [--ansi] [--format json|ansi]
                     [--refresh] [--full] [--incremental] [--trust]
 gprobe patch <root> (--diff <file> | --before <file> --after <file>)
@@ -537,6 +570,7 @@ There is no `--help` flag; `gprobe` with no arguments or `gprobe help` returns a
 | `--diff` | off (query); required `<file>` for `patch` unless `--before`/`--after` | Structural query mode: bare `--diff` flag adds unified-style token diff lines to `drift` (implies `--explain`; no value allowed, so `--diff <file>` in query mode is a `usage` error). Patch mode: `--diff <file>` names a unified diff file (≤ 4 MiB) for fix-sibling search; the changed hunk with the most `+`/`-` lines is used and the `+++` target path is excluded. Cannot be combined with `--before`/`--after`. |
 | `--explain` | off | Structural query only: add per-match `explanation` and deterministic `drift` (`block`, `summary`, `changes`, `truncated`). |
 | `--per-file N` | `1` | Structural query only: maximum non-overlapping occurrences returned per file (1–100), selected best-ranked first before the global `--top` cap. |
+| `--cross-language` | off | Structural query only: normalize audited keyword/literal/`=`/identifier-call tokens to structural roles before matching, report `token_shape` and `role_shape`, use role coverage as shape/`--min-shape`, and verify every indexed file live. Always adds the not-semantic-equivalence explanation. |
 | `--ansi` | off | Structural query only: render the colored ANSI report instead of JSON. Does not by itself enable drift; combine with `--explain`/`--diff`. |
 | `--format json\|ansi` | `json` | Structural query only: output format; `json` keeps `gprobe.result.v1`, `ansi` is equivalent to `--ansi`. Any other value returns `usage`. |
 | `--before <file>` | required with `--after` for `patch` | Pre-fix code file/snippet (≤ 4 MiB, 4–1000 tokens). Inferred as the query shape. Cannot be combined with `--diff`. |
@@ -555,7 +589,7 @@ Notes on flag scope/precedence:
 - `--refresh`/`--full` win over `--incremental` when both are passed (no conflict error).
 - `--incremental` and `--trust` together return a `usage` error with exit code 2.
 - The CLI parses the common option set for all subcommands; query-only options such as `--mode`, `--min-score`, `--min-shape`, `--query`, and `--trust` are parsed but have no effect on `index`. `index` with `--incremental` behaves like plain `index`. Patch inputs `--diff <file>`/`--before`/`--after` are only valid with `patch`; `--query` is rejected with `patch`; `--diff` and `--before`/`--after` cannot be combined. `--mode` is ignored by `patch`.
-- Explain/drift options (`--explain`, bare query `--diff`, `--per-file`, `--format`, `--ansi`) are valid only for structural `query` mode; using them with `index`, `patch`, `semantic`, or `pattern` returns `usage` even if `--per-file 1` restates the default.
+- Explain/drift and cross-language options (`--explain`, bare query `--diff`, `--per-file`, `--format`, `--ansi`, `--cross-language`) are valid only for structural `query` mode; using them with `index`, `patch`, `semantic`, or `pattern` returns `usage` even if `--per-file 1` restates the default.
 - Value-taking options (`--query`, `--cache`, `--top`, `--min-shape`, `--min-score`, `--mode`, patch `--diff`, `--before`, `--after`, `--format`, `--per-file`) reject a missing value with a structured `usage` error (exit 2); unknown options also return `usage`. In structural query mode, bare `--diff` is a boolean flag and a following non-option value (e.g. `--diff query.js`) returns `usage`.
 - `--cache` is not exposed by the OpenCode plugin; plugin calls use the binary's default cache path (including `$GPROBE_CACHE_DIR` if set in the plugin's environment).
 
@@ -657,13 +691,14 @@ Top-level fields:
 | `explain` | structural | Present as `true` when `--explain` or `--diff` was requested |
 | `diff` | structural | Present as `true` when bare query `--diff` was requested |
 | `per_file` | structural | Present with the requested N when `--per-file N` was passed |
+| `cross_language` | structural | Present as `true` when `--cross-language` was requested |
 | `pattern_tokens` | pattern | Non-wildcard pattern token count |
 | `wildcards` | pattern | Effective wildcard gaps between segments |
 | `variables` | pattern | Distinct `$name` metavariables |
 | `terms` | semantic | Number of distinct canonical query terms |
 | `min_score` | semantic | Effective semantic threshold |
 
-Structural match fields: `path` (relative, `/` separators, no leading `./`), `mode` (`"structural"`), `kind` (`"exact"` | `"renamed"` | `"partial"`), `language` (indexed file language), `score`, `shape`, `exact`, `line` (1-based line of first matched candidate raw token), `matched_tokens` (run length), `query_tokens`. When `--explain`/`--diff` is requested, structural matches also include `explanation` and `drift` (`block`, `summary`, `changes`, `truncated`; plus `diff` with `--diff`) as described in [Explainable drift and multi-match](#explainable-drift-blocks-and-multi-match-v16).
+Structural match fields: `path` (relative, `/` separators, no leading `./`), `mode` (`"structural"`), `kind` (`"exact"` | `"renamed"` | `"partial"`), `language` (indexed file language), `score`, `shape`, `exact`, `line` (1-based line of first matched candidate raw token), `matched_tokens` (run length), `query_tokens`. When `--explain`/`--diff` is requested, structural matches also include `explanation` and `drift` (`block`, `summary`, `changes`, `truncated`; plus `diff` with `--diff`) as described in [Explainable drift and multi-match](#explainable-drift-blocks-and-multi-match-v16). With `--cross-language`, structural matches additionally include `token_shape` and `role_shape` and always include an `explanation` containing `cross-language structural similarity, not semantic equivalence`; `shape` is the role coverage used for thresholding, `score = 0.70 * role_shape + 0.30 * exact`, and the explanation appends drift details when `--explain`/`--diff` is also set.
 
 Pattern match fields: `path`, `mode` (`"pattern"`), `kind` (`"pattern"`), `language` (indexed file language), `score` (compactness `pattern_tokens / matched_tokens`), `line` (1-based line of first matched token), `matched_tokens` (span including gap tokens), `pattern_tokens`, `captures` (object keyed by variable name without `$`), `explanation` (`"structural token-shape pattern match"` plus optional captures).
 
@@ -831,7 +866,7 @@ goose build gprobe.goose
 python3 tests/run_tests.py
 ```
 
-The suite has **46 tests** and compares output with `tests/ref_impl.py`, an independent brute-force Python implementation of the query semantics (including language-aware lexer rules, interpreter-basename shebangs, shell `#` word rules, adaptive partial floor, deterministic semantic search with score snapping, and relational pattern compilation/matching).
+The suite has **47 tests** and compares output with `tests/ref_impl.py`, an independent brute-force Python implementation of the query semantics (including language-aware lexer rules, interpreter-basename shebangs, shell `#` word rules, adaptive partial floor, deterministic semantic search with score snapping, and relational pattern compilation/matching).
 
 Coverage includes:
 
@@ -852,6 +887,7 @@ Coverage includes:
 - advisory bloom sidecar: skips definite pattern/semantic misses while reporting reduced `stats.scanned`; respects canonical semantic synonyms; detects in-place edits under `--trust`; falls back safely on missing/corrupt/checksum-flipped/old sidecars; regenerates sidecar for unchanged caches without marking the index updated; and rekeys entries after rename
 - patch mode: diff-derived pre-fix span and schema; diff-target and already-fixed copy exclusion for same-shape raw and structural changes; literal-change no-anchor behavior; bloom preflight skips for changed-span anchors; live in-place edits under `--trust`; before/after Python mode; usage/read/invalid/empty/short/no-change/token-limit errors
 - explainable drift/block/ANSI mode: default structural schema unchanged; `--explain` and `--diff` gated fields; brace block lines; `rename`/`literal`/`insert`/`delete`/`move` classes and diff lines; `--format ansi`/`--ansi` gating; invalid option combinations; Python indentation, Ruby keyword, and shell brace/keyword block scopes; partial-edge `gap` classification; multi-match `--per-file` cap/top/overlap/line behavior and plugin drift schema/Markdown contract
+- cross-language role shapes: JS/Rust/Go `function`/`fn`/`func` alignment with `role_shape=1.0` versus distinct `token_shape`, role-shape `--min-shape` thresholding, Python `True`/`False`/`None` versus JS `true`/`false`/`null` literal roles, gated `--explain`/`--diff`/ANSI output and caveat, per-language self-match conformance for all 12 language profiles, rejection of non-structural/patch/index uses, and plugin contract checks
 - semantic mode reference agreement, renamed/cross-language concept retrieval, short semantic snippet, deterministic ordering, normalization/shared-term checks, exact `score=1.0` accepted at `--min-score 1.0`, validation/errors
 - corrupt cache recovery: 2-node posting cycles, orphan postings, duplicate keys, empty-slot key pollution, invalid token/fingerprint/size/language fields, duplicate paths, old magic, and truncation boundaries all rebuild cleanly under `--trust` without hanging
 - duplicate occurrences and first-occurrence line numbers
@@ -1010,6 +1046,7 @@ Bloom false positives only cost an extra live read; false negatives cannot occur
 - **Snapshot cache semantics** — `--trust` skips directory validation and may return stale results, but still requires a structurally valid compatible cache (including acyclic posting chains and bounded metadata) for the same root; corrupt/missing/incompatible cache triggers a full rebuild. `--incremental` conflicts with `--trust`.
 - **Skipped entries** — hidden entries, symlinks (never followed), non-regular files, unreadable directories, invalid-UTF-8 names, empty files, binary-like files (NUL in first 8192 bytes), files >1 MiB, files >12,000 tokens, and files <4 tokens are skipped. Directory depth >64, relative-directory paths >3000 bytes, or full path buffer overflow (4096-byte C buffer; checks at 3900 bytes) are skipped.
 - **Verification cost** — candidate files are re-read and re-tokenized per query; DP is quadratic in query/candidate token counts for non-exact partial candidates. Semantic mode re-tokenizes all indexed files per query.
+- **Cross-language role shapes are lexical, not semantic** — `--cross-language` maps a small audited vocabulary (`function`/`def`/`fn`/`func`/`lambda`, `class`/`struct`/`enum`/`interface`/`type`, `for`/`while`/`loop`/`do`, `if`/`else`/`elif`/`switch`/`case`/`default`/`match`, `return`/`yield`, `try`/`catch`, `throw`, `true`/`false`/`True`/`False`, `None`/`null`/`nil`, a few language-gated words such as Python `except`/`raise`, Ruby `begin`/`rescue`/`ensure`/`elsif`/`unless`/`when`/`until`, shell `until`, and C/C++ `NULL`, plus `=` and identifier-before-`(` calls) to structural roles over the existing lexer. Language-gated words only apply in their listed language; everything else keeps its original token shape. `CALL` uses a previous-token declaration heuristic and can misclassify calls/declarations; statements, scopes, types, and runtime behavior are not analyzed. `GPIDX003` stores no role fingerprints, so `--cross-language` verifies every indexed file live (candidate/verified counts equal file counts), making it slower than indexed default structural search. `kind` and raw exactness still use original tokens, and role matches are advisory structural similarity, **not** semantic equivalence or a cross-language bug/security oracle.
 - **Explainable drift and multi-match are heuristic, context-level aids** — drift aligns tokens, not statements or AST nodes, over the smallest grammar-free block enclosing the match, with query/candidate context capped at 320/480 tokens (and change entries capped at 256, setting `drift.truncated`). Block detection for Ruby/Shell keywords and Python indentation is heuristic (including Ruby's first-token `if`/`unless`/`while`/`until`/`for`/`do` and shell `if/fi`, `for|while|until/done`, `case/esac`); construct forms outside those rules may yield `none` or imperfect spans. `move` pairing requires equal-length delete/insert runs (≥2 tokens) whose shape multisets are reorderings; other reorderings appear as insert/delete. Edge query deletions are labeled `gap` only for partial matches, and aligned-but-renamed tokens are not structural moves. `--per-file N` returns at most N non-overlapping occurrences per file selected by the same score ranking; heavily overlapping shapes or duplicates below the candidate/overlap logic may be under-reported. `--explain`/`--diff` add work only for verified matches and do not change matching, ranking, or the default JSON schema.
 - **Output/format** — scores are rounded to 4 decimals in JSON; `stats.total_matches` is pre-`--top`, `returned` is post-cap. CLI `--top` accepts 1–1000 while the plugin schema caps at 100. The plugin does not expose `--cache`. ANSI output (`--ansi`/`--format ansi`) is a human-readable terminal rendering for structural queries only; `--format ansi` with `--explain` prints drift lines, while `--ansi` alone does not enable drift.
 - **Tie ordering** — matches with equal score (and dot product/semantic tie or exactness) are ordered by internal index file id, which follows directory traversal order and can change across rebuilds.
@@ -1030,7 +1067,7 @@ Clone detection and code-clone search are established research areas. In particu
 
 A non-exhaustive public search on 2026-12-22 (GitHub repository search, Sourcegraph global code search, npm, crates.io) did not find this exact package — the Goose implementation, `gprobe.result.v1` contract, and OpenCode V2 `gprobe_search` integration. That check searched the then-current `GPIDX001` magic; it was not re-run for later `GPIDX002`/`GPIDX003` revisions, the semantic mode, or the new relational pattern mode. Pattern matching with metavariables is established prior art (ast-grep, Comby); `gprobe`'s pattern mode is a token-shape/language-agnostic variant inside its heuristic-lexer structural retrieval tool, not an AST matcher. The general capability has prior art, and the name `gprobe` is used by unrelated projects.
 
-**What “unique” means here:** unique means the **exact public combination/implementation and interface** described in this repository — the Goose binary, `gprobe.result.v1` contract, validated `GPIDX003` rare-fingerprint index with incremental metadata reuse, heuristic lexer, relational token-shape pattern mode, deterministic lexical-semantic mode, fix-sibling patch search, gated explainable drift/block diff, and typed OpenCode V2 `gprobe_search` integration — was not found in the public sources checked. It does **not** mean the name, individual algorithms, clone search, pattern matching, or lexical similarity are unique or first-ever, and it is not a universal negative ("nobody ever built this"). Details are in [`docs/REPORT.md`](docs/REPORT.md#21b-public-uniqueness-check-2026-12-22).
+**What “unique” means here:** unique means the **exact public combination/implementation and interface** described in this repository — the Goose binary, `gprobe.result.v1` contract, validated `GPIDX003` rare-fingerprint index with incremental metadata reuse, heuristic lexer, relational token-shape pattern mode, deterministic lexical-semantic mode, fix-sibling patch search, gated explainable drift/block diff, cross-language role-shape matching, and typed OpenCode V2 `gprobe_search` integration — was not found in the public sources checked. It does **not** mean the name, individual algorithms, clone search, pattern matching, or lexical similarity are unique or first-ever, and it is not a universal negative ("nobody ever built this"). Details are in [`docs/REPORT.md`](docs/REPORT.md#21b-public-uniqueness-check-2026-12-22).
 
 ---
 
@@ -1049,7 +1086,7 @@ A non-exhaustive public search on 2026-12-22 (GitHub repository search, Sourcegr
 ├── opencode-plugin/
 │   └── index.ts              # OpenCode V2 typed `gprobe_search` tool
 ├── tests/
-│   ├── run_tests.py          # 40 correctness tests
+│   ├── run_tests.py          # 47 correctness tests
 │   └── ref_impl.py           # Independent brute-force structural + pattern + semantic reference
 ├── bench/
 │   ├── gen_fixture.py        # Synthetic 30k-file corpus generator
