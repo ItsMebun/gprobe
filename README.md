@@ -801,6 +801,26 @@ The v1.4 live-scan prefilter was measured on two public GitHub trees cloned at s
 
 Queries: pattern `isinstance ( $x , str )`; semantic `retry_request(session, timeout, verify_certificate, proxy)` preceded by a comment. Hyperfine warmup/runs: Flask 4 warmup + 15 runs, Django 2 warmup + 5 runs; medians are reported because the sandbox filesystem is noisy (individual runs varied by hundreds of milliseconds on Flask and by seconds on Django). Fresh v1.4 index/sidecar sizes were 494,704 / 219,233 bytes for Flask and 6,450,050 / 5,419,926 bytes for Django. These numbers are environment-specific (Linux aarch64 sandbox with high per-syscall overhead) and are not a general speedup guarantee. The semantic prefilter is intentionally conservative: files sharing common query terms such as `request`/`check` remain candidates and are still read/tokenized, and skipped files require one live `lstat` to detect edits. `stats.scanned` is lower than file count by design in v1.4 (see [Advisory bloom sidecar](#advisory-bloom-sidecar-v14)).
 
+Reproduce the comparison on pinned clones (requires `hyperfine` and Python 3; build the baseline from tag `v1.3.0` with Goose):
+
+```sh
+git clone https://github.com/pallets/flask /tmp/gprobe-flask
+git -C /tmp/gprobe-flask checkout 49943b5
+git clone https://github.com/django/django /tmp/gprobe-django
+git -C /tmp/gprobe-django checkout bb4be85
+
+# Build a baseline binary from the v1.3.0 tag
+git worktree add --detach /tmp/gprobe-v1.3 v1.3.0
+(cd /tmp/gprobe-v1.3 && goose build gprobe.goose)
+
+# Fresh index per repo, output parity check, and hyperfine comparison
+bash bench/real_repo_bench.sh \
+  --baseline /tmp/gprobe-v1.3/gprobe \
+  /tmp/gprobe-flask /tmp/gprobe-django
+```
+
+The script uses the committed queries `bench/real_repo_pattern.txt` and `bench/real_repo_semantic.py`, indexes each repository fresh with the candidate binary, runs both binaries against the same cache with `--trust`, compares the `matches` arrays, and writes sanitized hyperfine/query JSON plus a Markdown summary to a fresh temporary directory (printed on completion, or choose `--out DIR`). Defaults are 5 runs with 2 warmup runs (`--runs`, `--warmup`, `--top`, `--workdir`, and `--gprobe` are configurable). The table above used 15 runs/4 warmup on Flask and 5 runs/2 warmup on Django, so pass those settings per repo to approximate its run counts. Results depend on machine, filesystem and load; the script reproduces the method, not exact timings.
+
 An extended design/evaluation report is in [`docs/REPORT.md`](docs/REPORT.md).
 
 ---
@@ -916,7 +936,10 @@ A non-exhaustive public search on 2026-12-22 (GitHub repository search, Sourcegr
 │   ├── query.ts              # Exact query example
 │   ├── query_renamed.ts      # Renamed query example
 │   ├── oracle_names.txt      # Identifier oracle for literal baselines
-│   ├── run_bench.sh          # Hyperfine benchmark script
+│   ├── run_bench.sh          # Synthetic-fixture hyperfine benchmark script
+│   ├── real_repo_bench.sh    # v1.3-vs-v1.4 real-repository benchmark script
+│   ├── real_repo_pattern.txt # Pattern query for real_repo_bench.sh
+│   ├── real_repo_semantic.py # Semantic query for real_repo_bench.sh
 │   ├── summarize.py          # Median/p95 table generator
 │   └── results/              # Saved hyperfine JSON exports (pre-upgrade capture)
 └── docs/

@@ -933,6 +933,33 @@ edits. Fresh Django full rebuild took 20.7 s with v1.4 vs 22.0 s with v1.3
 comparable across versions because v1.4 intentionally counts only files
 actually re-read/tokenized after preflight.
 
+Reproduce the comparison on pinned clones with `bench/real_repo_bench.sh`, using
+the committed queries `bench/real_repo_pattern.txt` and
+`bench/real_repo_semantic.py`:
+
+```sh
+git clone https://github.com/pallets/flask /tmp/gprobe-flask
+git -C /tmp/gprobe-flask checkout 49943b5
+git clone https://github.com/django/django /tmp/gprobe-django
+git -C /tmp/gprobe-django checkout bb4be85
+
+git worktree add --detach /tmp/gprobe-v1.3 v1.3.0
+(cd /tmp/gprobe-v1.3 && goose build gprobe.goose)
+
+bash bench/real_repo_bench.sh \
+  --baseline /tmp/gprobe-v1.3/gprobe \
+  /tmp/gprobe-flask /tmp/gprobe-django
+```
+
+The script creates a fresh cache per repository with the candidate binary,
+checks `matches` parity against the baseline, runs hyperfine for both binaries
+on the same cache with `--trust --top 1`, and emits a Markdown summary plus
+hyperfine/query JSON into a new temporary output directory (or `--out DIR`).
+Defaults are 5 runs with 2 warmup runs; the Flask row above used 15 runs/4
+warmup and the Django row used 5 runs/2 warmup. Raw JSON exports from the
+original measurement are intentionally not committed because the results are
+environment-specific and noisy.
+
 ---
 
 ## 6. OpenCode integration (Phase 4)
@@ -1062,6 +1089,7 @@ desired.
 - `tests/ref_impl.py` — independent structural + pattern + semantic reference (617 lines)
 - `opencode-plugin/index.ts` — OpenCode V2 plugin (317 lines)
 - `bench/gen_fixture.py`, `query.ts`, `query_renamed.ts`, `oracle_names.txt`, `run_bench.sh`, `summarize.py`, `bench/results/res-*.json` (pre-upgrade benchmark captures)
+- `bench/real_repo_bench.sh`, `bench/real_repo_pattern.txt`, `bench/real_repo_semantic.py` (v1.4 real-repository comparison script and queries)
 - `README.md`, `LICENSE` (MIT for the original source), `THIRD_PARTY_NOTICES.md`
 - `docs/REPORT.md` — this report
 - Installed: `~/.local/bin/gprobe`, `~/.config/opencode/plugins/gprobe.ts`
