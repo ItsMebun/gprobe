@@ -1,8 +1,8 @@
 # gprobe
 
-**Query-by-example structural clone search, relational shape patterns, a deterministic lexical-semantic mode, fix-sibling patch search, explainable drift diff, and cross-language role shapes, built in Goose and embedded as a typed OpenCode tool.**
+**Query-by-example structural clone search, relational shape patterns, a deterministic lexical-semantic mode, fix-sibling patch search, explainable drift diff, cross-language role shapes, agent context/receipts, and an opt-in delta index sidecar, built in Goose and embedded as a typed OpenCode tool (plus a thin MCP stdio wrapper).**
 
-`gprobe` takes a code block and finds files with the same **token structure** — exact copies, renamed copies, and close partial clones — ranked by shape and literal similarity. It also has `--mode pattern`, a language-agnostic relational token-shape pattern mode with metavariable captures and scope-aware gaps (for questions like “find recursive functions that call themselves”), `--mode semantic`, a deterministic lexical-term cosine similarity search over canonical identifier/keyword terms (**not** neural embeddings), and `gprobe patch`, which infers the pre-fix shape and fix delta from a unified diff or before/after files to find unfixed structural siblings for review. Structural queries can opt into explainable token drift over grammar-free block context (`--explain`, bare `--diff`), multiple non-overlapping matches per file (`--per-file N`), human-readable ANSI output (`--format ansi` / `--ansi`), and `--cross-language` role normalization (reporting both `token_shape` and `role_shape` with an explicit *not semantic equivalence* caveat). It has a persistent versioned fingerprint index with incremental per-file metadata reuse, a language-aware heuristic lexer, and exposes results through the first-class OpenCode tool `gprobe_search`. Pattern, semantic, and patch modes keep a live-scan correctness contract, with a v1.4 advisory per-file bloom sidecar that lets unchanged files proven non-matching be skipped without losing live-edit detection.
+`gprobe` takes a code block and finds files with the same **token structure** — exact copies, renamed copies, and close partial clones — ranked by shape and literal similarity. It also has `--mode pattern`, a language-agnostic relational token-shape pattern mode with metavariable captures and scope-aware gaps (for questions like “find recursive functions that call themselves”), `--mode semantic`, a deterministic lexical-term cosine similarity search over canonical identifier/keyword terms (**not** neural embeddings), and `gprobe patch`, which infers the pre-fix shape and fix delta from a unified diff or before/after files to find unfixed structural siblings for review. Structural queries can opt into explainable token drift over grammar-free block context (`--explain`, bare `--diff`), multiple non-overlapping matches per file (`--per-file N`), human-readable ANSI output (`--format ansi` / `--ansi`), and `--cross-language` role normalization (reporting both `token_shape` and `role_shape` with an explicit *not semantic equivalence* caveat). It has a persistent versioned fingerprint index with incremental per-file metadata reuse and an opt-in append-only delta sidecar, a language-aware heuristic lexer covering 20 language profiles, optional match context windows (`--context 0..20`) and deterministic query/patch receipts (`--receipt`), and exposes results through the first-class OpenCode tool `gprobe_search` and a thin stdio MCP wrapper (`mcp/gprobe_mcp.py`). Pattern, semantic, and patch modes keep a live-scan correctness contract, with a v1.4 advisory per-file bloom sidecar that lets unchanged files proven non-matching be skipped without losing live-edit detection.
 
 Example output from a small temporary demo tree with relative paths (current build, `elapsed_ms` varies per run; see [CLI usage](#cli-usage) for the full schema):
 
@@ -26,10 +26,13 @@ $ gprobe query tree --query query.ts --cache index.gpb --top 3
 - [Pattern mode](#relational-shape-pattern-mode)
 - [Explainable drift and multi-match](#explainable-drift-blocks-and-multi-match-v16)
 - [Cross-language role shapes](#cross-language-role-shapes-v17)
+- [Agent context and receipts](#agent-context-and-receipts-v18)
 - [Patch mode](#fix-sibling-patch-mode-gprobe-patch)
 - [Semantic mode](#semantic-mode)
 - [Incremental index updates](#incremental-index-updates)
+- [Delta index sidecar](#delta-index-sidecar-v18)
 - [OpenCode integration](#opencode-integration)
+- [MCP stdio wrapper](#mcp-stdio-wrapper)
 - [Tests](#tests)
 - [Benchmarks](#benchmarks)
 - [Index format](#index-format)
@@ -88,10 +91,13 @@ See [Prior art and scope](#prior-art-and-scope) for an honest discussion of what
 - **Fix-sibling patch search (`gprobe patch`)** — accepts a unified diff (`--diff <file>`) or before/after files (`--before <file> --after <file>`), parses/tokenizes the pre-fix and post-fix spans directly without invoking git, requires 4–1000 tokens on each side, and live-scans indexed files for unfixed structural siblings. It excludes the diff target path and already-fixed copies (post-fix raw tokens for same-shape changes, post-fix changed shape near the match for structural changes), uses the advisory bloom prefilter when the changed pre-fix span contains stable keyword/punctuation anchors, ranks matches by `0.70 * shape_coverage + 0.30 * raw_agreement`, and includes a review-only disclaimer. It is a review assistant, not a dataflow/taint analyzer, security oracle, or auto-patcher; see [Fix-sibling patch mode](#fix-sibling-patch-mode-gprobe-patch).
 - **Explainable drift, block context, and multi-match (v1.6)** — structural queries can add `--explain` to include a deterministic token-drift classification (`rename`, `literal`, `insert`, `delete`, `gap`, `move`), grammar-free enclosing block context (`brace`, `indent`, `keyword`, or `none`), and a human-readable `explanation`; bare `--diff` adds unified-style token diff lines. `--per-file N` (1–100) returns multiple non-overlapping occurrences per file, and `--format ansi`/`--ansi` renders a colored terminal report. All of these are gated so the default structural JSON schema is unchanged. See [Explainable drift and multi-match](#explainable-drift-blocks-and-multi-match-v16).
 - **Cross-language role shapes (v1.7)** — structural queries can add `--cross-language` to normalize a small audited vocabulary of declaration/control-flow/keyword and literal tokens to structural roles (`FUNC_DECL`, `TYPE_DECL`, `LOOP`, `BRANCH`, `RETURN`, `TRY`, `THROW`, `ASSIGN`, `CALL`, `LITERAL_BOOL`, `LITERAL_NULL`), so `function`/`fn`/`func` and `true`/`True` can align across languages while raw tokens are retained for exact matching. Both `token_shape` and `role_shape` are reported and every match carries an explicit `cross-language structural similarity, not semantic equivalence` explanation. It is a lexical heuristic, scans every indexed file live, and keeps `GPIDX003` unchanged. See [Cross-language role shapes](#cross-language-role-shapes-v17).
-- **Language-aware heuristic lexer** — extension and interpreter-basename shebang detection select comment/string rules for Python, C, C++, Java, TypeScript, JavaScript, Rust, Go, shell, YAML, TOML, Ruby, and an unknown-language fallback. It is still a tokenizer, not a grammar-aware parser.
+- **Language-aware heuristic lexer (20 profiles)** — extension and interpreter-basename shebang detection select comment/string rules for Python, C, C++, Java, TypeScript, JavaScript, Rust, Go, shell, YAML, TOML, Ruby, PHP, C#, Kotlin, Swift, SQL, Lua, Dart, Scala, and an unknown-language fallback. It handles Python string prefixes/triple quotes, Rust raw strings, Java text blocks, JavaScript/TypeScript regex literals, SQL doubled-quote escapes, Lua long strings/comments, and shell heredocs. It is still a tokenizer, not a grammar-aware parser.
 - **Persistent fingerprint index (v3)** — `GPIDX003`, storing per-file metadata (size, mtime and ctime in ns, language, token count, fingerprint range) and per-file fingerprints so unchanged files can be reused without re-tokenization. Same-size + same-mtime in-place edits are detected through ctime changes.
 - **Advisory bloom prefilter for live scans (v1.4)** — pattern and semantic queries may use a best-effort sidecar at `cache + ".bloom"` (`GPBLM005`) holding per-file raw-token and canonical-term 4096-bit blooms, metadata, and a checksum. A file is skipped only when its sidecar metadata matches the index, the bloom proves the query cannot match, and a live `lstat` confirms the same size/mtime/ctime; bloom candidates, metadata changes, and missing/corrupt/old sidecars fall back to reading and tokenizing the live file. `stats.scanned` now counts files actually re-read/tokenized after this preflight (an intentional v1.4 change from counting all indexed files).
-- **Incremental updates** — `gprobe index` defaults to a metadata diff; queries detect directory changes and update incrementally, while `--incremental` forces a per-file metadata diff even without directory mtime changes. `--full`/`--refresh` force full rebuilds.
+- **Incremental updates** — `gprobe index` defaults to a metadata diff; queries detect directory changes and update incrementally, while `--incremental` forces a per-file metadata diff even without directory mtime changes. A no-op incremental run with unchanged files/directories and a valid bloom sidecar returns `mode: "unchanged"` without rewriting the index or bloom. `--full`/`--refresh` force full rebuilds.
+- **Opt-in delta index sidecar (v1.8)** — `gprobe index ... --delta` leaves the base `GPIDX003` file byte-identical and writes a bounded sidecar at `cache + ".delta"` (`GPDLT001`: base cache hash, directory overlay, up to 256 sequential upsert/delete ops, 1 MiB cap, FNV-1a 64-bit footer). Queries auto-detect and apply a valid matching sidecar; corrupt, mismatched-base, or over-limit deltas are ignored. Directory-layout changes, overflow, or sidecar write failure fall back to a canonical index rewrite and remove the stale sidecar. This is a CLI-only option (the plugin/MCP do not expose it).
+- **Agent context and receipts (v1.8)** — structural queries can add `--context 0..20` to include the matched span line range and surrounding source lines (`span`, `context` with line numbers, text truncated to ~240 bytes, and a `matched` flag), and queries/patches can add `--receipt` for a deterministic audit block (`deterministic`, ordering, index format/version/snapshot/bytes/files/dirs, prefilter strategy/candidates/verified/skipped). Both are additive and gated; receipts combine base and delta hashes when a delta is active and are rejected with ANSI output.
+- **Thin MCP stdio wrapper** — `mcp/gprobe_mcp.py` exposes `gprobe_search` over newline-delimited JSON-RPC 2.0 (`initialize`, `ping`, `tools/list`, `tools/call`) using the same input schema as the OpenCode plugin, invoking the compiled binary as a subprocess (`GPROBE_BIN` or `~/.local/bin/gprobe`) with no network access.
 - **Rare-fingerprint filtering** — only fingerprints appearing in at most 128 indexed files are kept as index keys/postings.
 - **Exact verification** — KMP full normalized containment, else longest-common-substring DP over normalized tokens; raw-token agreement contributes to score and classification.
 - **Adaptive partial threshold** — `14` tokens for normal queries (`qlen >= 14`); `ceil(0.65 * qlen)` for short queries (`qlen < 14`), at least 3 at the 4-token floor.
@@ -99,7 +105,7 @@ See [Prior art and scope](#prior-art-and-scope) for an honest discussion of what
 - **Structured JSON** with stable schema tags (`gprobe.result.v1`, `gprobe.index.v1`) and structured error codes. Additive `mode: "patch"` results include a `disclaimer`, changed-span metadata, and `shape`/`raw` scores.
 - **Cache validation** — directory manifest (mtime + ctime) + validated per-file metadata and acyclic posting chains; `--trust` skips directory validation for the fastest snapshot query but still rejects structurally corrupt caches.
 - **No external search process** — the hot path never invokes `rg`, `fd`, `grep`, or `find`. Only a small POSIX adapter for directory traversal/stat is written in C.
-- **OpenCode V2 plugin** — registers the typed tool `gprobe_search` in the `gprobe` namespace with mode, incremental, full/refresh, snippet, score, explain/diff/per-file/format, cross-language role shapes, and patch (`diff_path` or `before_path`+`after_path`) options.
+- **OpenCode V2 plugin** — registers the typed tool `gprobe_search` in the `gprobe` namespace with mode, incremental, full/refresh, snippet, score, explain/diff/per-file/format, cross-language role shapes, context/receipt, and patch (`diff_path` or `before_path`+`after_path`) options.
 
 ---
 
@@ -200,25 +206,33 @@ Language is detected from the file extension (case-insensitive); only when the e
 
 | Language (`language` field) | Extensions | Comment style | String notes |
 | --- | --- | --- | --- |
-| `python` | `.py`, `.pyw`, `.pyi` | `#` line comments | Triple-quoted `'''...'''` / `"""..."""` is one `STR` token; other quotes with backslash escapes |
+| `python` | `.py`, `.pyw`, `.pyi` | `#` line comments | Triple-quoted `'''...'''` / `"""..."""` is one `STR` token; one- or two-letter string prefixes (`f`, `r`, `b`, `u`, and combinations such as `rb`/`br`/`fr`/`rf`) are consumed with the quoted string |
 | `c` | `.c`, `.h` | `//`, `/* */` | `"` / `'` with backslash escapes; `#include`/`#define` are tokenized, not comments |
 | `cpp` | `.cc`, `.cpp`, `.cxx`, `.hpp`, `.hh`, `.hxx` | `//`, `/* */` | same as C |
-| `java` | `.java` | `//`, `/* */` | same as C |
-| `typescript` | `.ts`, `.tsx`, `.mts`, `.cts` | `//`, `/* */` | template literals are scanned as one `STR` token; interpolation is not split |
+| `java` | `.java` | `//`, `/* */` | same as C; `""" ... """` text blocks are scanned as one `STR` token |
+| `typescript` | `.ts`, `.tsx`, `.mts`, `.cts` | `//`, `/* */` | template literals are scanned as one `STR` token; regex literals are recognized after expression-allowing tokens |
 | `javascript` | `.js`, `.jsx`, `.mjs`, `.cjs` | `//`, `/* */` | same as TypeScript |
-| `rust` | `.rs` | `//`, `/* */` | same generic quoted strings; no raw-string grammar |
+| `rust` | `.rs` | `//`, `/* */` | raw strings `r"..."`, `r#"..."#`, `br#"..."#` scan to the matching hash-terminated quote; other quotes use backslash escapes |
 | `go` | `.go` | `//`, `/* */` | backtick raw strings consume to the next backtick with **no** backslash escapes |
-| `shell` | `.sh`, `.bash`, `.zsh`, `.ksh`, `.fish` | `#` line comments | single-quoted strings have **no** backslash escapes; other quotes do |
+| `shell` | `.sh`, `.bash`, `.zsh`, `.ksh`, `.fish` | `#` line comments | single-quoted strings have **no** backslash escapes; `<<EOF` / `<<-EOF` heredocs (including quoted delimiters) consume through the closing delimiter line as one `STR` token |
 | `yaml` | `.yaml`, `.yml` | `#` line comments | generic quotes |
 | `toml` | `.toml` | `#` line comments | generic quotes |
 | `ruby` | `.rb`, `.rake`, `.gemspec` | `#` line comments | generic quotes |
+| `php` | `.php`, `.phtml` | `//`, `#`, `/* */` | generic quoted strings (backslash escapes) |
+| `csharp` | `.cs`, `.csx` | `//`, `/* */` | generic quotes (no verbatim/interpolated-string grammar) |
+| `kotlin` | `.kt`, `.kts` | `//`, `/* */` | generic quotes (triple-quoted raw strings are not special-cased) |
+| `swift` | `.swift` | `//`, `/* */` | generic quotes (no multiline/raw-string grammar) |
+| `sql` | `.sql` | `--` line comments, `/* */` | `'`/`"` quoted tokens escape a quote by doubling it (`'O''Brien'`) |
+| `lua` | `.lua` | `--` line comments, `--[[ ... ]]` block comments | `[[ ... ]]` long strings are one `STR` token; other quotes use backslash escapes |
+| `dart` | `.dart` | `//`, `/* */` | generic quotes |
+| `scala` | `.scala`, `.sc` | `//`, `/* */` | generic quotes |
 | `unknown` | anything else | both `#` and `//`/`/* */` | all three quote characters with backslash escapes |
 
 Shell `#` comment rule: a `#` starts a comment only at the start of input or when preceded by whitespace or a shell operator (`;`, `|`, `&`, `(`, `)`, `<`, `>`). Thus `${#items[@]}` and `foo#bar` are tokenized, not treated as comments. Python/YAML/TOML/Ruby/unknown shell `#` handling is unchanged.
 
-Shebang rule: if the extension is unknown, the first line starting `#!` (up to 256 bytes) is split into whitespace-separated tokens. The interpreter token's basename is checked: `python*`/`pypy*` → Python; exact shell names `sh`, `bash`, `zsh`, `dash`, `ksh`, `ash`, `fish` → shell; `ruby*` → Ruby; exact `node`/`nodejs`/`deno`/`bun` → JavaScript. If the interpreter is `env`, options (including `-S` with its following token) are skipped and the next non-option token is used. This is token/basename matching, not substring matching, so names such as `swashbuckler` or `pwsh` remain `unknown`. In the plugin, an inline `snippet` is written to a temporary `query.txt`, so it is detected as `unknown` unless it begins with a recognized shebang.
+Shebang rule: if the extension is unknown, the first line starting `#!` (up to 256 bytes) is split into whitespace-separated tokens. The interpreter token's basename is checked: `python*`/`pypy*` → Python; exact shell names `sh`, `bash`, `zsh`, `dash`, `ksh`, `ash`, `fish` → shell; `ruby*` → Ruby; `php*` → PHP; `lua*` → Lua; exact `node`/`nodejs`/`deno`/`bun` → JavaScript. If the interpreter is `env`, options (including `-S` with its following token) are skipped and the next non-option token is used. This is token/basename matching, not substring matching, so names such as `swashbuckler` or `pwsh` remain `unknown`. In the plugin, an inline `snippet` is written to a temporary `query.txt`, so it is detected as `unknown` unless it begins with a recognized shebang.
 
-This is a **heuristic lexer**, not a parser: no AST, grammar, regex-literal handling, JS template interpolation, Python string prefixes, or language-specific raw-string syntax beyond the cases above.
+This is a **heuristic lexer**, not a parser: no AST or grammar. Regex literal recognition is a previous-token heuristic (division vs. regex can be misclassified), Rust raw strings require the `r`/`br` prefix form without leading whitespace handling beyond normal token boundaries, Lua long-bracket levels (`[=[ ... ]=]`) and PHP/C#/Kotlin/Swift raw or interpolated string forms are not parsed, and shell heredocs only recognize the simple `<<`/`<<-` delimiter form (here-strings `<<<` are not heredocs). Template interpolation is never split.
 
 ### Token-shape normalization
 
@@ -411,6 +425,20 @@ Gated schema additions for cross-language structural queries:
 
 ---
 
+### Agent context and receipts (v1.8)
+
+Two additive, gated options make results easier for agents to act on and audit:
+
+- **`--context N`** (`0..20`, structural query only; plugin/MCP `context`) — adds `context_lines` to `query`, and per match adds:
+  - `span: {start_line, end_line}` — the matched token span's 1-based line range.
+  - `context: {start_line, end_line, lines: [{line, text, matched}]}` — source lines from `max(1, start_line - N)` through `end_line + N`; each line is marked `matched` when it lies inside the span. Line text is stripped of trailing `\r`, capped at about 240 bytes, and non-UTF-8 bytes are replaced for JSON output. `N=0` returns only matched lines. Context is read from the live candidate file used for verification, not stored in the index.
+- **`--receipt`** (query or patch; plugin/MCP `receipt`) — adds a top-level `receipt` object:
+  - `deterministic: true` and an `ordering` string matching the mode's sort order.
+  - `index: {format, version, snapshot, bytes, files, dirs}`; `snapshot` is `fnv64:<hex>` of the canonical index bytes, combined with the applied delta hash when a delta sidecar is active.
+  - `prefilter: {strategy, candidates, verified, skipped}` describing the candidate stage for that mode (`fingerprint_postings`, `full_scan_short_or_common`, `token_floor_bloom_raw_anchors`, `full_live_scan`, etc.). `skipped` means files not verified/tokenized after prefilter or exclusion; it is not a correctness claim by itself.
+- Both options require JSON output: combining either with `--format ansi`/`--ansi` returns `usage`. `--context` is rejected outside structural `query` mode; `--receipt` is rejected with `index` and accepted with all query modes and `patch`.
+- Default JSON key sets are unchanged when these options are absent.
+
 ### Fix-sibling patch mode (`gprobe patch`)
 
 `gprobe patch` is a flanking-edit **review assistant**: given a unified diff or a before/after pair, it infers the pre-fix token shape and changed span, then finds indexed files that still look like the pre-fix code rather than the fixed code. It does **not** run git or any external search process, does **not** perform dataflow/taint analysis, and does **not** prove that a sibling is vulnerable or patch files.
@@ -495,7 +523,7 @@ goose build gprobe.goose
 Current version output:
 
 ```text
-gprobe 1.7 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, fix-sibling patch search, explainable drift diff, cross-language role shapes, advisory bloom prefilter)
+gprobe 1.8 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, fix-sibling patch search, explainable drift diff, cross-language role shapes, agent context and receipts, delta index sidecar, MCP stdio, advisory bloom prefilter)
 ```
 
 `goose build` reads `gprobe.build`:
@@ -545,17 +573,19 @@ install -m 644 ./opencode-plugin/index.ts ~/.config/opencode/plugins/gprobe.ts
 ## CLI usage
 
 ```text
-gprobe index <root> [--cache <file>] [--incremental] [--full] [--refresh]
+gprobe index <root> [--cache <file>] [--incremental] [--delta]
+                    [--full] [--refresh]
 gprobe query <root> --query <file> [--cache <file>] [--top N]
                     [--min-shape 0.65] [--min-score 0.15]
                     [--mode structural|pattern|semantic]
                     [--explain] [--diff] [--per-file N]
-                    [--cross-language]
+                    [--cross-language] [--context 0..20] [--receipt]
                     [--ansi] [--format json|ansi]
                     [--refresh] [--full] [--incremental] [--trust]
 gprobe patch <root> (--diff <file> | --before <file> --after <file>)
                     [--cache <file>] [--top N]
                     [--min-shape 0.65] [--min-score 0.15]
+                    [--receipt]
                     [--refresh] [--full] [--incremental] [--trust]
 gprobe version
 ```
@@ -571,6 +601,9 @@ There is no `--help` flag; `gprobe` with no arguments or `gprobe help` returns a
 | `--explain` | off | Structural query only: add per-match `explanation` and deterministic `drift` (`block`, `summary`, `changes`, `truncated`). |
 | `--per-file N` | `1` | Structural query only: maximum non-overlapping occurrences returned per file (1–100), selected best-ranked first before the global `--top` cap. |
 | `--cross-language` | off | Structural query only: normalize audited keyword/literal/`=`/identifier-call tokens to structural roles before matching, report `token_shape` and `role_shape`, use role coverage as shape/`--min-shape`, and verify every indexed file live. Always adds the not-semantic-equivalence explanation. |
+| `--context N` | off | Structural query only: add matched `span` and `context` window of `N` lines (`0..20`) around the match per file match. Requires JSON output; rejected with ANSI or non-structural modes. |
+| `--receipt` | off | Query and patch: add deterministic top-level `receipt` (`deterministic`, `ordering`, `index` format/version/snapshot/bytes/files/dirs, `prefilter` strategy/candidates/verified/skipped). Requires JSON output; rejected with `index`. |
+| `--delta` | off | `index` only: when an existing compatible base cache exists, write changed records to `cache + ".delta"` (`GPDLT001`) and leave the base `GPIDX003` bytes untouched; falls back to a canonical rewrite on layout change/overflow/write failure. Conflicts with `--full`/`--refresh`; rejected for `query`/`patch`. |
 | `--ansi` | off | Structural query only: render the colored ANSI report instead of JSON. Does not by itself enable drift; combine with `--explain`/`--diff`. |
 | `--format json\|ansi` | `json` | Structural query only: output format; `json` keeps `gprobe.result.v1`, `ansi` is equivalent to `--ansi`. Any other value returns `usage`. |
 | `--before <file>` | required with `--after` for `patch` | Pre-fix code file/snippet (≤ 4 MiB, 4–1000 tokens). Inferred as the query shape. Cannot be combined with `--diff`. |
@@ -589,74 +622,103 @@ Notes on flag scope/precedence:
 - `--refresh`/`--full` win over `--incremental` when both are passed (no conflict error).
 - `--incremental` and `--trust` together return a `usage` error with exit code 2.
 - The CLI parses the common option set for all subcommands; query-only options such as `--mode`, `--min-score`, `--min-shape`, `--query`, and `--trust` are parsed but have no effect on `index`. `index` with `--incremental` behaves like plain `index`. Patch inputs `--diff <file>`/`--before`/`--after` are only valid with `patch`; `--query` is rejected with `patch`; `--diff` and `--before`/`--after` cannot be combined. `--mode` is ignored by `patch`.
-- Explain/drift and cross-language options (`--explain`, bare query `--diff`, `--per-file`, `--format`, `--ansi`, `--cross-language`) are valid only for structural `query` mode; using them with `index`, `patch`, `semantic`, or `pattern` returns `usage` even if `--per-file 1` restates the default.
-- Value-taking options (`--query`, `--cache`, `--top`, `--min-shape`, `--min-score`, `--mode`, patch `--diff`, `--before`, `--after`, `--format`, `--per-file`) reject a missing value with a structured `usage` error (exit 2); unknown options also return `usage`. In structural query mode, bare `--diff` is a boolean flag and a following non-option value (e.g. `--diff query.js`) returns `usage`.
+- Explain/drift, cross-language, and context options (`--explain`, bare query `--diff`, `--per-file`, `--format`, `--ansi`, `--cross-language`, `--context`) are valid only for structural `query` mode; using them with `index`, `patch`, `semantic`, or `pattern` returns `usage` even if `--per-file 1` restates the default. `--context`/`--receipt` with ANSI output returns `usage`; `--receipt` is valid for queries and `patch`, rejected with `index`.
+- Value-taking options (`--query`, `--cache`, `--top`, `--min-shape`, `--min-score`, `--mode`, patch `--diff`, `--before`, `--after`, `--format`, `--per-file`, `--context`) reject a missing value with a structured `usage` error (exit 2); unknown options also return `usage`. `--context` must be an integer in `0..20`. `--delta` is a boolean index flag; combining it with `--full`/`--refresh` or using it with `query`/`patch` returns `usage`. In structural query mode, bare `--diff` is a boolean flag and a following non-option value (e.g. `--diff query.js`) returns `usage`.
 - `--cache` is not exposed by the OpenCode plugin; plugin calls use the binary's default cache path (including `$GPROBE_CACHE_DIR` if set in the plugin's environment).
 
 ### Fresh captured examples
 
-Captured with the current build in a temporary directory using relative paths (`tree/`, `query.ts`, `index.gpb`); `elapsed_ms` and byte counts/stat values will vary with corpus and run.
+Captured with the v1.8 build in a temporary directory using relative paths (`tree/`, `query.ts`, `index.gpb`); `elapsed_ms` and byte counts/stat values vary with corpus and run. The fixture has five TypeScript files (`exact.ts`, `reflow.ts`, `renamed.ts`, `partial.ts`, `unrelated.ts`) and a 60-token query.
 
 Build an index (or update it incrementally if a compatible v3 cache exists):
 
 ```sh
 $ gprobe index tree --cache index.gpb
-{"schema":"gprobe.index.v1","ok":true,"root":"tree","cache_path":"index.gpb","mode":"rebuilt","dirs":2,"files":5,"tokens":225,"stored_fingerprints":35,"kept_fingerprints":15,"postings":35,"index_bytes":1367,"reused_files":0,"updated_files":0,"added_files":5,"removed_files":0,"renamed_files":0}
+{"schema":"gprobe.index.v1","ok":true,"root":"tree","cache_path":"index.gpb","mode":"rebuilt","dirs":2,"files":5,"tokens":239,"stored_fingerprints":39,"kept_fingerprints":11,"postings":39,"index_bytes":1428,"reused_files":0,"updated_files":0,"added_files":5,"removed_files":0,"renamed_files":0}
 ```
 
-Structural query (exact, renamed, and partial matches):
+Structural query (exact, reformatted-exact, renamed, and partial clones; `--top 3` shows the first three):
 
 ```sh
 $ gprobe query tree --query query.ts --cache index.gpb --top 3
-{"schema":"gprobe.result.v1","ok":true,"mode":"structural","query":{"path":"query.ts","mode":"structural","language":"typescript","tokens":60,"fingerprints":10,"min_shape":0.65},"matches":[{"path":"src/exact.ts","mode":"structural","kind":"exact","language":"typescript","score":1.0,"shape":1.0,"exact":1.0,"line":2,"matched_tokens":60,"query_tokens":60},{"path":"src/renamed.ts","mode":"structural","kind":"renamed","language":"typescript","score":0.935,"shape":1.0,"exact":0.7833,"line":1,"matched_tokens":60,"query_tokens":60},{"path":"src/partial.ts","mode":"structural","kind":"partial","language":"typescript","score":0.8133,"shape":0.7333,"exact":1.0,"line":1,"matched_tokens":44,"query_tokens":60}],"stats":{"root":"tree","mode":"structural","index":"loaded","index_bytes":1367,"files":5,"dirs":2,"reused_files":5,"updated_files":0,"added_files":0,"removed_files":0,"renamed_files":0,"candidates":4,"verified":4,"total_matches":3,"returned":3,"elapsed_ms":11.482154}}
+{"schema":"gprobe.result.v1","ok":true,"mode":"structural","query":{"path":"query.ts","mode":"structural","language":"typescript","tokens":60,"fingerprints":10,"min_shape":0.65},"matches":[{"path":"src/exact.ts","mode":"structural","kind":"exact","language":"typescript","score":1.0,"shape":1.0,"exact":1.0,"line":2,"matched_tokens":60,"query_tokens":60},{"path":"src/reflow.ts","mode":"structural","kind":"exact","language":"typescript","score":1.0,"shape":1.0,"exact":1.0,"line":1,"matched_tokens":60,"query_tokens":60},{"path":"src/renamed.ts","mode":"structural","kind":"renamed","language":"typescript","score":0.935,"shape":1.0,"exact":0.7833,"line":1,"matched_tokens":60,"query_tokens":60}],"stats":{"root":"tree","mode":"structural","index":"loaded","index_bytes":1428,"files":5,"dirs":2,"reused_files":5,"updated_files":0,"added_files":0,"removed_files":0,"renamed_files":0,"candidates":4,"verified":4,"total_matches":4,"returned":3,"elapsed_ms":113.958154}}
 ```
 
 After an in-place edit to `tree/src/partial.ts` and adding `tree/src/added.ts`, forcing a metadata diff with `--incremental` detects the changes and reuses unchanged files (4 reused, 1 updated, 1 added):
 
 ```sh
 $ gprobe query tree --query query.ts --cache index.gpb --incremental --top 2
-{"schema":"gprobe.result.v1","ok":true,"mode":"structural","query":{"path":"query.ts","mode":"structural","language":"typescript","tokens":60,"fingerprints":10,"min_shape":0.65},"matches":[{"path":"src/exact.ts","mode":"structural","kind":"exact","language":"typescript","score":1.0,"shape":1.0,"exact":1.0,"line":2,"matched_tokens":60,"query_tokens":60},{"path":"src/added.ts","mode":"structural","kind":"exact","language":"typescript","score":1.0,"shape":1.0,"exact":1.0,"line":2,"matched_tokens":60,"query_tokens":60}],"stats":{"root":"tree","mode":"structural","index":"updated","index_bytes":1587,"files":6,"dirs":2,"reused_files":4,"updated_files":1,"added_files":1,"removed_files":0,"renamed_files":0,"candidates":5,"verified":5,"total_matches":4,"returned":2,"elapsed_ms":25.38277}}
+{"schema":"gprobe.result.v1","ok":true,"mode":"structural","query":{"path":"query.ts","mode":"structural","language":"typescript","tokens":60,"fingerprints":10,"min_shape":0.65},"matches":[{"path":"src/exact.ts","mode":"structural","kind":"exact","language":"typescript","score":1.0,"shape":1.0,"exact":1.0,"line":2,"matched_tokens":60,"query_tokens":60},{"path":"src/reflow.ts","mode":"structural","kind":"exact","language":"typescript","score":1.0,"shape":1.0,"exact":1.0,"line":1,"matched_tokens":60,"query_tokens":60}],"stats":{"root":"tree","mode":"structural","index":"updated","index_bytes":1648,"files":6,"dirs":2,"reused_files":4,"updated_files":1,"added_files":1,"removed_files":0,"renamed_files":0,"candidates":5,"verified":5,"total_matches":5,"returned":2,"elapsed_ms":112.122846}}
 ```
 
 Full rebuild (`--full`, same as `--refresh`):
 
 ```sh
 $ gprobe index tree --cache index.gpb --full
-{"schema":"gprobe.index.v1","ok":true,"root":"tree","cache_path":"index.gpb","mode":"rebuilt","dirs":2,"files":6,"tokens":285,"stored_fingerprints":45,"kept_fingerprints":15,"postings":45,"index_bytes":1587,"reused_files":0,"updated_files":0,"added_files":6,"removed_files":0,"renamed_files":0}
+{"schema":"gprobe.index.v1","ok":true,"root":"tree","cache_path":"index.gpb","mode":"rebuilt","dirs":2,"files":6,"tokens":299,"stored_fingerprints":49,"kept_fingerprints":11,"postings":49,"index_bytes":1648,"reused_files":0,"updated_files":0,"added_files":6,"removed_files":0,"renamed_files":0}
 ```
 
-Index metadata diff with no changes reports `mode: "unchanged"` and reuses all files:
+Index metadata diff with no changes reports `mode: "unchanged"`, reuses all files, and skips rewriting the index/bloom when they are already valid:
 
 ```sh
 $ gprobe index tree --cache index.gpb --incremental
-{"schema":"gprobe.index.v1","ok":true,"root":"tree","cache_path":"index.gpb","mode":"unchanged","dirs":2,"files":6,"tokens":285,"stored_fingerprints":45,"kept_fingerprints":15,"postings":45,"index_bytes":1587,"reused_files":6,"updated_files":0,"added_files":0,"removed_files":0,"renamed_files":0}
+{"schema":"gprobe.index.v1","ok":true,"root":"tree","cache_path":"index.gpb","mode":"unchanged","dirs":2,"files":6,"tokens":299,"stored_fingerprints":49,"kept_fingerprints":11,"postings":49,"index_bytes":1648,"reused_files":6,"updated_files":0,"added_files":0,"removed_files":0,"renamed_files":0}
 ```
 
-Pattern mode (relational shape pattern with captures; the pattern file is `function $fn ( ... ) { ... $fn ( ... ) ... }`):
+Context window and deterministic receipt (`--context 1 --receipt`; line text is real source text, non-matched context line marked `"matched":false`):
 
 ```sh
-$ gprobe query tree --query rec.pat --cache index.gpb --mode pattern --top 3
-{"schema":"gprobe.result.v1","ok":true,"mode":"pattern","query":{"path":"rec.pat","mode":"pattern","language":"unknown","tokens":21,"pattern_tokens":9,"wildcards":4,"variables":1},"matches":[{"path":"src/rec.js","mode":"pattern","kind":"pattern","language":"javascript","score":0.3103,"line":1,"matched_tokens":29,"pattern_tokens":9,"captures":{"fn":"fact"},"explanation":"structural token-shape pattern match; captures: fn=fact"}],"stats":{"root":"tree","mode":"pattern","index":"rebuilt","index_bytes":782,"files":2,"dirs":2,"reused_files":0,"updated_files":0,"added_files":2,"removed_files":0,"renamed_files":0,"scanned":2,"total_matches":1,"returned":1,"elapsed_ms":19.777846}}
+$ gprobe query tree --query query.ts --cache index.gpb --top 1 --context 1 --receipt
+{"schema":"gprobe.result.v1","ok":true,"mode":"structural","query":{"path":"query.ts","mode":"structural","language":"typescript","tokens":60,"fingerprints":10,"min_shape":0.65,"context_lines":1},"matches":[{"path":"src/exact.ts","mode":"structural","kind":"exact","language":"typescript","score":1.0,"shape":1.0,"exact":1.0,"line":2,"matched_tokens":60,"query_tokens":60,"span":{"start_line":2,"end_line":11},"context":{"start_line":1,"end_line":11,"lines":[{"line":1,"text":"// lead","matched":false},{"line":2,"text":"function computeBackoffWindow(attempts, baseDelay, maxDelay) {","matched":true},{"line":3,"text":"  let wait = baseDelay;","matched":true},{"line":4,"text":"  for (let i = 0; i < attempts; i++) {","matched":true},{"line":5,"text":"    wait = Math.min(wait * 2, maxDelay);","matched":true},{"line":6,"text":"    if (wait >= maxDelay) {","matched":true},{"line":7,"text":"      break;","matched":true},{"line":8,"text":"    }","matched":true},{"line":9,"text":"  }","matched":true},{"line":10,"text":"  return wait;","matched":true},{"line":11,"text":"}","matched":true}]}}],"receipt":{"deterministic":true,"ordering":"score desc, exact desc, fid asc, line asc","index":{"format":"GPIDX003","version":3,"snapshot":"fnv64:c3275bf0d17e4449","bytes":1648,"files":6,"dirs":2},"prefilter":{"strategy":"fingerprint_postings","candidates":5,"verified":5,"skipped":1}},"stats":{"root":"tree","mode":"structural","index":"loaded","index_bytes":1648,"files":6,"dirs":2,"reused_files":6,"updated_files":0,"added_files":0,"removed_files":0,"renamed_files":0,"candidates":5,"verified":5,"total_matches":5,"returned":1,"elapsed_ms":151.211692}}
 ```
 
 Semantic mode (deterministic canonical-term cosine; not embeddings):
 
 ```sh
 $ gprobe query tree --query query.ts --cache index.gpb --mode semantic --top 2
-{"schema":"gprobe.result.v1","ok":true,"mode":"semantic","query":{"path":"query.ts","mode":"semantic","language":"typescript","tokens":60,"fingerprints":10,"terms":14,"min_score":0.15},"matches":[{"path":"src/exact.ts","mode":"semantic","kind":"semantic","language":"typescript","score":1.0,"query_coverage":1.0,"shared_terms":["backoff","base","break","compute","for","function","if","let","math","max","min","retry","return","window"],"shared_count":14,"explanation":"cosine similarity over canonical identifier/keyword terms; shared: backoff, base, break, compute, for, function, if, let, math, max, min, retry, return, window"},{"path":"src/partial.ts","mode":"semantic","kind":"semantic","language":"typescript","score":0.9967,"query_coverage":0.987,"shared_terms":["backoff","base","compute","for","function","let","math","max","min","retry","return","window"],"shared_count":12,"explanation":"cosine similarity over canonical identifier/keyword terms; shared: backoff, base, compute, for, function, let, math, max, min, retry, return, window"}],"stats":{"root":"tree","mode":"semantic","index":"loaded","index_bytes":1367,"files":5,"dirs":2,"reused_files":5,"updated_files":0,"added_files":0,"removed_files":0,"renamed_files":0,"scanned":5,"total_matches":4,"returned":2,"elapsed_ms":13.217538}}
+{"schema":"gprobe.result.v1","ok":true,"mode":"semantic","query":{"path":"query.ts","mode":"semantic","language":"typescript","tokens":60,"fingerprints":10,"terms":14,"min_score":0.15},"matches":[{"path":"src/exact.ts","mode":"semantic","kind":"semantic","language":"typescript","score":1.0,"query_coverage":1.0,"shared_terms":["backoff","base","break","compute","for","function","if","let","math","max","min","retry","return","window"],"shared_count":14,"explanation":"cosine similarity over canonical identifier/keyword terms; shared: backoff, base, break, compute, for, function, if, let, math, max, min, retry, return, window"},{"path":"src/reflow.ts","mode":"semantic","kind":"semantic","language":"typescript","score":1.0,"query_coverage":1.0,"shared_terms":["backoff","base","break","compute","for","function","if","let","math","max","min","retry","return","window"],"shared_count":14,"explanation":"cosine similarity over canonical identifier/keyword terms; shared: backoff, base, break, compute, for, function, if, let, math, max, min, retry, return, window"}],"stats":{"root":"tree","mode":"semantic","index":"loaded","index_bytes":1648,"files":6,"dirs":2,"reused_files":6,"updated_files":0,"added_files":0,"removed_files":0,"renamed_files":0,"scanned":5,"total_matches":5,"returned":2,"elapsed_ms":15.393539}}
 ```
 
-Short 4-token query (`wait = baseDelay;`) in a `.txt` file: zero fingerprints, full-scan fallback, language `unknown`, and broad shape-only matches (5 total matches before `--top 2`) — useful for showing why short queries have false positives:
+Short 4-token query (`wait = baseDelay;`) in a `.txt` file: zero fingerprints, full-scan fallback, language `unknown`, and broad shape-only matches (5 total matches before `--top 2`):
 
 ```sh
 $ gprobe query tree --query short.txt --cache index.gpb --top 2
-{"schema":"gprobe.result.v1","ok":true,"mode":"structural","query":{"path":"short.txt","mode":"structural","language":"unknown","tokens":4,"fingerprints":0,"min_shape":0.65},"matches":[{"path":"src/exact.ts","mode":"structural","kind":"exact","language":"typescript","score":1.0,"shape":1.0,"exact":1.0,"line":3,"matched_tokens":4,"query_tokens":4},{"path":"src/partial.ts","mode":"structural","kind":"exact","language":"typescript","score":1.0,"shape":1.0,"exact":1.0,"line":2,"matched_tokens":4,"query_tokens":4}],"stats":{"root":"tree","mode":"structural","index":"loaded","index_bytes":1367,"files":5,"dirs":2,"reused_files":5,"updated_files":0,"added_files":0,"removed_files":0,"renamed_files":0,"candidates":5,"verified":5,"total_matches":5,"returned":2,"elapsed_ms":12.522385}}
+{"schema":"gprobe.result.v1","ok":true,"mode":"structural","query":{"path":"short.txt","mode":"structural","language":"unknown","tokens":4,"fingerprints":0,"min_shape":0.65},"matches":[{"path":"src/exact.ts","mode":"structural","kind":"exact","language":"typescript","score":1.0,"shape":1.0,"exact":1.0,"line":3,"matched_tokens":4,"query_tokens":4},{"path":"src/partial.ts","mode":"structural","kind":"exact","language":"typescript","score":1.0,"shape":1.0,"exact":1.0,"line":2,"matched_tokens":4,"query_tokens":4}],"stats":{"root":"tree","mode":"structural","index":"loaded","index_bytes":1648,"files":6,"dirs":2,"reused_files":6,"updated_files":0,"added_files":0,"removed_files":0,"renamed_files":0,"candidates":6,"verified":6,"total_matches":5,"returned":2,"elapsed_ms":60.319693}}
+```
+
+Pattern mode (relational shape pattern with captures; the pattern file is `function $fn ( ... ) { ... $fn ( ... ) ... }`):
+
+```sh
+$ gprobe query rec2 --query rec.pat --cache rec2.gpb --mode pattern --top 3
+{"schema":"gprobe.result.v1","ok":true,"mode":"pattern","query":{"path":"rec.pat","mode":"pattern","language":"unknown","tokens":21,"pattern_tokens":9,"wildcards":4,"variables":1},"matches":[{"path":"src/rec.js","mode":"pattern","kind":"pattern","language":"javascript","score":0.2647,"line":1,"matched_tokens":34,"pattern_tokens":9,"captures":{"fn":"fact"},"explanation":"structural token-shape pattern match; captures: fn=fact"}],"stats":{"root":"rec2","mode":"pattern","index":"rebuilt","index_bytes":473,"files":1,"dirs":2,"reused_files":0,"updated_files":0,"added_files":1,"removed_files":0,"renamed_files":0,"scanned":1,"total_matches":1,"returned":1,"elapsed_ms":42.231077}}
+```
+
+Language-profile example (`langs/sample.sql` has a doubled-quote string `'O''Brien'`; its `language` is `sql`):
+
+```sh
+$ gprobe query langs --query langs/sample.sql --cache langs.gpb --top 2
+{"schema":"gprobe.result.v1","ok":true,"mode":"structural","query":{"path":"langs/sample.sql","mode":"structural","language":"sql","tokens":15,"fingerprints":1,"min_shape":0.65},"matches":[{"path":"sample.sql","mode":"structural","kind":"exact","language":"sql","score":1.0,"shape":1.0,"exact":1.0,"line":1,"matched_tokens":15,"query_tokens":15}],"stats":{"root":"langs","mode":"structural","index":"rebuilt","index_bytes":1720,"files":8,"dirs":1,"reused_files":0,"updated_files":0,"added_files":8,"removed_files":0,"renamed_files":0,"candidates":1,"verified":1,"total_matches":1,"returned":1,"elapsed_ms":74.955077}}
+```
+
+Opt-in delta sidecar: after adding a file, `index --delta` leaves the base `GPIDX003` bytes untouched (`base_unchanged=yes`) and writes a small sidecar; the next query auto-applies it and reports the combined snapshot:
+
+```sh
+$ gprobe index d --cache d.gpb --incremental --delta
+{"schema":"gprobe.index.v1","ok":true,"root":"d","cache_path":"d.gpb","mode":"updated","dirs":2,"files":3,"tokens":130,"stored_fingerprints":20,"kept_fingerprints":10,"postings":20,"index_bytes":764,"reused_files":2,"updated_files":0,"added_files":1,"removed_files":0,"renamed_files":0}
+$ gprobe query d --query query.ts --cache d.gpb --top 5 --receipt
+{"schema":"gprobe.result.v1","ok":true,"mode":"structural","query":{"path":"query.ts","mode":"structural","language":"typescript","tokens":60,"fingerprints":10,"min_shape":0.65},"matches":[{"path":"src/a.ts","mode":"structural","kind":"exact","language":"typescript","score":1.0,"shape":1.0,"exact":1.0,"line":1,"matched_tokens":60,"query_tokens":60},{"path":"src/c.ts","mode":"structural","kind":"exact","language":"typescript","score":1.0,"shape":1.0,"exact":1.0,"line":1,"matched_tokens":60,"query_tokens":60}],"receipt":{"deterministic":true,"ordering":"score desc, exact desc, fid asc, line asc","index":{"format":"GPIDX003","version":3,"snapshot":"fnv64:43782c68639229db","bytes":764,"files":3,"dirs":2},"prefilter":{"strategy":"fingerprint_postings","candidates":2,"verified":2,"skipped":1}},"stats":{"root":"d","mode":"structural","index":"loaded","index_bytes":764,"files":3,"dirs":2,"reused_files":3,"updated_files":0,"added_files":0,"removed_files":0,"renamed_files":0,"candidates":2,"verified":2,"total_matches":2,"returned":2,"elapsed_ms":47.901846}}
 ```
 
 3-token query error (exit code 2):
 
 ```json
 {"schema":"gprobe.result.v1","ok":false,"error":{"code":"query_too_short","message":"query needs at least 4 tokens"}}
+```
+
+Gated option errors (exit code 2):
+
+```json
+{"schema":"gprobe.result.v1","ok":false,"error":{"code":"usage","message":"--context requires structural query mode"}}
 ```
 
 ### `gprobe query` result (`gprobe.result.v1`)
@@ -783,11 +845,39 @@ Important caveats:
 - Default validated queries only check directory mtime+ctime, so **in-place edits to existing files do not change directory metadata** and are not noticed by a default query; use `--incremental`, `gprobe index`, or `--full`/`--refresh`.
 - The metadata diff assumes equal `size + mtime_ns + ctime_ns + language` means unchanged content. Ordinary same-size/same-mtime in-place writes change ctime and are detected, but an edit also preserving/restoring ctime (or rapid changes within filesystem timestamp granularity/races) can still be missed; `--full`/`--refresh` guarantees re-tokenization.
 - The rename heuristic pairs vanished and new paths by equal size/mtime/compatible language (not ctime, since rename ctime behavior varies); collisions (multiple equal-size/mtime files) can theoretically reuse another file's fingerprints. `--full`/`--refresh` avoids this.
-- Incremental updates rewrite the complete `GPIDX003` file and recompute document frequencies/hash table/postings across all files; they reuse per-file tokenization/fingerprints, not append-only storage. All fingerprints per file are still carried in the rewritten index.
+- Incremental updates to the canonical index rewrite the complete `GPIDX003` file and recompute document frequencies/hash table/postings across all files; they reuse per-file tokenization/fingerprints, not append-only storage. An opt-in `--delta` update instead leaves the base index untouched and records changed records in a bounded sidecar (see [Delta index sidecar](#delta-index-sidecar-v18)).
+- A no-op incremental run (unchanged directory manifest, all files matching metadata, and a valid bloom sidecar matching the index) returns `mode: "unchanged"` without rewriting the index or bloom and without recomputing DF/postings. This fast path is observable in benchmarks (no-op median 10.1 s vs a 26.2 s one-run full rebuild, ~2.6× faster, on the 4,950-file Django tree in the final pinned run) and preserves byte-identical caches.
 - Caches written by `GPIDX001` (version 1), `GPIDX002` (version 2), or with different K/W/DF_CAP/root are rejected and trigger a full rebuild. Atomic file writing prevents partially written caches.
-- The advisory bloom sidecar `<cache>.bloom` (`GPBLM005`) is written best-effort alongside a successfully written index. Reused unchanged files copy a matching sidecar entry, while renamed/updated/new files rebuild their entry from live content; a missing, old, or corrupt sidecar is regenerated by reading reused files without changing the index's `mode`/accounting. Queries treat the sidecar as advisory: missing/unreadable/corrupt/stale entries simply fall back to live file scans. Its trailing checksum is non-cryptographic FNV-1a 64-bit for accidental corruption detection, not authentication.
+- The advisory bloom sidecar `<cache>.bloom` (`GPBLM005`) is written best-effort alongside a successfully written index. Reused unchanged files copy a matching sidecar entry, while renamed/updated/new files rebuild their entry from live content; a missing, old, or corrupt sidecar is regenerated by reading reused files without changing the index's `mode`/accounting. Queries treat the sidecar as advisory: missing/unreadable/corrupt/stale entries simply fall back to live file scans. Its trailing checksum is non-cryptographic FNV-1a 64-bit for accidental corruption detection, not authentication. An `--incremental --delta` update does **not** rewrite the bloom sidecar; its stale entries remain sound because a query rejects any sidecar entry whose `(size, mtime, ctime)` no longer matches the effective (delta-applied) index metadata, and missing entries fall back to live scans.
 
 ---
+
+## Delta index sidecar (v1.8)
+
+`gprobe index <root> --cache <file> --incremental --delta` (or plain `--delta` when a compatible base cache already exists) is an **opt-in** storage optimization. It keeps the base `GPIDX003` file byte-identical and writes a sidecar at `<cache>.delta` containing only changed records. The default CLI/plugin/MCP behavior, canonical rebuilds, and `GPIDX003` remain unchanged; delta is not exposed by the plugin or MCP wrapper.
+
+Sidecar format (`GPDLT001`, all integers little-endian, FNV-1a 64-bit footer):
+
+```text
+magic "GPDLT001"
+u32 root_len + root bytes
+u64 base_cache_hash              # FNV-1a 64 over the base GPIDX003 bytes
+u32 ndirs
+  ndirs × { i64 dir_mtime_ns, i64 dir_ctime_ns }   # full directory overlay
+repeated operations, concatenated:
+  kind = 1 (upsert): u8 kind, u32 rel_len, rel bytes,
+                     i32 dir_id, i32 tokens, i32 language,
+                     i64 size, i64 mtime_ns, i64 ctime_ns,
+                     u32 fp_len, u64 fp_len × fingerprints
+  kind = 2 (delete): u8 kind, u32 rel_len, rel bytes
+u64 fnv64(all preceding bytes)   # checksum trailer
+```
+
+- **Bounds:** at most **256** total operations (existing sidecar ops plus newly emitted ops) and **1 MiB** total sidecar bytes; upsert fields are validated with the same ranges as `GPIDX003` (file count/token/fingerprint bounds, valid relative paths/names, directory ids).
+- **Read path:** after parsing the base `GPIDX003`, queries compute its FNV-1a hash and look for `<cache>.delta`. A sidecar is applied only if magic, checksum, root, base hash, directory count, and all operations validate; upsert/delete ops are replayed sequentially over the loaded base records, then document frequencies/hash table/postings are rebuilt in memory. Invalid, corrupt, mismatched-base, or absent sidecars are silently ignored (base index still works).
+- **Write path / fallback:** `--delta` writes the sidecar atomically only when the directory layout is unchanged (same directory paths/order), the base hash is available, and the operation/size limits are respected. Any mismatch, overflow, or write failure falls back to the canonical `finalize_index` rewrite and deletes the stale `.delta` sidecar. Canonical rebuilds and non-delta incremental updates also delete an existing `.delta` sidecar.
+- **Receipts:** with a valid delta applied, `receipt.index.snapshot` combines the base snapshot hash with the delta hash (`fnv64:`), so the receipt changes when the delta changes even though the base `GPIDX003` bytes stay fixed.
+- **Trade-offs:** queries that apply a delta spend extra work parsing the sidecar and rebuilding tables in memory; delta indexes are best for small edits between rebuilds and are not a replacement for periodic canonical compaction. Use `gprobe index --full`/`--refresh` to compact back to a single base cache.
 
 ## OpenCode integration
 
@@ -834,13 +924,16 @@ Binary resolution: plugin option `binary` (passed via `ctx.options`, e.g. `{ "bi
 | `explain` | boolean | Structural mode only: include per-match `explanation`, block context, and token drift classifications; rejected with semantic/pattern |
 | `diff` | boolean | Structural mode only: include unified-style token diff lines in `drift.diff`; implies `explain`; rejected with semantic/pattern |
 | `per_file` | integer 1–100 | Structural mode only: maximum non-overlapping matches per file (default 1); rejected with semantic/pattern |
+| `cross_language` | boolean | Structural mode only: opt-in lexical role-shape matching across languages (`token_shape` + `role_shape`, not semantic equivalence) |
+| `context` | integer 0–20 | Structural mode only: include `span` and `N` lines of context around each match; requires JSON output |
+| `receipt` | boolean | Add deterministic `receipt` with index snapshot and prefilter counts; query/patch only; rendering includes it in JSON or Markdown |
 | `format` | `"json"` \| `"markdown"` | Output rendering (default `json`); `markdown` returns a readable report with drift/block summary and diff lines. CLI error JSON remains structured JSON |
 
-For query modes, provide exactly one of `query_path` or `snippet`; both or neither returns structured tool error (`ambiguous_query` / `missing_query`). For patch mode, provide `diff_path` or both `before_path` and `after_path` (patch inputs combined with query inputs/mode return `invalid_options`; incomplete patch inputs return `missing_patch_input`). Invalid query `mode` returns `invalid_mode`; `explain`, `diff`, or `per_file` with a non-structural `mode` returns `invalid_options`; `per_file` outside 1–100 or invalid `format` returns `invalid_options`; `incremental` + `trust_index` returns `invalid_options`; blank snippet returns `empty_snippet`. Spawn/parse failures return `gprobe_unavailable`, `gprobe_output_invalid`, or `gprobe_invocation_failed`. Patch results include the CLI `disclaimer`; the plugin returns them as JSON without removing it (or renders it in Markdown when `format: "markdown"`).
+For query modes, provide exactly one of `query_path` or `snippet`; both or neither returns structured tool error (`ambiguous_query` / `missing_query`). For patch mode, provide `diff_path` or both `before_path` and `after_path` (patch inputs combined with query inputs/mode return `invalid_options`; incomplete patch inputs return `missing_patch_input`). Invalid query `mode` returns `invalid_mode`; `explain`, `diff`, `per_file`, `cross_language`, or `context` with a non-structural `mode` returns `invalid_options`; `per_file` outside 1–100, `context` outside 0–20, or invalid `format` returns `invalid_options`; `receipt` with patch inputs is passed through (valid), `receipt` with no query/patch inputs is not reachable; `incremental` + `trust_index` returns `invalid_options`; blank snippet returns `empty_snippet`. Spawn/parse failures return `gprobe_unavailable`, `gprobe_output_invalid`, or `gprobe_invocation_failed`. The plugin passes `--context N` and `--receipt` to the CLI and renders `span`, `context.lines`, and `receipt` in Markdown output. Patch results include the CLI `disclaimer`; the plugin returns them as JSON without removing it (or renders it in Markdown when `format: "markdown"`).
 
 The plugin does not pass `--cache`, so it uses `gprobe`'s default cache location (`$GPROBE_CACHE_DIR` if set in the server environment, else `~/.cache/gprobe/gprobe-<hash>.gpb`).
 
-The single-file global install at `~/.config/opencode/plugins/gprobe.ts` was originally live-tested with OpenCode v2.6.6; the current revision's plugin options (`mode`, `full`, `incremental`, `min_score`, etc.) are covered by `tests/run_tests.py`'s plugin-contract source check, but a live OpenCode server was not re-tested in this revision. The project-scoped, packaged-plugin-directory, and MCP options below are documented integration paths and were not exercised by the test suite.
+The single-file global install at `~/.config/opencode/plugins/gprobe.ts` was originally live-tested with OpenCode v2.6.6; the current revision's plugin options (including `context`, `receipt`, `cross_language`, and Markdown rendering) are covered by `tests/run_tests.py`'s plugin-contract source check, but a live OpenCode server was not re-tested in this revision. The project-scoped and packaged-plugin-directory options below are documented integration paths; the MCP stdio wrapper is covered by a standalone stdio test (initialize, notifications, tools/list, JSON+Markdown calls, context/receipt, patch, errors).
 
 ### When the agent should use it
 
@@ -855,7 +948,40 @@ The single-file global install at `~/.config/opencode/plugins/gprobe.ts` was ori
 
 - **Project plugin:** copy `opencode-plugin/index.ts` to `<repo>/.opencode/plugins/gprobe.ts`.
 - **Packaged local plugin:** place a `package.json` + `index.ts` in `~/.config/opencode/plugins/gprobe-package/` and list it under `plugins` in `opencode.jsonc`, optionally passing `{ "binary": "/path/to/gprobe" }`.
-- **MCP server:** wrap the CLI in a stdio MCP server exposing `gprobe_search` if cross-client reuse is needed. The V2 plugin is preferred for OpenCode because it registers the typed tool directly.
+- **MCP server:** `mcp/gprobe_mcp.py` is a thin newline-delimited JSON-RPC 2.0 stdio wrapper exposing `gprobe_search` for non-OpenCode MCP clients; see [MCP stdio wrapper](#mcp-stdio-wrapper). The V2 plugin is preferred for OpenCode because it registers the typed tool directly.
+
+---
+
+## MCP stdio wrapper
+
+`mcp/gprobe_mcp.py` is a **thin protocol adapter** (Python 3, standard library only): all indexing, matching, ranking, and JSON output stay in the compiled Goose binary. It speaks newline-delimited JSON-RPC 2.0 over stdio and exposes one tool, `gprobe_search`, with the same argument names, validation, JSON results, and Markdown rendering as the OpenCode plugin (`mcp/gprobe_mcp.py`'s schema mirrors `opencode-plugin/index.ts`). It makes no network requests and invokes the binary with an argument vector, never a shell command string.
+
+```text
+initialize                     -> protocolVersion (echoed), capabilities.tools, serverInfo gprobe-mcp 1.8.0
+notifications/initialized      -> no response
+ping                           -> {}
+tools/list                     -> one gprobe_search tool + input schema
+tools/call {name, arguments}   -> MCP content [{type:text, text: JSON or Markdown}]
+```
+
+Configuration:
+
+- Binary resolution: `GPROBE_BIN` environment variable, else `~/.local/bin/gprobe`. If it cannot be spawned, the tool result is an `isError: true` structured JSON error (`gprobe_unavailable`).
+- Arguments: `root` (defaults to the wrapper process's current working directory), `query_path`/`snippet` or patch `diff_path`/`before_path`+`after_path`, `mode`, `refresh`/`full`/`incremental`/`trust_index`, `top` (1–100), `min_shape`, `min_score`, `explain`, `diff`, `per_file`, `cross_language`, `context` (0–20), `receipt`, and `format` (`json`|`markdown`). There is no `--cache` option; the binary uses its default cache directory (`$GPROBE_CACHE_DIR` or `~/.cache/gprobe/...`).
+- Relative `query_path`/patch paths are resolved against `root`, then the wrapper's working directory; an inline `snippet` is written to a temporary file and removed after the call (same behavior as the plugin).
+- The wrapper does not add `--delta`; delta remains CLI-only. Errors from the CLI (`ok:false`) are returned as structured JSON content with `isError: true`; unknown tools/methods return JSON-RPC errors (`-32602`/`-32601`).
+
+Example stdio session (newline-delimited; second line is a notification and gets no response):
+
+```sh
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"demo","version":"1"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"gprobe_search","arguments":{"root":"tree","query_path":"query.ts","top":1,"receipt":true}}}' \
+  | python3 mcp/gprobe_mcp.py
+```
+
+The first response is `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"gprobe-mcp","version":"1.8.0"}}}`; the second wraps the `gprobe.result.v1` JSON (including `receipt`) in `content[0].text`. Configure an MCP client to run `python3 /path/to/mcp/gprobe_mcp.py` (optionally with `GPROBE_BIN`).
 
 ---
 
@@ -866,7 +992,7 @@ goose build gprobe.goose
 python3 tests/run_tests.py
 ```
 
-The suite has **47 tests** and compares output with `tests/ref_impl.py`, an independent brute-force Python implementation of the query semantics (including language-aware lexer rules, interpreter-basename shebangs, shell `#` word rules, adaptive partial floor, deterministic semantic search with score snapping, and relational pattern compilation/matching).
+The suite has **51 tests** and compares output with `tests/ref_impl.py`, an independent brute-force Python implementation of the query semantics (including language-aware lexer rules, interpreter-basename shebangs, shell `#` word rules, adaptive partial floor, deterministic semantic search with score snapping, and relational pattern compilation/matching).
 
 Coverage includes:
 
@@ -888,6 +1014,11 @@ Coverage includes:
 - patch mode: diff-derived pre-fix span and schema; diff-target and already-fixed copy exclusion for same-shape raw and structural changes; literal-change no-anchor behavior; bloom preflight skips for changed-span anchors; live in-place edits under `--trust`; before/after Python mode; usage/read/invalid/empty/short/no-change/token-limit errors
 - explainable drift/block/ANSI mode: default structural schema unchanged; `--explain` and `--diff` gated fields; brace block lines; `rename`/`literal`/`insert`/`delete`/`move` classes and diff lines; `--format ansi`/`--ansi` gating; invalid option combinations; Python indentation, Ruby keyword, and shell brace/keyword block scopes; partial-edge `gap` classification; multi-match `--per-file` cap/top/overlap/line behavior and plugin drift schema/Markdown contract
 - cross-language role shapes: JS/Rust/Go `function`/`fn`/`func` alignment with `role_shape=1.0` versus distinct `token_shape`, role-shape `--min-shape` thresholding, Python `True`/`False`/`None` versus JS `true`/`false`/`null` literal roles, gated `--explain`/`--diff`/ANSI output and caveat, per-language self-match conformance for all 12 language profiles, rejection of non-structural/patch/index uses, and plugin contract checks
+- Phase 4 language profiles and lexer edges: PHP/C#/Kotlin/Swift/SQL/Lua/Dart/Scala detection, extensions/aliases/shebangs, comment and string rules, doubled-quote SQL escapes, Python string prefixes, Rust raw strings, Java text blocks, JS/TS regex literals, Lua long strings/comments, shell heredocs, and Kotlin/JS role alignment
+- agent context/span/receipt: `--context 0..20` span/context lines/truncation, deterministic receipts across structural/semantic/pattern/patch, receipt snapshot stability and delta hash combination, gating against ANSI and non-structural modes/index, and plugin schema/Markdown contract
+- MCP stdio wrapper: `initialize`, notifications, `ping`, `tools/list` schema, JSON and Markdown tool calls, context/receipt, patch receipt, structured errors (`missing_query`, `invalid_options`, unknown tool), and offline argv invocation with temporary snippet cleanup
+- delta index sidecar: base `GPIDX003` byte preservation, query overlay with receipts, append/delete updates, directory-layout fallback to canonical rewrite, corrupt-sidecar recovery, and `--delta` gating against `--full`/`--refresh`/query/patch
+- pattern regression: a gap beginning at a nested block header can skip that block (for example recursion after a leading `if`) while scope-aware gaps still reject cross-function/non-recursive decoys
 - semantic mode reference agreement, renamed/cross-language concept retrieval, short semantic snippet, deterministic ordering, normalization/shared-term checks, exact `score=1.0` accepted at `--min-score 1.0`, validation/errors
 - corrupt cache recovery: 2-node posting cycles, orphan postings, duplicate keys, empty-slot key pollution, invalid token/fingerprint/size/language fields, duplicate paths, old magic, and truncation boundaries all rebuild cleanly under `--trust` without hanging
 - duplicate occurrences and first-occurrence line numbers
@@ -975,6 +1106,36 @@ bash bench/real_repo_bench.sh \
 
 The script uses the committed queries `bench/real_repo_pattern.txt` and `bench/real_repo_semantic.py`, indexes each repository fresh with the candidate binary, runs both binaries against the same cache with `--trust`, compares the `matches` arrays, and writes sanitized hyperfine/query JSON plus a Markdown summary to a fresh temporary directory (printed on completion, or choose `--out DIR`). Defaults are 5 runs with 2 warmup runs (`--runs`, `--warmup`, `--top`, `--workdir`, and `--gprobe` are configurable). The table above used 15 runs/4 warmup on Flask and 5 runs/2 warmup on Django, so pass those settings per repo to approximate its run counts. Results depend on machine, filesystem and load; the script reproduces the method, not exact timings.
 
+### v1.8 pinned scaling and regression gates (2026-12-24)
+
+`bench/scaling_bench.py` verifies the pinned Flask (`49943b5`) and Django (`bb4be85`) checkouts, measures fresh full indexing, unchanged incremental/no-op indexing (requiring byte-identical `GPIDX003` and `GPBLM005` files), one-file incremental updates with probe reset, and warm-cache structural/pattern/semantic queries, then applies the ceilings in `bench/scaling_gates.json`.
+
+Final v1.8 run (`--runs 3 --warmup 1`; full build is one sample and p95 with three samples is the maximum):
+
+| Repo | Operation | Runs | Median (ms) | p95 (ms) | Max RSS (KiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Flask | full index build | 1 | 661.4 | 661.4 | 17,080 |
+| Flask | no-op index | 3 | 245.7 | 250.9 | 17,804 |
+| Flask | one-file incremental | 3 | 250.3 | 280.5 | 17,804 |
+| Flask | structural query (0 matches) | 3 | 411.0 | 480.4 | 17,804 |
+| Flask | pattern query (3 matches) | 3 | 196.9 | 198.9 | 17,804 |
+| Flask | semantic query (5 matches) | 3 | 260.2 | 267.9 | 17,804 |
+| Django | full index build | 1 | 26,196.9 | 26,196.9 | 27,704 |
+| Django | no-op index | 3 | 10,074.1 | 10,226.6 | 48,124 |
+| Django | one-file incremental | 3 | 9,887.3 | 10,216.0 | 48,112 |
+| Django | structural query (0 matches) | 3 | 345.8 | 354.9 | 35,248 |
+| Django | pattern query (5 matches) | 3 | 3,101.4 | 3,235.6 | 35,444 |
+| Django | semantic query (5 matches) | 3 | 4,132.8 | 4,167.1 | 35,560 |
+
+Index/bloom sidecar sizes were 494,156 / 219,245 bytes for Flask and 6,407,934 / 5,417,698 bytes for Django. No-op runs left both cache files byte-identical, query matches were deterministic across runs, the incremental probe was restored, and all **36/36 gate checks** passed (18 per repository). Absolute timings vary heavily on this sandbox; the gates are regression guardrails, not portable speed targets. Because p95 with three runs is the maximum sample, an earlier v1.8 pass with a 75.6 s Django no-op I/O outlier (24.5 s median) caused the no-op p95 ceiling to be widened from 40 s to 90 s before this final run. Reproduce:
+
+```sh
+python3 bench/scaling_bench.py --gprobe ./gprobe \
+  --repo flask=/tmp/gprobe-flask --repo django=/tmp/gprobe-django \
+  --gates bench/scaling_gates.json --runs 3 --warmup 1 \
+  --report-out /tmp/gprobe-scaling.md
+```
+
 An extended design/evaluation report is in [`docs/REPORT.md`](docs/REPORT.md).
 
 ---
@@ -1003,7 +1164,7 @@ u32 npostings
   npostings × { i32 file_id, i32 next }   # next: -1 end
 ```
 
-The loader bounds-checks every length/offset, requires the root string to match the current root exactly, and validates directory paths (unique, root once, valid relative UTF-8, no `.`/`..`/empty components, no NUL) and file names/slices (valid UTF-8, no `/`/NUL, unique full paths). It validates language (`0..12`), token counts (`4..12000`), sizes (`1..1 MiB`), fingerprint slice consistency (`0` fingerprints for 4–13 tokens, otherwise `1..tokens-13`), power-of-two hash-table capacity, table sanity (empty slots carry key `0`, used slots have nonnegative heads and unique keys), and posting indices. Every posting must belong to exactly one acyclic hash chain (cycles, cross-links, and orphaned postings are rejected), and the file must end exactly after postings. Corrupt, truncated, mismatched-root, or old-version caches trigger a rebuild on normal operations (and also on `--trust`, which only skips directory-manifest validation, not structural cache parsing).
+The loader bounds-checks every length/offset, requires the root string to match the current root exactly, and validates directory paths (unique, root once, valid relative UTF-8, no `.`/`..`/empty components, no NUL) and file names/slices (valid UTF-8, no `/`/NUL, unique full paths). It validates language (`0..20`), token counts (`4..12000`), sizes (`1..1 MiB`), fingerprint slice consistency (`0` fingerprints for 4–13 tokens, otherwise `1..tokens-13`), power-of-two hash-table capacity, table sanity (empty slots carry key `0`, used slots have nonnegative heads and unique keys), and posting indices. Every posting must belong to exactly one acyclic hash chain (cycles, cross-links, and orphaned postings are rejected), and the file must end exactly after postings. Corrupt, truncated, mismatched-root, or old-version caches trigger a rebuild on normal operations (and also on `--trust`, which only skips directory-manifest validation, not structural cache parsing).
 
 ---
 
@@ -1035,23 +1196,24 @@ Bloom false positives only cost an extra live read; false negatives cannot occur
 
 ## Limitations
 
-- **Heuristic lexer, not a parser** — comments and strings follow the extension/shebang-selected rules above, not language grammars. `#` is a comment in Python/YAML/TOML/Ruby and unknown fallback; in shell it starts a comment only at start or after whitespace/operator (so `${#var}` and `foo#bar` are preserved); it is tokenized in C/C++/Java/TS/JS/Rust/Go. Shebang detection matches interpreter token basenames (with `env` option skipping), not arbitrary substrings. Regex literals, JS template interpolation, Python string prefixes, Java text blocks, and Rust raw strings are not parsed as such. Cross-language matches mean token-shape similarity, not semantic equivalence.
+- **Heuristic lexer, not a parser** — comments and strings follow the extension/shebang-selected rules above, not language grammars. `#` is a comment in Python/YAML/TOML/Ruby/PHP and unknown fallback; in shell it starts a comment only at start or after whitespace/operator (so `${#var}` and `foo#bar` are preserved); it is tokenized in C/C++/Java/TS/JS/Rust/Go/C#/Kotlin/Swift/Dart/Scala. Shebang detection matches interpreter token basenames (with `env` option skipping), not arbitrary substrings. String/regex edge handling is deliberately narrow: Python `f`/`r`/`b`/`u` prefixes and triple quotes, Rust `r`/`br` raw strings, Java `"""` text blocks, JS/TS regex literals after expression-allowing tokens, SQL doubled-quote escapes, Lua `--[[ ]]` comments and `[[ ]]` long strings, and simple shell `<<`/`<<-` heredocs are recognized; interpolation is never split, Rust/C# verbatim or Kotlin/Swift multiline/raw forms, Lua long-bracket levels, PHP heredocs, and general shell quoting/expansion are not parsed. Cross-language matches mean token-shape similarity, not semantic equivalence.
 - **Pattern mode is heuristic token matching, not AST matching** — keywords match their exact keyword code, so `function` does not match `def`; identifiers/strings/numbers/punctuation follow the heuristic lexer above; gaps are scope-aware over delimiter depth (`()`, `[]`, `{}`) and grammar-free enclosing block spans (brace, Python indentation, Ruby/Shell keyword blocks), which are heuristics rather than grammars, so unbalanced delimiters, unusual indentation, or language constructs outside those rules can produce false positives/negatives; matching is leftmost/non-greedy and reports at most one match per file; it live-scans indexed files (with the advisory bloom prefilter, unchanged files proven not to contain literal anchors are skipped; patterns without literal anchors or files with matching anchors still cost live read/tokenization) and uses backtracking over gaps/metavariables with failed-state memoization; repeated wildcard gaps over repeated tokens collapse, but very large files or pathological patterns can still be slower than indexed modes. `--min-shape`/`--min-score` are ignored.
 - **Patch mode is a structural review assistant, not vulnerability detection** — it matches pre-fix token shapes via the heuristic lexer and excludes post-fix signatures; it does not analyze data flow, taint, reachability, sanitization, or semantics, and can miss siblings with different structure or false-positive on unrelated code sharing the shape. Matching covers the diff hunk/context only (`--diff`) or the supplied files (`--before`/`--after`); hunks without both pre- and post-fix code (e.g. new-file patches) return `patch_empty`. Completely identifier- or literal-only changed spans contain no stable keyword/punctuation anchor, so bloom preflight cannot skip files and every indexed file is live-read/tokenized. Currently each file yields at most one best match, and diff parsing handles standard unified hunk text only (no git invocation, timestamps/tabs trimmed heuristically).
 - **Semantic mode is deterministic lexical similarity, not neural embeddings** — no trained model/vectors/IDF/stemming beyond a fixed 17-concept synonym table; ASCII identifier/keyword terms only; common keywords and shared synonyms can cause false positives; it live-scans indexed files on every query, with the advisory bloom prefilter skipping unchanged files proven not to share any query canonical term; files sharing common terms remain candidates, so cost still grows with candidate bytes; `--min-score` default 0.15 is permissive; queries without identifier/keyword terms return no matches. Raw cosine scores above `0.999999999` are snapped to `1.0` so identical vectors pass `--min-score 1.0` and scores never exceed 1.0.
 - **Minimum query size** — queries need at least **4 tokens**; 2–3 token queries return `query_too_short` (`query needs at least 4 tokens`). Files under 4 tokens are skipped. Partial matches need at least 14 contiguous normalized tokens for `qlen >= 14`, or `ceil(0.65 * qlen)` for short queries `< 14` (at least 3 at the 4-token floor), plus `shape >= --min-shape`.
 - **Short-query false positives and cost** — queries under 14 tokens produce zero fingerprints, triggering full-scan verification of every indexed file; tiny shapes like `ID = ID ;` can match many files. A 4-token demo query matched all 5 demo files before `--top`. Use longer snippets, stricter `--min-shape`, or inspect `matched_tokens`/`score`.
 - **Rare-fingerprint recall bound** — candidate retrieval relies on shared fingerprints with `df <= 128`. If at least one query fingerprint matches the index, only postings candidates are verified, so a clone sharing only fingerprints above the cap could be missed. The zero-matched-fingerprint case falls back to scanning all indexed files.
-- **Incremental metadata caveats** — default query validation only checks directory mtime+ctime, so in-place edits of existing files can stay stale until `--incremental`, `gprobe index`, or `--full`/`--refresh`. Metadata diff reuses a file when size, mtime_ns, ctime_ns, and language match; ordinary same-size + same-mtime writes change ctime and are detected, but edits also preserving/restoring ctime (or coarse timestamp granularity/races) can be missed. The rename heuristic still pairs on size+mtime+language and can in theory pair collisions incorrectly. Incremental updates rewrite the entire index and recompute DF/postings; they reuse tokenization/fingerprints, not storage deltas.
+- **Incremental metadata caveats** — default query validation only checks directory mtime+ctime, so in-place edits of existing files can stay stale until `--incremental`, `gprobe index`, or `--full`/`--refresh`. Metadata diff reuses a file when size, mtime_ns, ctime_ns, and language match; ordinary same-size + same-mtime writes change ctime and are detected, but edits also preserving/restoring ctime (or coarse timestamp granularity/races) can be missed. The rename heuristic still pairs on size+mtime+language and can in theory pair collisions incorrectly. Canonical incremental updates rewrite the entire index and recompute DF/postings; they reuse tokenization/fingerprints, not storage deltas. An unchanged run with valid bloom/index skips the rewrite. Opt-in `--delta` updates leave the base index byte-identical and append bounded sidecar ops; queries pay sidecar parse/overlay/reindex cost, and `--delta` falls back to canonical rewrite on directory-layout change, >256 ops, >1 MiB, or write failure. A stale/corrupt delta is ignored rather than failing the query; use `--full`/`--refresh` to compact.
 - **Snapshot cache semantics** — `--trust` skips directory validation and may return stale results, but still requires a structurally valid compatible cache (including acyclic posting chains and bounded metadata) for the same root; corrupt/missing/incompatible cache triggers a full rebuild. `--incremental` conflicts with `--trust`.
 - **Skipped entries** — hidden entries, symlinks (never followed), non-regular files, unreadable directories, invalid-UTF-8 names, empty files, binary-like files (NUL in first 8192 bytes), files >1 MiB, files >12,000 tokens, and files <4 tokens are skipped. Directory depth >64, relative-directory paths >3000 bytes, or full path buffer overflow (4096-byte C buffer; checks at 3900 bytes) are skipped.
 - **Verification cost** — candidate files are re-read and re-tokenized per query; DP is quadratic in query/candidate token counts for non-exact partial candidates. Semantic mode re-tokenizes all indexed files per query.
 - **Cross-language role shapes are lexical, not semantic** — `--cross-language` maps a small audited vocabulary (`function`/`def`/`fn`/`func`/`lambda`, `class`/`struct`/`enum`/`interface`/`type`, `for`/`while`/`loop`/`do`, `if`/`else`/`elif`/`switch`/`case`/`default`/`match`, `return`/`yield`, `try`/`catch`, `throw`, `true`/`false`/`True`/`False`, `None`/`null`/`nil`, a few language-gated words such as Python `except`/`raise`, Ruby `begin`/`rescue`/`ensure`/`elsif`/`unless`/`when`/`until`, shell `until`, and C/C++ `NULL`, plus `=` and identifier-before-`(` calls) to structural roles over the existing lexer. Language-gated words only apply in their listed language; everything else keeps its original token shape. `CALL` uses a previous-token declaration heuristic and can misclassify calls/declarations; statements, scopes, types, and runtime behavior are not analyzed. `GPIDX003` stores no role fingerprints, so `--cross-language` verifies every indexed file live (candidate/verified counts equal file counts), making it slower than indexed default structural search. `kind` and raw exactness still use original tokens, and role matches are advisory structural similarity, **not** semantic equivalence or a cross-language bug/security oracle.
-- **Explainable drift and multi-match are heuristic, context-level aids** — drift aligns tokens, not statements or AST nodes, over the smallest grammar-free block enclosing the match, with query/candidate context capped at 320/480 tokens (and change entries capped at 256, setting `drift.truncated`). Block detection for Ruby/Shell keywords and Python indentation is heuristic (including Ruby's first-token `if`/`unless`/`while`/`until`/`for`/`do` and shell `if/fi`, `for|while|until/done`, `case/esac`); construct forms outside those rules may yield `none` or imperfect spans. `move` pairing requires equal-length delete/insert runs (≥2 tokens) whose shape multisets are reorderings; other reorderings appear as insert/delete. Edge query deletions are labeled `gap` only for partial matches, and aligned-but-renamed tokens are not structural moves. `--per-file N` returns at most N non-overlapping occurrences per file selected by the same score ranking; heavily overlapping shapes or duplicates below the candidate/overlap logic may be under-reported. `--explain`/`--diff` add work only for verified matches and do not change matching, ranking, or the default JSON schema.
-- **Output/format** — scores are rounded to 4 decimals in JSON; `stats.total_matches` is pre-`--top`, `returned` is post-cap. CLI `--top` accepts 1–1000 while the plugin schema caps at 100. The plugin does not expose `--cache`. ANSI output (`--ansi`/`--format ansi`) is a human-readable terminal rendering for structural queries only; `--format ansi` with `--explain` prints drift lines, while `--ansi` alone does not enable drift.
+- **Explainable drift and multi-match are heuristic, context-level aids** — drift aligns tokens, not statements or AST nodes, over the smallest grammar-free block enclosing the match, with query/candidate context capped at 320/480 tokens (and change entries capped at 256, setting `drift.truncated`). Block detection for Ruby/Shell keywords and Python indentation is heuristic (including Ruby's first-token `if`/`unless`/`while`/`until`/`for`/`do` and shell `if/fi`, `for|while|until/done`, `case/esac`); construct forms outside those rules may yield `none` or imperfect spans. `move` pairing requires equal-length delete/insert runs (≥2 tokens) whose shape multisets are reorderings; other reorderings appear as insert/delete. Edge query deletions are labeled `gap` only for partial matches, and aligned-but-renamed tokens are not structural moves. `--per-file N` returns at most N non-overlapping occurrences per file selected by the same score ranking; heavily overlapping shapes or duplicates below the candidate/overlap logic may be under-reported. `--explain`/`--diff` add work only for verified matches and do not change matching, ranking, or the default JSON schema. `--context` windows are computed from the live candidate file's lines after matching (not stored), cap each line at ~240 bytes and replace non-UTF-8 bytes; a match whose file changes between index metadata and read is still reported against the read contents. `--receipt` reports deterministic metadata/counts for the call; it is not a cryptographic signature and does not prove no files changed outside the validated metadata model.
+- **Output/format** — scores are rounded to 4 decimals in JSON; `stats.total_matches` is pre-`--top`, `returned` is post-cap. CLI `--top` accepts 1–1000 while the plugin/MCP schemas cap at 100. The plugin and MCP wrapper do not expose `--cache` or `--delta`. ANSI output (`--ansi`/`--format ansi`) is a human-readable terminal rendering for structural queries only; `--format ansi` with `--explain` prints drift lines, while `--ansi` alone does not enable drift. `--context` and `--receipt` require JSON output and are rejected with ANSI.
 - **Tie ordering** — matches with equal score (and dot product/semantic tie or exactness) are ordered by internal index file id, which follows directory traversal order and can change across rebuilds.
 - **Platform** — POSIX-only C adapter with a 4096-byte path buffer; compiled for Linux aarch64 in the reference environment. Not Windows-portable as written.
-- **Benchmark provenance** — the 30,000-file fixture numbers in this repo were captured on the earlier `GPIDX001` build and were not re-run; treat them as historical baselines, not current measurements. The separate v1.4 real-repository comparison is current for the listed commits/environment but is not a general performance guarantee.
+- **MCP wrapper scope** — the stdio wrapper is a thin local adapter with one tool (`gprobe_search`), stdio newline-delimited JSON-RPC only (no HTTP/SSE, resources, prompts, or server-initiated requests), and a 600-second subprocess timeout per call. It trusts the local `GPROBE_BIN` path and inherits the CLI's cache/security model; it has no authentication or sandboxing of its own. Live MCP client interoperability beyond the in-repo stdio test is not claimed.
+- **Benchmark provenance** — the 30,000-file fixture numbers in this repo were captured on the earlier `GPIDX001` build and were not re-run; treat them as historical baselines, not current measurements. The v1.4 real-repository comparison and v1.8 scaling benchmark are current for the listed commits/environment but are not general performance guarantees. `bench/scaling_gates.json` contains sandbox-specific regression ceilings, not portable speed targets.
 - **Advisory bloom sidecar** — the sidecar is optional and advisory; missing/unreadable/corrupt/stale sidecars fall back to live scans. Its FNV-1a checksum detects accidental corruption only, not tampering. A maliciously crafted valid sidecar could cause false-negative skips (it is local cache data under the same trust model as the index); rebuild with `--full`/`--refresh` for a clean cache. Sidecar generation adds index-build work and disk space (~5.4 MB for the 4,950-file Django tree vs 6.45 MB index). `stats.scanned` means files actually re-read/tokenized after preflight, not all indexed files.
 
 ---
@@ -1085,8 +1247,10 @@ A non-exhaustive public search on 2026-12-22 (GitHub repository search, Sourcegr
 ├── gprobe.build              # Goose build manifest
 ├── opencode-plugin/
 │   └── index.ts              # OpenCode V2 typed `gprobe_search` tool
+├── mcp/
+│   └── gprobe_mcp.py         # Thin MCP stdio JSON-RPC wrapper (stdlib only)
 ├── tests/
-│   ├── run_tests.py          # 47 correctness tests
+│   ├── run_tests.py          # 51 correctness tests
 │   └── ref_impl.py           # Independent brute-force structural + pattern + semantic reference
 ├── bench/
 │   ├── gen_fixture.py        # Synthetic 30k-file corpus generator
@@ -1097,6 +1261,8 @@ A non-exhaustive public search on 2026-12-22 (GitHub repository search, Sourcegr
 │   ├── real_repo_bench.sh    # v1.3-vs-v1.4 real-repository benchmark script
 │   ├── real_repo_pattern.txt # Pattern query for real_repo_bench.sh
 │   ├── real_repo_semantic.py # Semantic query for real_repo_bench.sh
+│   ├── scaling_bench.py      # v1.8 pinned-repo scaling/RSS/no-op benchmark + gates
+│   ├── scaling_gates.json    # Regression ceilings for pinned Flask/Django commits
 │   ├── summarize.py          # Median/p95 table generator
 │   └── results/              # Saved hyperfine JSON exports (pre-upgrade capture)
 └── docs/

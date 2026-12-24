@@ -1347,13 +1347,20 @@ function caller(x) { return square(x); }
   return s;
 }
 ''')
+    write(os.path.join(env.root, "src/nested.js"), '''function walk(n) {
+  if (n <= 1) { return 1; }
+  return n + walk(n - 1);
+}
+''')
     q = os.path.join(env.base, "rec.pat")
     write(q, "function $fn ( ... ) { ... $fn ( ... ) ... }\n")
     doc, _ = env.query_run(query_path=q, extra=["--mode", "pattern", "--top", "20"])
     env.compare_pattern(doc, query_path=q)
-    assert [m["path"] for m in doc["matches"]] == ["src/rec.js"], doc["matches"]
-    m = doc["matches"][0]
+    by_path = {m["path"]: m for m in doc["matches"]}
+    assert set(by_path) == {"src/rec.js", "src/nested.js"}, doc["matches"]
+    m = by_path["src/rec.js"]
     assert m["captures"] == {"fn": "fact"} and m["line"] == 1 and m["language"] == "javascript"
+    assert by_path["src/nested.js"]["captures"] == {"fn": "walk"}
     assert doc["mode"] == "pattern" and doc["query"]["mode"] == "pattern"
     assert doc["query"]["tokens"] == 21 and doc["query"]["pattern_tokens"] == 9
     assert doc["query"]["wildcards"] == 4 and doc["query"]["variables"] == 1
@@ -1361,8 +1368,8 @@ function caller(x) { return square(x); }
     assert abs(m["score"] - round(9 / m["matched_tokens"], 4)) < 1e-9
     assert m["explanation"].startswith("structural token-shape pattern match")
     assert "fn=fact" in m["explanation"]
-    assert doc["stats"]["scanned"] == doc["stats"]["files"] == 3
-    return "relational recursion pattern captures fn; scope-aware gaps reject non-recursive/cross-function matches"
+    assert doc["stats"]["scanned"] == doc["stats"]["files"] == 4
+    return "relational recursion pattern captures fn; scope-aware gaps reject non-recursive/cross-function matches (including nested block at gap start)"
 
 
 def test_pattern_cross_language_and_shape_literals():
@@ -2459,6 +2466,541 @@ def test_cross_language_role_shapes_and_conformance():
     return "cross-language role shapes, both similarity fields, 12-language conformance, gating, and plugin contract"
 
 
+def test_phase4_language_profiles_and_lexer_edges():
+    env = Env()
+    # New dialect profiles: extension mapping, all comment styles, string
+    # tokenization, self-match and cross-language role fields.
+    samples = {
+        "php": ("php", "<?php\n// zzcomment\n# zzcomment\n/* zzcomment */\n"
+                "function zzcode($x) { return \"zzstring\"; }\n"),
+        "csharp": ("cs", "// zzcomment\n/* zzcomment */\n"
+                "class A { string zzcode() { foreach (var x in xs) { return \"zzstring\"; } return \"\"; } }\n"),
+        "kotlin": ("kt", "// zzcomment\n/* zzcomment */\n"
+                "fun zzcode(x: Int): String { return \"zzstring\" }\n"),
+        "swift": ("swift", "// zzcomment\n/* zzcomment */\n"
+                "func zzcode(_ x: Int) -> String { guard x > 0 else { return \"zzstring\" }; return \"zzstring\" }\n"),
+        "sql": ("sql", "-- zzcomment\n/* zzcomment */\n"
+                "SELECT 'zzstring' AS zzcode FROM t WHERE x = 1;\n"),
+        "lua": ("lua", "-- zzcomment\n--[[ zzcomment ]]\n"
+                "local zzcode = [[zzstring]]\nfunction f(x) return x end\n"),
+        "dart": ("dart", "// zzcomment\n/* zzcomment */\n"
+                "String zzcode(int x) => \"zzstring\";\n"),
+        "scala": ("scala", "// zzcomment\n/* zzcomment */\n"
+                "def zzcode(x: Int): String = { \"zzstring\" }\n"),
+    }
+    broot = os.path.join(env.base, "newlangs")
+    for name, (ext, body) in samples.items():
+        write(os.path.join(broot, "sample." + ext), body)
+    bcache = os.path.join(env.base, "newlangs.gpb")
+    for name, (ext, body) in samples.items():
+        q = os.path.join(env.base, "q-" + name + "." + ext)
+        write(q, body)
+        doc, _ = env.run(["query", broot, "--query", q, "--cache", bcache,
+                          "--cross-language", "--top", "20", "--refresh"])
+        assert doc["query"]["language"] == name, (name, doc["query"])
+        assert doc["query"]["cross_language"] is True, name
+        own = [m for m in doc["matches"] if m["path"] == "sample." + ext]
+        assert own, (name, doc["matches"])
+        m = own[0]
+        assert m["kind"] == "exact" and m["token_shape"] == 1.0 and m["role_shape"] == 1.0, (name, m)
+        assert "cross-language structural similarity, not semantic equivalence" in m["explanation"], name
+
+    # Pattern probes prove comments/strings are not tokenized as identifiers
+    # and that every new profile still exposes real code tokens.
+    def pattern_probe(probe, root, cache, query_name=None, lang=".js"):
+        qp = os.path.join(env.base, query_name or ("probe-" + probe.replace(" ", "_").replace("/", "s") + lang))
+        write(qp, probe + "\n")
+        return env.run(["query", root, "--query", qp, "--cache", cache,
+                        "--mode", "pattern", "--top", "30", "--trust"])[0]
+
+    got_code = pattern_probe("zzcode", broot, bcache)
+    assert sorted(m["path"] for m in got_code["matches"]) == [
+        "sample.cs", "sample.dart", "sample.kt", "sample.lua",
+        "sample.php", "sample.scala", "sample.sql", "sample.swift"], got_code
+    assert pattern_probe("zzcomment", broot, bcache)["matches"] == []
+    assert pattern_probe("zzstring", broot, bcache)["matches"] == []
+
+    # Kotlin `fun` normalizes to FUNC_DECL like JavaScript `function` while
+    # token_shape still records the lexical difference.
+    kroot = os.path.join(env.base, "kotlin-role")
+    write(os.path.join(kroot, "k.kt"), "fun flow() { return }\n")
+    qjs = os.path.join(env.base, "flow.js")
+    write(qjs, "function flow() { return }\n")
+    kdoc, _ = env.run(["query", kroot, "--query", qjs, "--cache",
+                       os.path.join(env.base, "kotlin-role.gpb"),
+                       "--cross-language", "--min-shape", "0.98", "--refresh"])
+    assert kdoc["matches"], kdoc
+    km = kdoc["matches"][0]
+    assert km["path"] == "k.kt" and km["kind"] == "renamed", km
+    assert km["role_shape"] == 1.0 and abs(km["token_shape"] - 6 / 7) < 2e-3, km
+
+    # Extension aliases and shebang detection for the new profiles.
+    alias_root = os.path.join(env.base, "aliases")
+    aliases = {
+        "alias.phtml": ("php", "<?php\nfunction zzcode() { return 1; }\n"),
+        "alias.csx": ("csharp", "string zzcode() { return \"x\"; }\n"),
+        "alias.kts": ("kotlin", "fun zzcode() { return }\n"),
+        "alias.sc": ("scala", "def zzcode(): Int = 1\n"),
+        "php_sh.txt": ("php", "#!/usr/bin/env php\nfunction zzcode() { return 1; }\n"),
+        "lua_sh.txt": ("lua", "#!/usr/bin/env lua\nlocal zzcode = [[x]]\n"),
+    }
+    for rel, (lang, body) in aliases.items():
+        write(os.path.join(alias_root, rel), body)
+    acache = os.path.join(env.base, "aliases.gpb")
+    for rel, (lang, body) in aliases.items():
+        doc, _ = env.run(["query", alias_root, "--query",
+                          os.path.join(alias_root, rel), "--cache", acache,
+                          "--top", "20", "--refresh"])
+        assert doc["query"]["language"] == lang, (rel, doc["query"])
+        own = [m for m in doc["matches"] if m["path"] == rel]
+        assert own and own[0]["kind"] == "exact", (rel, doc["matches"])
+
+    # Lexer edge fixtures: explicit token counts plus pattern probes.
+    eroot = os.path.join(env.base, "edges")
+    edges = {
+        "f.py": ("python", 6, "x = f\"hello {y} # zzcomment zzstring\"\n"
+                  "y = rf\"\"\"raw {z}\"\"\"\n# zzcomment\n"),
+        "r.js": ("javascript", 17, "const re = /a\\/b[/]c/gi;\n"
+                  "const div = a / b;\n"
+                  "const t = `hi ${x} zzstring`;\n// zzcomment\n"),
+        "a.rs": ("rust", 10, "let s = r#\"raw \"quoted\" // zzcomment zzstring\"#;\n"
+                  "let t = br\"bytes\";\n// zzcomment\n"),
+        "a.java": ("java", 5, "String s = \"\"\"\n"
+                    "  hello \"quoted\" // zzcomment zzstring\n  \"\"\";\n"),
+        "a.sql": ("sql", 13, "-- zzcomment\n/* zzcomment */\n"
+                   "SELECT 'a''b' AS zzcode, 'zzstring' FROM t WHERE x = 1;\n"),
+        "a.lua": ("lua", 16, "--[[\nzzcomment zzstring\n]]\n"
+                   "local s = [[hello ]]\nlocal t = 'x'\n-- zzcomment\n"
+                   "function f(x) return x end\n"),
+        "a.sh": ("shell", 4, "cat <<EOF\nzzcomment zzstring\n"
+                  "function zzfake() { }\nEOF\necho done # zzcomment\n"),
+    }
+    for rel, (lang, ntok, body) in edges.items():
+        write(os.path.join(eroot, rel), body)
+    ecache = os.path.join(env.base, "edges.gpb")
+    for rel, (lang, ntok, body) in edges.items():
+        doc, _ = env.run(["query", eroot, "--query",
+                          os.path.join(eroot, rel), "--cache", ecache,
+                          "--top", "20", "--refresh"])
+        assert doc["query"]["language"] == lang, (rel, doc["query"])
+        assert doc["query"]["tokens"] == ntok, (rel, ntok, doc["query"])
+        own = [m for m in doc["matches"] if m["path"] == rel]
+        assert own and own[0]["kind"] == "exact", (rel, doc["matches"])
+    assert pattern_probe("zzcomment", eroot, ecache)["matches"] == []
+    assert pattern_probe("zzstring", eroot, ecache)["matches"] == []
+    assert pattern_probe("quoted", eroot, ecache)["matches"] == []
+    assert pattern_probe("zzfake", eroot, ecache)["matches"] == []
+    divm = pattern_probe("a / b", eroot, ecache)
+    assert [(m["path"], m["line"]) for m in divm["matches"]] == [("r.js", 2)], divm
+    echom = pattern_probe("echo done", eroot, ecache)
+    assert [(m["path"], m["line"]) for m in echom["matches"]] == [("a.sh", 5)], echom
+
+    # New language profiles keep the GPIDX003 index format.
+    idx, _ = env.run(["index", broot, "--cache", bcache, "--full"])
+    assert idx["schema"] == "gprobe.index.v1" and idx["files"] == 8, idx
+    return "8 new dialect profiles (comments/strings/aliases/shebangs), Kotlin role alignment, and lexer edge fixtures"
+
+
+
+def test_agent_context_span_receipt_and_plugin():
+    env = Env()
+    header = "const headerValue = 1;\n"
+    footer = "const footerValue = 2;\n"
+    write(os.path.join(env.root, "src/a.ts"), header + TARGET + footer)
+    write(os.path.join(env.root, "src/b.ts"),
+          "const unrelatedValue = 7;\nconst secondValue = 8;\n"
+          "const thirdValue = 9;\nconst fourthValue = 10;\n")
+
+    # Default structural schema remains unchanged without agent options.
+    plain, _ = env.run(["query", env.root, "--query", env.query,
+                        "--cache", env.cache, "--top", "5", "--refresh"])
+    assert set(plain) == {"schema", "ok", "mode", "query", "matches", "stats"}
+    assert "context_lines" not in plain["query"]
+    assert all("span" not in m and "context" not in m for m in plain["matches"])
+    assert all(m["path"] != "src/b.ts" for m in plain["matches"])
+
+    # --context adds gated query.context_lines plus span/context per match.
+    doc, _ = env.run(["query", env.root, "--query", env.query,
+                      "--cache", env.cache, "--top", "5", "--trust",
+                      "--context", "1", "--receipt"])
+    assert doc["query"]["context_lines"] == 1, doc["query"]
+    m = doc["matches"][0]
+    assert m["path"] == "src/a.ts"
+    assert m["span"] == {"start_line": 2, "end_line": 11}, m["span"]
+    cx = m["context"]
+    assert cx["start_line"] == 1 and cx["end_line"] == 12, cx
+    assert [cl["line"] for cl in cx["lines"]] == list(range(1, 13)), cx
+    assert [cl["matched"] for cl in cx["lines"]] == [False] + [True] * 10 + [False], cx
+    assert cx["lines"][0]["text"] == "const headerValue = 1;", cx["lines"][0]
+    assert cx["lines"][-1]["text"] == "const footerValue = 2;", cx["lines"][-1]
+    assert set(cx["lines"][1]) == {"line", "text", "matched"}
+
+    # Receipt is gated, deterministic, and reports snapshot/prefilter counts.
+    r = doc["receipt"]
+    assert set(r) == {"deterministic", "ordering", "index", "prefilter"}, r
+    assert r["deterministic"] is True
+    assert r["ordering"] == "score desc, exact desc, fid asc, line asc"
+    assert set(r["index"]) == {"format", "version", "snapshot", "bytes", "files", "dirs"}
+    assert r["index"]["format"] == "GPIDX003" and r["index"]["version"] == 3, r["index"]
+    assert r["index"]["snapshot"].startswith("fnv64:") and len(r["index"]["snapshot"]) == 22
+    assert r["index"]["bytes"] == doc["stats"]["index_bytes"]
+    assert r["index"]["files"] == doc["stats"]["files"] == 2
+    assert r["index"]["dirs"] == doc["stats"]["dirs"]
+    assert set(r["prefilter"]) == {"strategy", "candidates", "verified", "skipped"}
+    assert r["prefilter"]["strategy"] == "fingerprint_postings", r["prefilter"]
+    assert r["prefilter"]["candidates"] == doc["stats"]["candidates"] == 1
+    assert r["prefilter"]["verified"] == doc["stats"]["verified"] == 1
+    assert r["prefilter"]["skipped"] == 1, r["prefilter"]
+    doc2, _ = env.run(["query", env.root, "--query", env.query,
+                       "--cache", env.cache, "--top", "5", "--trust",
+                       "--context", "1", "--receipt"])
+    assert doc2["receipt"] == r, (doc2["receipt"], r)
+
+    # context=0 returns only the matched span lines.
+    zero, _ = env.run(["query", env.root, "--query", env.query,
+                       "--cache", env.cache, "--top", "1", "--trust",
+                       "--context", "0"])
+    zm = zero["matches"][0]
+    assert zero["query"]["context_lines"] == 0
+    assert zm["span"] == {"start_line": 2, "end_line": 11}
+    assert [cl["line"] for cl in zm["context"]["lines"]] == list(range(2, 12))
+    assert all(cl["matched"] for cl in zm["context"]["lines"])
+    assert "receipt" not in zero
+
+    # Long/UTF-8 context lines truncate to <=240 bytes with an ellipsis and
+    # remain valid UTF-8 JSON.
+    lroot = os.path.join(env.base, "longctx")
+    lq = os.path.join(env.base, "longq.ts")
+    long_body = ("function zzLongName(alpha, beta, gamma) {\n"
+                 "  const s = \"" + ("é" * 200) + "\"; // tail\n}\n")
+    write(os.path.join(lroot, "long.ts"), long_body)
+    write(lq, "function zzLongName(alpha, beta, gamma) {\n")
+    ldoc, _ = env.run(["query", lroot, "--query", lq, "--cache",
+                       os.path.join(env.base, "longctx.gpb"),
+                       "--context", "1", "--refresh"])
+    lcx = ldoc["matches"][0]["context"]
+    long_line = [cl for cl in lcx["lines"] if cl["line"] == 2][0]
+    assert long_line["text"].endswith("..."), long_line["text"][-30:]
+    assert len(long_line["text"].encode("utf-8")) <= 240, len(long_line["text"].encode("utf-8"))
+
+    # Pattern/semantic/cross-language receipts use their own strategies and
+    # consistent index/prefilter schema.
+    patq = os.path.join(env.base, "probe.pat")
+    write(patq, "computeBackoffWindow\n")
+    pdoc, _ = env.run(["query", env.root, "--query", patq, "--cache", env.cache,
+                       "--mode", "pattern", "--receipt", "--trust", "--top", "5"])
+    pr = pdoc["receipt"]
+    assert pr["ordering"] == "score desc, run asc, fid asc"
+    assert pr["prefilter"]["strategy"] == "token_floor_bloom_raw_anchors", pr
+    assert pr["prefilter"]["candidates"] == pdoc["stats"]["files"] == 2
+    assert pr["prefilter"]["verified"] == pdoc["stats"]["scanned"]
+    assert pr["prefilter"]["skipped"] == 1, pr
+    assert pr["index"]["snapshot"] == r["index"]["snapshot"]
+    pdoc2, _ = env.run(["query", env.root, "--query", patq, "--cache", env.cache,
+                        "--mode", "pattern", "--receipt", "--trust", "--top", "5"])
+    assert pdoc2["receipt"] == pr
+
+    sdoc, _ = env.run(["query", env.root, "--query", env.query, "--cache",
+                       env.cache, "--mode", "semantic", "--receipt",
+                       "--trust", "--top", "5"])
+    sr = sdoc["receipt"]
+    assert sr["ordering"] == "score desc, dot desc, fid asc"
+    assert sr["prefilter"]["strategy"] == "bloom_lexical_anchors"
+    assert sr["prefilter"]["candidates"] == sdoc["stats"]["files"] == 2
+    assert sr["prefilter"]["verified"] == sdoc["stats"]["scanned"]
+    assert 0 <= sr["prefilter"]["skipped"] <= 2
+
+    cdoc, _ = env.run(["query", env.root, "--query", env.query, "--cache",
+                       env.cache, "--cross-language", "--receipt",
+                       "--trust", "--top", "5"])
+    cr = cdoc["receipt"]
+    assert cr["prefilter"]["strategy"] == "full_scan_cross_language"
+    assert cr["prefilter"]["candidates"] == cdoc["stats"]["files"] == 2
+    assert cr["prefilter"]["skipped"] == 0
+    assert cr["prefilter"]["verified"] == cdoc["stats"]["verified"]
+
+    # Patch receipts retain patch ordering and count both preflight skips
+    # and the excluded diff target as skipped files.
+    before = os.path.join(env.base, "before.ts")
+    after = os.path.join(env.base, "after.ts")
+    write(before, TARGET)
+    write(after, TARGET.replace("wait * 2", "wait * 3"))
+    pdiff, _ = env.run(["patch", env.root, "--before", before, "--after", after,
+                        "--cache", env.cache, "--receipt", "--trust", "--top", "5"])
+    prc = pdiff["receipt"]
+    assert set(prc) == {"deterministic", "ordering", "index", "prefilter"}
+    assert prc["deterministic"] is True
+    assert prc["ordering"] == "score desc, run desc, fid asc, line asc"
+    assert set(prc["index"]) == {"format", "version", "snapshot", "bytes", "files", "dirs"}
+    assert set(prc["prefilter"]) == {"strategy", "candidates", "verified", "skipped"}
+    assert prc["prefilter"]["strategy"] == "full_scan_no_anchors", prc["prefilter"]
+    assert prc["prefilter"]["candidates"] == pdiff["stats"]["files"] == 2
+    assert prc["prefilter"]["verified"] == pdiff["stats"]["scanned"]
+    assert prc["prefilter"]["skipped"] == (
+        pdiff["stats"]["preflight_skipped"] + pdiff["stats"]["excluded_files"]), prc
+    assert prc["index"]["snapshot"] == r["index"]["snapshot"]
+    pdiff2, _ = env.run(["patch", env.root, "--before", before, "--after", after,
+                         "--cache", env.cache, "--receipt", "--trust", "--top", "5"])
+    assert pdiff2["receipt"] == prc
+
+    # Option validation and gating.
+    for bad in (["--context", "21"], ["--context", "-1"], ["--context", "x"],
+                ["--context"], ["--context", "1", "--format", "ansi"],
+                ["--receipt", "--format", "ansi"],
+                ["--context", "1", "--mode", "semantic"],
+                ["--context", "1", "--mode", "pattern"]):
+        err, rc = env.run(["query", env.root, "--query", env.query,
+                           "--cache", env.cache] + bad, expect_ok=False)
+        assert rc == 2 and err["error"]["code"] == "usage", (bad, err)
+    err, rc = env.run(["index", env.root, "--cache", env.cache, "--context", "1"],
+                      expect_ok=False)
+    assert rc == 2 and err["error"]["code"] == "usage", err
+    err, rc = env.run(["index", env.root, "--cache", env.cache, "--receipt"],
+                      expect_ok=False)
+    assert rc == 2 and err["error"]["code"] == "usage", err
+    err, rc = env.run(["patch", env.root, "--before", before, "--after", after,
+                       "--cache", env.cache, "--context", "1"], expect_ok=False)
+    assert rc == 2 and err["error"]["code"] == "usage", err
+
+    plugin = open(os.path.join(HERE, "..", "opencode-plugin", "index.ts"),
+                  encoding="utf-8").read()
+    for needle in (
+        "interface GprobeSpan", "interface GprobeContextLine",
+        "interface GprobeReceipt", "span?: GprobeSpan",
+        "context?: GprobeContext", "receipt?: GprobeReceipt",
+        "context_lines?: number", "context?: number", "receipt?: boolean",
+        'args.push("--context"', 'args.push("--receipt")',
+        "context must be an integer from 0 to 20.",
+        "context is not valid with patch inputs.",
+        "context is only valid in structural mode.",
+        "appendReceipt", "span: lines",
+    ):
+        assert needle in plugin, f"plugin missing {needle}"
+    return "context/span/truncation, deterministic receipts across all modes, gating, and plugin contract"
+
+
+
+
+def test_phase4_mcp_stdio_wrapper():
+    env = Env()
+    write(os.path.join(env.root, "src/a.ts"),
+          "const headerValue = 1;\n" + TARGET + "const footerValue = 2;\n")
+    write(os.path.join(env.root, "src/b.ts"),
+          "const unrelatedValue = 7;\nconst secondValue = 8;\n")
+    wrapper = os.path.join(HERE, "..", "mcp", "gprobe_mcp.py")
+    assert os.path.isfile(wrapper)
+    before = os.path.join(env.base, "before.ts")
+    after = os.path.join(env.base, "after.ts")
+    write(before, TARGET)
+    write(after, TARGET.replace("wait * 2", "wait * 3"))
+    cache_dir = os.path.join(env.base, "mcp-cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    cenv = dict(os.environ)
+    cenv["GPROBE_BIN"] = GPROBE
+    cenv["GPROBE_CACHE_DIR"] = cache_dir
+
+    requests = [
+        {"jsonrpc": "2.0", "id": "init",
+         "method": "initialize",
+         "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                    "clientInfo": {"name": "test", "version": "1"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+         "params": {"name": "gprobe_search", "arguments": {
+             "root": env.root, "snippet": TARGET, "top": 3,
+             "context": 1, "receipt": True}}},
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+         "params": {"name": "gprobe_search", "arguments": {
+             "root": env.root, "snippet": TARGET, "top": 3,
+             "context": 1, "receipt": True, "format": "markdown"}}},
+        {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+         "params": {"name": "gprobe_search", "arguments": {
+             "root": env.root, "before_path": before, "after_path": after,
+             "receipt": True, "top": 3}}},
+        {"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+         "params": {"name": "gprobe_search", "arguments": {"root": env.root}}},
+        {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+         "params": {"name": "gprobe_search", "arguments": {
+             "root": env.root, "snippet": TARGET, "context": 21}}},
+        {"jsonrpc": "2.0", "id": 8, "method": "tools/call",
+         "params": {"name": "other_tool", "arguments": {}}},
+        {"jsonrpc": "2.0", "id": 9, "method": "ping"},
+        {"jsonrpc": "2.0", "id": 10, "method": "tools/call",
+         "params": {"name": "gprobe_search", "arguments": {
+             "root": env.root, "snippet": TARGET,
+             "explain": True, "mode": "semantic"}}},
+    ]
+    payload = "\n".join(json.dumps(r) for r in requests) + "\n"
+    p = subprocess.run([sys.executable, wrapper], input=payload, capture_output=True,
+                       text=True, env=cenv, cwd=env.base, timeout=120)
+    assert p.returncode == 0, (p.returncode, p.stderr)
+    lines = [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
+    assert len(lines) == 10, (len(lines), p.stdout[:1000], p.stderr)
+    by_id = {r["id"]: r for r in lines}
+    init = by_id["init"]["result"]
+    assert init["protocolVersion"] == "2025-06-18"
+    assert init["serverInfo"]["name"] == "gprobe-mcp"
+    assert "tools" in init["capabilities"]
+    tools = by_id[2]["result"]["tools"]
+    assert [t["name"] for t in tools] == ["gprobe_search"], tools
+    schema = tools[0]["inputSchema"]
+    assert schema["additionalProperties"] is False
+    for prop in ("root", "query_path", "snippet", "diff_path", "before_path",
+                 "after_path", "mode", "refresh", "full", "incremental",
+                 "trust_index", "top", "min_shape", "min_score", "explain",
+                 "diff", "per_file", "cross_language", "context", "receipt",
+                 "format"):
+        assert prop in schema["properties"], prop
+    assert schema["properties"]["context"]["minimum"] == 0
+    assert schema["properties"]["context"]["maximum"] == 20
+    assert schema["properties"]["receipt"]["type"] == "boolean"
+
+    r3 = by_id[3]["result"]
+    assert not r3.get("isError"), r3
+    doc = json.loads(r3["content"][0]["text"])
+    assert doc["schema"] == "gprobe.result.v1" and doc["ok"] is True
+    assert doc["matches"][0]["path"] == "src/a.ts"
+    assert doc["matches"][0]["span"] == {"start_line": 2, "end_line": 11}
+    assert doc["query"]["context_lines"] == 1
+    assert doc["receipt"]["deterministic"] is True
+    assert doc["receipt"]["prefilter"]["candidates"] >= 1
+    assert len(doc["receipt"]["index"]["snapshot"]) == 22
+
+    r4 = by_id[4]["result"]
+    assert not r4.get("isError"), r4
+    md = r4["content"][0]["text"]
+    assert md.startswith("# gprobe structural results"), md[:100]
+    assert md.count("span: lines 2-11") == 1, md
+    assert "Receipt: deterministic=true" in md, md
+    assert "> " in md and "|" in md, md
+
+    r5 = by_id[5]["result"]
+    assert not r5.get("isError"), r5
+    pd = json.loads(r5["content"][0]["text"])
+    assert pd["mode"] == "patch" and pd["matches"][0]["path"] == "src/a.ts"
+    assert pd["receipt"]["ordering"] == "score desc, run desc, fid asc, line asc"
+
+    r6 = by_id[6]["result"]
+    assert r6["isError"] is True
+    e6 = json.loads(r6["content"][0]["text"])
+    assert e6["ok"] is False and e6["error"]["code"] == "missing_query", e6
+    r7 = by_id[7]["result"]
+    assert r7["isError"] is True
+    assert json.loads(r7["content"][0]["text"])["error"]["code"] == "invalid_options"
+    assert by_id[8]["error"]["code"] == -32602
+    assert by_id[9]["result"] == {}
+    r10 = by_id[10]["result"]
+    assert r10["isError"] is True
+    assert json.loads(r10["content"][0]["text"])["error"]["code"] == "invalid_options"
+    # Snippet tempfile must be removed after the call.
+    leftovers = [f for f in os.listdir(tempfile.gettempdir())
+                 if f.startswith("gprobe-mcp-")]
+    assert not leftovers, leftovers
+    return "MCP stdio initialize/list/call, context+receipt, Markdown, patch, errors, offline adapter"
+
+
+
+
+def test_phase4_delta_index_sidecar():
+    env = Env()
+    write(os.path.join(env.root, "src/a.ts"), TARGET)
+    write(os.path.join(env.root, "src/b.ts"),
+          "const unrelatedValue = 7;\nconst secondValue = 8;\n")
+    def run_cmd(args):
+        return subprocess.run([GPROBE] + args, capture_output=True, text=True,
+                              timeout=120)
+
+    cache = os.path.join(env.base, "delta-cache.gpb")
+    delta_path = cache + ".delta"
+    q = os.path.join(env.base, "q.ts")
+    write(q, TARGET)
+
+    r = run_cmd(["index", env.root, "--cache", cache, "--full"])
+    assert r.returncode == 0, r.stderr
+    d0 = json.loads(r.stdout)
+    assert d0["ok"] and d0["mode"] == "rebuilt"
+    base_bytes = open(cache, "rb").read()
+    assert not os.path.exists(delta_path)
+
+    # Overwrite one file, add another: delta should leave the GPIDX003 base
+    # untouched and record only the changed records in the sidecar.
+    write(os.path.join(env.root, "src/a.ts"), RENAMED)
+    write(os.path.join(env.root, "src/c.ts"), TARGET)
+    r = run_cmd(["index", env.root, "--cache", cache, "--delta"])
+    assert r.returncode == 0, r.stderr
+    d1 = json.loads(r.stdout)
+    assert d1["ok"] and d1["mode"] == "updated", d1
+    assert open(cache, "rb").read() == base_bytes
+    assert os.path.isfile(delta_path) and os.path.getsize(delta_path) > 0
+
+    r1 = run_cmd(["query", env.root, "--query", q, "--cache", cache,
+                     "--top", "5", "--receipt"])
+    r2 = run_cmd(["query", env.root, "--query", q, "--cache", cache,
+                     "--top", "5", "--receipt"])
+    assert r1.returncode == 0, r1.stderr
+    q1 = json.loads(r1.stdout)
+    q2 = json.loads(r2.stdout)
+    assert q1["ok"] and q1["stats"]["index"] == "loaded", q1
+    paths = sorted(m["path"] for m in q1["matches"])
+    assert paths == ["src/a.ts", "src/c.ts"], paths
+    assert q1["receipt"]["index"]["snapshot"] == q2["receipt"]["index"]["snapshot"]
+    assert q1["matches"] == q2["matches"]
+
+    # Append another delta update (edit existing + remove a file).
+    changed = """function changedProbe(items, limit) {
+  let total = 0;
+  for (let i = 0; i < items.length; i++) {
+    total = total + items[i];
+    if (total > limit) { break; }
+  }
+  return total;
+}
+"""
+    write(os.path.join(env.root, "src/c.ts"), changed)
+    os.unlink(os.path.join(env.root, "src/a.ts"))
+    r = run_cmd(["index", env.root, "--cache", cache, "--incremental",
+                    "--delta"])
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout)["mode"] == "updated"
+    assert open(cache, "rb").read() == base_bytes
+    q2_path = os.path.join(env.base, "q2.ts")
+    write(q2_path, changed)
+    q3 = json.loads(run_cmd(["query", env.root, "--query", q2_path, "--cache", cache,
+                                "--top", "5"]).stdout)
+    assert "src/c.ts" in [m["path"] for m in q3["matches"]], q3
+    q3_old = json.loads(run_cmd(["query", env.root, "--query", q, "--cache", cache,
+                                    "--top", "5"]).stdout)
+    assert all(m["path"] != "src/a.ts" for m in q3_old["matches"]), q3_old
+
+    # A directory-layout change cannot be layered as a delta; gprobe falls
+    # back to a canonical GPIDX003 rewrite and removes the sidecar.
+    os.makedirs(os.path.join(env.root, "src/sub"))
+    write(os.path.join(env.root, "src/sub/d.ts"), TARGET)
+    r = run_cmd(["index", env.root, "--cache", cache, "--delta"])
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout)["mode"] == "updated"
+    assert not os.path.exists(delta_path)
+    assert open(cache, "rb").read() != base_bytes
+
+    # A corrupt sidecar is ignored; the next query repairs the cache from
+    # the live tree rather than serving deltas it cannot authenticate.
+    with open(delta_path, "wb") as f:
+        f.write(b"not a real delta file")
+    q4 = json.loads(run_cmd(["query", env.root, "--query", q, "--cache", cache,
+                                "--top", "5"]).stdout)
+    assert q4["ok"]
+    assert "src/sub/d.ts" in [m["path"] for m in q4["matches"]], q4
+
+    bad_q = run_cmd(["query", env.root, "--query", q, "--cache", cache,
+                        "--delta"])
+    assert bad_q.returncode != 0 and json.loads(bad_q.stdout)["error"]["code"] == "usage"
+    bad_f = run_cmd(["index", env.root, "--cache", cache, "--delta", "--full"])
+    assert bad_f.returncode != 0 and json.loads(bad_f.stdout)["error"]["code"] == "usage"
+    return "delta sidecar write, query overlay, append/delete, fallback, corrupt-sidecar recovery, gating"
+
+
+
 TESTS = [
     test_empty_dir,
     test_no_match,
@@ -2507,6 +3049,10 @@ TESTS = [
     test_drift_blocks_python_ruby_shell_and_gap,
     test_multimatch_per_file_options_and_plugin_contract,
     test_cross_language_role_shapes_and_conformance,
+    test_phase4_language_profiles_and_lexer_edges,
+    test_agent_context_span_receipt_and_plugin,
+    test_phase4_mcp_stdio_wrapper,
+    test_phase4_delta_index_sidecar,
 ]
 
 

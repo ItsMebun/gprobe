@@ -4,11 +4,17 @@
 // Everything except POSIX directory primitives (open/read/close dir, lstat)
 // lives in Goose.
 //
-//   gprobe index <root> [--cache <file>] [--incremental] [--full] [--refresh]
+//   gprobe index <root> [--cache <file>] [--incremental] [--delta]
+//                    [--full] [--refresh]
 //   gprobe query <root> --query <file> [--cache <file>] [--top N]
 //                    [--min-shape 0.65] [--min-score 0.15]
-//                    [--mode structural|semantic]
+//                    [--mode structural|pattern|semantic]
+//                    [--explain] [--diff] [--per-file N] [--cross-language]
+//                    [--context 0..20] [--receipt] [--format json|ansi]
 //                    [--refresh] [--full] [--incremental] [--trust]
+//   gprobe patch <root> (--diff <file> | --before <file> --after <file>)
+//                    [--cache <file>] [--top N] [--min-shape 0.65]
+//                    [--min-score 0.15] [--receipt] ...
 //   gprobe version
 //
 // This is a heuristic tokenizer / lexical clone search tool, not a parser,
@@ -41,12 +47,17 @@ let MIN_PARTIAL_TOKENS = 14;
 let INDEX_VERSION = 3;
 let INDEX_MAGIC = "GPIDX003";
 let BLOOM_MAGIC = "GPBLM005";
+let DELTA_MAGIC = "GPDLT001";
+let DELTA_MAX_OPS = 256;
+let DELTA_MAX_BYTES = 1048576;
 let BLOOM_TOKEN_BITS = 4096;
 let BLOOM_WORD_BITS = 4096;
 let BLOOM_TOKEN_BYTES = 512;
 let BLOOM_WORD_BYTES = 512;
 let BLOOM_BYTES = 1024;
 let MIN_SCORE = 0.15;
+let MAX_CONTEXT_LINES = 20;
+let MAX_CONTEXT_LINE_BYTES = 240;
 let SEM_KEYWORD_WEIGHT = 0.15;
 let SEM_ID_WEIGHT = 1.0;
 
@@ -64,7 +75,15 @@ let LANG_SHELL = 9;
 let LANG_YAML = 10;
 let LANG_TOML = 11;
 let LANG_RUBY = 12;
-let LANG_MAX = 12;
+let LANG_PHP = 13;
+let LANG_CSHARP = 14;
+let LANG_KOTLIN = 15;
+let LANG_SWIFT = 16;
+let LANG_SQL = 17;
+let LANG_LUA = 18;
+let LANG_DART = 19;
+let LANG_SCALA = 20;
+let LANG_MAX = 20;
 
 // ---------------------------------------------------------------------------
 // small helpers
@@ -134,6 +153,14 @@ fn detect_language(path: const u8[:]) -> i32 {
     if ext_eq(ext, "yaml") || ext_eq(ext, "yml") { return LANG_YAML; }
     if ext_eq(ext, "toml") { return LANG_TOML; }
     if ext_eq(ext, "rb") || ext_eq(ext, "rake") || ext_eq(ext, "gemspec") { return LANG_RUBY; }
+    if ext_eq(ext, "php") || ext_eq(ext, "phtml") { return LANG_PHP; }
+    if ext_eq(ext, "cs") || ext_eq(ext, "csx") { return LANG_CSHARP; }
+    if ext_eq(ext, "kt") || ext_eq(ext, "kts") { return LANG_KOTLIN; }
+    if ext_eq(ext, "swift") { return LANG_SWIFT; }
+    if ext_eq(ext, "sql") { return LANG_SQL; }
+    if ext_eq(ext, "lua") { return LANG_LUA; }
+    if ext_eq(ext, "dart") { return LANG_DART; }
+    if ext_eq(ext, "scala") || ext_eq(ext, "sc") { return LANG_SCALA; }
     return LANG_UNKNOWN;
 }
 
@@ -150,14 +177,32 @@ fn lang_name(lang: i32) -> const u8[:] {
     if lang == LANG_YAML { return "yaml"; }
     if lang == LANG_TOML { return "toml"; }
     if lang == LANG_RUBY { return "ruby"; }
+    if lang == LANG_PHP { return "php"; }
+    if lang == LANG_CSHARP { return "csharp"; }
+    if lang == LANG_KOTLIN { return "kotlin"; }
+    if lang == LANG_SWIFT { return "swift"; }
+    if lang == LANG_SQL { return "sql"; }
+    if lang == LANG_LUA { return "lua"; }
+    if lang == LANG_DART { return "dart"; }
+    if lang == LANG_SCALA { return "scala"; }
     return "unknown";
 }
 
-// 1 = C-style // and /* */ comments; 2 = # line comments; 0 = fallback both.
+// Comment profile: 0 = fallback // + # + /* */; 1 = C-style // and /* */;
+// 2 = # line comments; 3 = PHP // + # + /* */; 4 = SQL -- and /* */;
+// 5 = Lua -- and --[[ ]] block comments.
 fn lang_comment_style(lang: i32) -> i32 {
     if lang == LANG_PYTHON || lang == LANG_SHELL || lang == LANG_YAML ||
        lang == LANG_TOML || lang == LANG_RUBY { return 2; }
-    if lang >= LANG_C && lang <= LANG_GO { return 1; }
+    if lang == LANG_C || lang == LANG_CPP || lang == LANG_JAVA ||
+       lang == LANG_TS || lang == LANG_JS || lang == LANG_RUST ||
+       lang == LANG_GO || lang == LANG_CSHARP || lang == LANG_KOTLIN ||
+       lang == LANG_SWIFT || lang == LANG_DART || lang == LANG_SCALA {
+        return 1;
+    }
+    if lang == LANG_PHP { return 3; }
+    if lang == LANG_SQL { return 4; }
+    if lang == LANG_LUA { return 5; }
     return 0;
 }
 
@@ -192,6 +237,8 @@ fn shebang_interp_language(name: const u8[:]) -> i32 {
         return LANG_SHELL;
     }
     if lower_prefix_eq(name, "ruby") { return LANG_RUBY; }
+    if lower_prefix_eq(name, "php") { return LANG_PHP; }
+    if lower_prefix_eq(name, "lua") { return LANG_LUA; }
     if lower_eq(name, "node") || lower_eq(name, "nodejs") ||
        lower_eq(name, "deno") || lower_eq(name, "bun") {
         return LANG_JS;
@@ -643,6 +690,34 @@ fn append_dec(out: u8[>..]&, v: i64) {
 // language-aware lexer and token-shape fingerprints
 // ---------------------------------------------------------------------------
 
+fn js_regex_allowed(norm: const u32[:]) -> bool {
+    if norm.len == 0 { return true; }
+    let p = norm[norm.len - 1];
+    if p == 512 + '(' || p == 512 + '[' || p == 512 + '{' ||
+       p == 512 + ',' || p == 512 + ';' || p == 512 + ':' ||
+       p == 512 + '=' || p == 512 + '!' || p == 512 + '&' ||
+       p == 512 + '|' || p == 512 + '?' || p == 512 + '+' ||
+       p == 512 + '-' || p == 512 + '*' || p == 512 + '%' ||
+       p == 512 + '<' || p == 512 + '>' || p == 512 + '~' ||
+       p == 512 + '^' {
+        return true;
+    }
+    if p == 101 || p == 108 || p == 138 || p == 148 || p == 150 ||
+       p == 151 || p == 152 || p == 160 || p == 161 || p == 177 ||
+       p == 178 || p == 110 {
+        return true;
+    }
+    return false;
+}
+
+fn js_shebang_line(data: const u8[:], i: i64) -> bool {
+    if data.len < 2 || data[0] != '#' || data[1] != '!' { return false; }
+    for j in 0..i {
+        if j < data.len && data[j] == '\n' { return false; }
+    }
+    return true;
+}
+
 fn shell_hash_comment(data: const u8[:], i: i64) -> bool {
     if i <= 0 { return true; }
     let p = data[i - 1];
@@ -654,11 +729,18 @@ fn tokenize(data: const u8[:], lang: i32, kw: dictionary<const u8[:], u32>&,
             norm: u32[>..]&, roff: i32[>..]&, rlen: i32[>..]&, cap: i64) -> i64 {
     let n = data.len;
     let style = lang_comment_style(lang);
-    let slash_comments = style == 1 || style == 0;
-    let hash_comments = style == 2 || style == 0;
+    let slash_comments = style == 1 || style == 0 || style == 3;
+    let hash_comments = style == 2 || style == 0 || style == 3;
+    let block_comments = style == 1 || style == 0 || style == 3 || style == 4;
+    let dash_comments = style == 4;
+    let lua = lang == LANG_LUA;
+    let sql_like = lang == LANG_SQL;
     let python = lang == LANG_PYTHON;
     let go = lang == LANG_GO;
     let shell = lang == LANG_SHELL;
+    let rust = lang == LANG_RUST;
+    let java = lang == LANG_JAVA;
+    let js_like = lang == LANG_JS || lang == LANG_TS;
     var i = 0;
     while i < n {
         let b = data[i];
@@ -668,10 +750,26 @@ fn tokenize(data: const u8[:], lang: i32, kw: dictionary<const u8[:], u32>&,
             while i < n && data[i] != '\n' { i++; }
             continue;
         }
-        if slash_comments && b == '/' && i + 1 < n && data[i + 1] == '*' {
+        if block_comments && b == '/' && i + 1 < n && data[i + 1] == '*' {
             i += 2;
             while i + 1 < n && !(data[i] == '*' && data[i + 1] == '/') { i++; }
             if i + 1 < n { i += 2; } else { i = n; }
+            continue;
+        }
+        if lua && b == '-' && i + 1 < n && data[i + 1] == '-' {
+            if i + 3 < n && data[i + 2] == '[' && data[i + 3] == '[' {
+                i += 4;
+                while i + 1 < n && !(data[i] == ']' && data[i + 1] == ']') { i++; }
+                if i + 1 < n { i += 2; } else { i = n; }
+            } else {
+                i += 2;
+                while i < n && data[i] != '\n' { i++; }
+            }
+            continue;
+        }
+        if dash_comments && b == '-' && i + 1 < n && data[i + 1] == '-' {
+            i += 2;
+            while i < n && data[i] != '\n' { i++; }
             continue;
         }
         if hash_comments && b == '#' && (!shell || shell_hash_comment(data, i)) {
@@ -681,11 +779,49 @@ fn tokenize(data: const u8[:], lang: i32, kw: dictionary<const u8[:], u32>&,
         if norm.len >= cap { return -1; }
         let start = i;
         var code: u32 = 0;
-        if python && (b == '"' || b == '\'') && i + 2 < n &&
-           data[i + 1] == b && data[i + 2] == b {
+        var py_pref = false;
+        var py_q = i;
+        if python && (b == 'f' || b == 'F' || b == 'r' || b == 'R' ||
+                      b == 'b' || b == 'B' || b == 'u' || b == 'U') {
+            if i + 1 < n && (data[i + 1] == '"' || data[i + 1] == '\'') {
+                py_pref = true;
+                py_q = i + 1;
+            } else if i + 2 < n &&
+                      (data[i + 1] == 'r' || data[i + 1] == 'R' ||
+                       data[i + 1] == 'f' || data[i + 1] == 'F' ||
+                       data[i + 1] == 'b' || data[i + 1] == 'B') &&
+                      (data[i + 2] == '"' || data[i + 2] == '\'') {
+                py_pref = true;
+                py_q = i + 2;
+            }
+        }
+        var rust_raw_ok = false;
+        var rust_q = i;
+        var rust_hashes: i64 = 0;
+        if rust {
+            var rp = i;
+            if b == 'r' {
+                rp = i + 1;
+            } else if b == 'b' && i + 1 < n && data[i + 1] == 'r' {
+                rp = i + 2;
+            }
+            if rp > i {
+                while rp < n && data[rp] == '#' {
+                    rust_hashes++;
+                    rp++;
+                }
+                if rp < n && data[rp] == '"' {
+                    rust_raw_ok = true;
+                    rust_q = rp;
+                }
+            }
+        }
+        if python && (py_pref || b == '"' || b == '\'') &&
+           py_q + 2 < n && data[py_q + 1] == data[py_q] &&
+           data[py_q + 2] == data[py_q] {
             // Python triple-quoted string / docstring: one raw string token.
-            let q = b;
-            i += 3;
+            let q = data[py_q];
+            i = py_q + 3;
             var closed = false;
             while i + 2 < n {
                 let c = data[i];
@@ -702,8 +838,79 @@ fn tokenize(data: const u8[:], lang: i32, kw: dictionary<const u8[:], u32>&,
             }
             if !closed { i = n; }
             code = 3;
-        } else if b == '"' || b == '\'' || b == '`' {
-            let q = b;
+        } else if rust_raw_ok {
+            i = rust_q + 1;
+            var closed = false;
+            while i < n {
+                if data[i] == '"' {
+                    var j = i + 1;
+                    var h: i64 = 0;
+                    while h < rust_hashes && j < n && data[j] == '#' {
+                        j++;
+                        h++;
+                    }
+                    if h == rust_hashes {
+                        i = j;
+                        closed = true;
+                        break;
+                    }
+                }
+                i++;
+            }
+            if !closed { i = n; }
+            code = 3;
+        } else if java && b == '"' && i + 2 < n &&
+                  data[i + 1] == '"' && data[i + 2] == '"' {
+            i += 3;
+            var closed = false;
+            while i + 2 < n {
+                if data[i] == '\\' {
+                    if i + 1 < n { i += 2; } else { i = n; }
+                    continue;
+                }
+                if data[i] == '"' && data[i + 1] == '"' && data[i + 2] == '"' {
+                    i += 3;
+                    closed = true;
+                    break;
+                }
+                i++;
+            }
+            if !closed { i = n; }
+            code = 3;
+        } else if js_like && b == '/' &&
+                  !(i + 1 < n && (data[i + 1] == '/' || data[i + 1] == '*')) &&
+                  !js_shebang_line(data, i) && js_regex_allowed(norm) {
+            i++;
+            var in_class = false;
+            var closed = false;
+            while i < n {
+                let c = data[i];
+                if c == '\\' {
+                    if i + 1 < n { i += 2; } else { i = n; }
+                    continue;
+                }
+                if c == '\n' { break; }
+                if c == '[' { in_class = true; i++; continue; }
+                if c == ']' { in_class = false; i++; continue; }
+                if c == '/' && !in_class { i++; closed = true; break; }
+                i++;
+            }
+            if closed {
+                while i < n && ((data[i] >= 'a' && data[i] <= 'z') ||
+                                (data[i] >= 'A' && data[i] <= 'Z')) { i++; }
+                code = 3;
+            } else {
+                i = start + 1;
+                code = 512 + '/';
+            }
+        } else if lua && b == '[' && i + 1 < n && data[i + 1] == '[' {
+            i += 2;
+            while i + 1 < n && !(data[i] == ']' && data[i + 1] == ']') { i++; }
+            if i + 1 < n { i += 2; } else { i = n; }
+            code = 3;
+        } else if (python && py_pref) || b == '"' || b == '\'' || b == '`' {
+            if py_pref { i = py_q; }
+            let q = data[i];
             i++;
             if go && q == '`' {
                 // Go raw string literals: no backslash escapes.
@@ -713,6 +920,16 @@ fn tokenize(data: const u8[:], lang: i32, kw: dictionary<const u8[:], u32>&,
                 // POSIX shell single quotes: no backslash escapes.
                 while i < n && data[i] != '\'' { i++; }
                 if i < n { i++; }
+            } else if sql_like && (q == '\'' || q == '"') {
+                // SQL quoted literals/identifiers escape a quote by doubling.
+                while i < n {
+                    if data[i] == q {
+                        if i + 1 < n && data[i + 1] == q { i += 2; continue; }
+                        i++;
+                        break;
+                    }
+                    i++;
+                }
             } else {
                 while i < n {
                     let c = data[i];
@@ -726,6 +943,56 @@ fn tokenize(data: const u8[:], lang: i32, kw: dictionary<const u8[:], u32>&,
             }
             if i > n { i = n; }
             code = 3;
+        } else if shell && b == '<' && i + 1 < n && data[i + 1] == '<' &&
+                  !(i + 2 < n && data[i + 2] == '<') {
+            // Shell heredoc: consume the operator, delimiter, body and closing
+            // delimiter line as one STR token so heredoc data is not tokenized
+            // as shell commands.  Falls back to '<' punctuation if unclosed.
+            var j = i + 2;
+            if j < n && data[j] == '-' { j++; }
+            while j < n && (data[j] == ' ' || data[j] == '\t') { j++; }
+            var d0 = j;
+            var d1 = j;
+            if j < n && (data[j] == '\'' || data[j] == '"') {
+                let dq = data[j];
+                j++;
+                d0 = j;
+                while j < n && data[j] != dq && data[j] != '\n' { j++; }
+                d1 = j;
+                if j < n && data[j] == dq { j++; }
+            } else {
+                while j < n && !is_ws(data[j]) && data[j] != ';' { j++; }
+                d1 = j;
+            }
+            if d1 > d0 {
+                var nl = j;
+                while nl < n && data[nl] != '\n' { nl++; }
+                var p = nl + 1;
+                var found = -1;
+                while p <= n {
+                    var le = p;
+                    while le < n && data[le] != '\n' { le++; }
+                    var ce = le;
+                    if ce > p && data[ce - 1] == '\r' { ce--; }
+                    if ce - p == d1 - d0 &&
+                       byte_eq(data, p, ce - p, data, d0, d1 - d0) {
+                        found = le;
+                        break;
+                    }
+                    if le >= n { break; }
+                    p = le + 1;
+                }
+                if found >= 0 {
+                    i = found;
+                    code = 3;
+                } else {
+                    i = start + 1;
+                    code = 512 + '<';
+                }
+            } else {
+                i = start + 1;
+                code = 512 + '<';
+            }
         } else if b >= '0' && b <= '9' {
             i++;
             while i < n && is_num_char(data[i]) { i++; }
@@ -974,6 +1241,9 @@ root struct Loaded {
     p_next: i32[>..] = [],
     cap: i64 = 0,
     n_files: i64 = 0,
+    kept_keys: i64 = 0,
+    postings: i64 = 0,
+    index_bytes: i64 = 0,
 }
 
 fn dirs_same(old: Loaded&, st: Idx&) -> bool {
@@ -1015,6 +1285,613 @@ fn build_old_path_map(old: Loaded&, old_pathbuf: u8[>..]&,
         let l = lens[i];
         old_by_path.insert(old_pathbuf[o..o + l], i);
     }
+}
+
+fn delta_sidecar_path(cache_path: const u8[:]) -> u8[>..] {
+    var p: u8[>..] = [];
+    p.append(cache_path);
+    p.append(".delta");
+    return p;
+}
+
+fn delta_layout_same(old: Loaded&, st: Idx&) -> bool {
+    if old.dir_mtime.len != st.dir_mtime.len { return false; }
+    for i in 0..old.dir_mtime.len {
+        if old.dir_off[i] != st.dir_off[i] { return false; }
+        if old.dir_len[i] != st.dir_len[i] { return false; }
+    }
+    if old.relbuf.len != st.relbuf.len { return false; }
+    for i in 0..old.relbuf.len {
+        if old.relbuf[i] != st.relbuf[i] { return false; }
+    }
+    return true;
+}
+
+fn rebuild_loaded_postings(ld: Loaded&) {
+    var df = dictionary<u64, i32> {};
+    for fi in 0..ld.n_files {
+        let off = ld.file_fp_off[fi];
+        let flen = ld.file_fp_len[fi] as i64;
+        var seen = dictionary<u64, bool> {};
+        for k in 0..flen {
+            let f = ld.fps_all[off + k];
+            if !seen.contains(f) {
+                seen.insert(f, true);
+                df.update(f, 0) { it += 1; };
+            }
+        }
+    }
+    var kept: i64 = 0;
+    df.each() { f, c => if c <= DF_CAP { kept++; } };
+    var cap: i64 = 16;
+    while cap < kept * 2 + 1 { cap = cap * 2; }
+    let mask = cap - 1;
+    var tkeys: u64[>..] = [];
+    var theads: i32[>..] = [];
+    for i in 0..cap { tkeys.push(0); theads.push(-2); }
+    df.each() { f, c => if c <= DF_CAP {
+        var slot = (mix64(f) & (mask as u64)) as i64;
+        while theads[slot] != -2 { slot = (slot + 1) & mask; }
+        tkeys[slot] = f;
+        theads[slot] = -1;
+    }};
+    var p_fid: i32[>..] = [];
+    var p_next: i32[>..] = [];
+    for fi in 0..ld.n_files {
+        let off = ld.file_fp_off[fi];
+        let flen = ld.file_fp_len[fi] as i64;
+        var seen2 = dictionary<u64, bool> {};
+        for k in 0..flen {
+            let f = ld.fps_all[off + k];
+            if seen2.contains(f) { continue; }
+            seen2.insert(f, true);
+            let dv = df.get(f);
+            if !dv { continue; }
+            if dv > DF_CAP { continue; }
+            var slot = (mix64(f) & (mask as u64)) as i64;
+            while theads[slot] != -2 && tkeys[slot] != f { slot = (slot + 1) & mask; }
+            let pi = p_fid.len;
+            p_fid.push(fi as i32);
+            p_next.push(theads[slot]);
+            theads[slot] = pi as i32;
+        }
+    }
+    ld.tkeys.resize(0);
+    ld.theads.resize(0);
+    for i in 0..cap {
+        ld.tkeys.push(tkeys[i]);
+        ld.theads.push(theads[i]);
+    }
+    ld.p_fid.resize(0);
+    ld.p_next.resize(0);
+    for i in 0..p_fid.len {
+        ld.p_fid.push(p_fid[i]);
+        ld.p_next.push(p_next[i]);
+    }
+    ld.cap = cap;
+    ld.kept_keys = kept;
+    ld.postings = p_fid.len as i64;
+}
+
+fn delta_scan_ops(raw: const u8[:], start: i64, finish: i64,
+                  ndirs: i64) -> bool, i64 {
+    var p = start;
+    var nops: i64 = 0;
+    while p < finish {
+        if p + 1 > finish { return false, 0; }
+        let kind = raw[p] as i32;
+        p += 1;
+        if kind != 1 && kind != 2 { return false, 0; }
+        if p + 4 > finish { return false, 0; }
+        let pl = rd_u32(raw, p) as i64;
+        p += 4;
+        if pl <= 0 || pl > 3000 || p + pl > finish { return false, 0; }
+        let rel = raw[p..p + pl];
+        if !valid_rel_path(rel) { return false, 0; }
+        var slash: i64 = -1;
+        for z in 0..pl { if rel[z] == '/' { slash = z; } }
+        let nm = rel[slash + 1..pl];
+        if !valid_file_name(nm) { return false, 0; }
+        p += pl;
+        if kind == 1 {
+            if p + 40 > finish { return false, 0; }
+            let d = rd_i32(raw, p);
+            let tok = rd_i32(raw, p + 4);
+            let lang = rd_i32(raw, p + 8);
+            let sz = rd_i64(raw, p + 12);
+            let fl = rd_u32(raw, p + 36) as i64;
+            p += 40;
+            if d < 0 || (d as i64) >= ndirs { return false, 0; }
+            if lang < 0 || lang > LANG_MAX { return false, 0; }
+            if tok < MIN_FILE_TOKENS || tok > MAX_FILE_TOKENS { return false, 0; }
+            if sz <= 0 || sz > MAX_FILE_BYTES { return false, 0; }
+            if tok < MIN_PARTIAL_TOKENS {
+                if fl != 0 { return false, 0; }
+            } else {
+                if fl < 1 || fl > (tok as i64) - 13 { return false, 0; }
+            }
+            if p + fl * 8 > finish { return false, 0; }
+            p += fl * 8;
+        }
+        nops += 1;
+    }
+    if p != finish { return false, 0; }
+    return true, nops;
+}
+
+fn load_delta_into(cache_path: const u8[:], root: const u8[:],
+                   base_hash: u64, ld: Loaded&) -> bool {
+    let dp = delta_sidecar_path(cache_path);
+    var raw: u8[>..] = [];
+    if !read_file(dp, raw) { return false; }
+    if raw.len < 32 { return false; }
+    if raw[..8] != DELTA_MAGIC { return false; }
+    let payload = raw.len - 8;
+    if fnv64(raw[..payload]) != rd_u64(raw, payload) { return false; }
+    var p: i64 = 8;
+    let rl = rd_u32(raw, p) as i64;
+    p += 4;
+    if rl != root.len || p + rl > payload { return false; }
+    if raw[p..p + rl] != root { return false; }
+    p += rl;
+    if p + 8 > payload { return false; }
+    if rd_u64(raw, p) != base_hash { return false; }
+    p += 8;
+    if p + 4 > payload { return false; }
+    let nd = rd_u32(raw, p) as i64;
+    p += 4;
+    if nd != ld.dir_mtime.len || nd > 5000000 { return false; }
+    let dir_off = p;
+    if p + nd * 16 > payload { return false; }
+    let ops_start = p + nd * 16;
+    let ok_scan, _nscan = delta_scan_ops(raw, ops_start, payload, nd);
+    if !ok_scan { return false; }
+
+    var pathbuf: u8[>..] = [];
+    var path_off: i64[>..] = [];
+    var path_len: i64[>..] = [];
+    var op_kind: i32[>..] = [];
+    var op_dir: i32[>..] = [];
+    var op_tokens: i32[>..] = [];
+    var op_lang: i32[>..] = [];
+    var op_size: i64[>..] = [];
+    var op_mtime: i64[>..] = [];
+    var op_ctime: i64[>..] = [];
+    var op_fp_off: i64[>..] = [];
+    var op_fp_len: i32[>..] = [];
+    var fps: u64[>..] = [];
+    var q = ops_start;
+    while q < payload {
+        let kind = raw[q] as i32;
+        q += 1;
+        let pl = rd_u32(raw, q) as i64;
+        q += 4;
+        let po = pathbuf.len;
+        pathbuf.append(raw[q..q + pl]);
+        q += pl;
+        path_off.push(po);
+        path_len.push(pl);
+        op_kind.push(kind);
+        if kind == 2 {
+            op_dir.push(-1);
+            op_tokens.push(0);
+            op_lang.push(0);
+            op_size.push(0);
+            op_mtime.push(0);
+            op_ctime.push(0);
+            op_fp_off.push(0);
+            op_fp_len.push(0);
+        } else {
+            op_dir.push(rd_i32(raw, q));
+            op_tokens.push(rd_i32(raw, q + 4));
+            op_lang.push(rd_i32(raw, q + 8));
+            op_size.push(rd_i64(raw, q + 12));
+            op_mtime.push(rd_i64(raw, q + 20));
+            op_ctime.push(rd_i64(raw, q + 28));
+            let fl = rd_u32(raw, q + 36) as i64;
+            q += 40;
+            let fo = fps.len;
+            for k in 0..fl {
+                fps.push(rd_u64(raw, q + k * 8));
+            }
+            q += fl * 8;
+            op_fp_off.push(fo);
+            op_fp_len.push(fl as i32);
+        }
+    }
+
+    var old_pathbuf: u8[>..] = [];
+    var old_poff: i64[>..] = [];
+    var old_plen: i64[>..] = [];
+    var old_by_path = dictionary<const u8[:], i64> {};
+    for i in 0..ld.n_files {
+        let d = ld.file_dir[i] as i64;
+        let ro = ld.dir_off[d];
+        let rl0 = ld.dir_len[d];
+        let no = ld.file_noff[i];
+        let nl = ld.file_nlen[i];
+        let off = old_pathbuf.len;
+        if rl0 > 0 {
+            old_pathbuf.append(ld.relbuf[ro..ro + rl0]);
+            old_pathbuf.push('/');
+        }
+        old_pathbuf.append(ld.file_name[no..no + nl]);
+        old_poff.push(off);
+        old_plen.push(old_pathbuf.len - off);
+    }
+    for i in 0..ld.n_files {
+        let o = old_poff[i];
+        let l = old_plen[i];
+        old_by_path.insert(old_pathbuf[o..o + l], i);
+    }
+    var final_op = dictionary<const u8[:], i64> {};
+    for oi in 0..path_off.len {
+        let o = path_off[oi];
+        let l = path_len[oi];
+        final_op.insert(pathbuf[o..o + l], oi);
+    }
+
+    var new_dir: i32[>..] = [];
+    var new_noff: i64[>..] = [];
+    var new_nlen: i64[>..] = [];
+    var new_tokens: i32[>..] = [];
+    var new_lang: i32[>..] = [];
+    var new_size: i64[>..] = [];
+    var new_mtime: i64[>..] = [];
+    var new_ctime: i64[>..] = [];
+    var new_fp_off: i64[>..] = [];
+    var new_fp_len: i32[>..] = [];
+    var new_name: u8[>..] = [];
+    var new_fps: u64[>..] = [];
+
+    for k in 0..ld.n_files {
+        let oo = old_poff[k];
+        let ol = old_plen[k];
+        let oopt = final_op.get(old_pathbuf[oo..oo + ol]);
+        var handled = false;
+        if oopt {
+            handled = true;
+            let oi = oopt;
+            if op_kind[oi] == 1 {
+                let po = path_off[oi];
+                let pl = path_len[oi];
+                var slash: i64 = -1;
+                for z in 0..pl { if pathbuf[po + z] == '/' { slash = z; } }
+                let no = new_name.len;
+                new_name.append(pathbuf[po + slash + 1..po + pl]);
+                let nl2 = pl - slash - 1;
+                new_dir.push(op_dir[oi]);
+                new_noff.push(no);
+                new_nlen.push(nl2);
+                new_tokens.push(op_tokens[oi]);
+                new_lang.push(op_lang[oi]);
+                new_size.push(op_size[oi]);
+                new_mtime.push(op_mtime[oi]);
+                new_ctime.push(op_ctime[oi]);
+                let fo = new_fps.len;
+                new_fp_off.push(fo);
+                let fl = op_fp_len[oi] as i64;
+                new_fp_len.push(op_fp_len[oi]);
+                let dfo = op_fp_off[oi];
+                for z in 0..fl { new_fps.push(fps[dfo + z]); }
+            }
+        }
+        if handled { continue; }
+        let no = new_name.len;
+        let on = ld.file_noff[k];
+        let ol2 = ld.file_nlen[k];
+        new_name.append(ld.file_name[on..on + ol2]);
+        new_dir.push(ld.file_dir[k]);
+        new_noff.push(no);
+        new_nlen.push(ol2);
+        new_tokens.push(ld.file_tokens[k]);
+        new_lang.push(ld.file_lang[k]);
+        new_size.push(ld.file_size[k]);
+        new_mtime.push(ld.file_mtime[k]);
+        new_ctime.push(ld.file_ctime[k]);
+        let fo = new_fps.len;
+        new_fp_off.push(fo);
+        let ofl = ld.file_fp_len[k] as i64;
+        new_fp_len.push(ld.file_fp_len[k]);
+        let ofo = ld.file_fp_off[k];
+        for z in 0..ofl { new_fps.push(ld.fps_all[ofo + z]); }
+    }
+    for oi in 0..path_off.len {
+        let po = path_off[oi];
+        let pl = path_len[oi];
+        let key = pathbuf[po..po + pl];
+        if old_by_path.get(key) { continue; }
+        let fopt = final_op.get(key);
+        if !fopt { continue; }
+        if fopt != oi { continue; }
+        if op_kind[oi] != 1 { continue; }
+        var slash: i64 = -1;
+        for z in 0..pl { if pathbuf[po + z] == '/' { slash = z; } }
+        let no = new_name.len;
+        new_name.append(pathbuf[po + slash + 1..po + pl]);
+        let nl2 = pl - slash - 1;
+        new_dir.push(op_dir[oi]);
+        new_noff.push(no);
+        new_nlen.push(nl2);
+        new_tokens.push(op_tokens[oi]);
+        new_lang.push(op_lang[oi]);
+        new_size.push(op_size[oi]);
+        new_mtime.push(op_mtime[oi]);
+        new_ctime.push(op_ctime[oi]);
+        let fo = new_fps.len;
+        new_fp_off.push(fo);
+        let fl = op_fp_len[oi] as i64;
+        new_fp_len.push(op_fp_len[oi]);
+        let dfo = op_fp_off[oi];
+        for z in 0..fl { new_fps.push(fps[dfo + z]); }
+    }
+
+    ld.file_dir.resize(0);
+    ld.file_noff.resize(0);
+    ld.file_nlen.resize(0);
+    ld.file_tokens.resize(0);
+    ld.file_lang.resize(0);
+    ld.file_size.resize(0);
+    ld.file_mtime.resize(0);
+    ld.file_ctime.resize(0);
+    ld.file_fp_off.resize(0);
+    ld.file_fp_len.resize(0);
+    ld.file_name.resize(0);
+    ld.fps_all.resize(0);
+    for i in 0..new_dir.len {
+        ld.file_dir.push(new_dir[i]);
+        ld.file_noff.push(new_noff[i]);
+        ld.file_nlen.push(new_nlen[i]);
+        ld.file_tokens.push(new_tokens[i]);
+        ld.file_lang.push(new_lang[i]);
+        ld.file_size.push(new_size[i]);
+        ld.file_mtime.push(new_mtime[i]);
+        ld.file_ctime.push(new_ctime[i]);
+        ld.file_fp_off.push(new_fp_off[i]);
+        ld.file_fp_len.push(new_fp_len[i]);
+    }
+    for i in 0..new_name.len { ld.file_name.push(new_name[i]); }
+    for i in 0..new_fps.len { ld.fps_all.push(new_fps[i]); }
+    for i in 0..nd {
+        ld.dir_mtime[i] = rd_i64(raw, dir_off + i * 16);
+        ld.dir_ctime[i] = rd_i64(raw, dir_off + i * 16 + 8);
+    }
+    ld.n_files = new_dir.len;
+    rebuild_loaded_postings(ld);
+    return true;
+}
+
+fn delta_existing_ops(cache_path: const u8[:], root: const u8[:],
+                      base_hash: u64, ndirs: i64,
+                      ops_out: u8[>..]&) -> i64 {
+    let dp = delta_sidecar_path(cache_path);
+    var raw: u8[>..] = [];
+    if !read_file(dp, raw) { return 0; }
+    if raw.len < 32 { return 0; }
+    if raw[..8] != DELTA_MAGIC { return 0; }
+    let payload = raw.len - 8;
+    if fnv64(raw[..payload]) != rd_u64(raw, payload) { return 0; }
+    var p: i64 = 8;
+    let rl = rd_u32(raw, p) as i64;
+    p += 4;
+    if rl != root.len || p + rl > payload { return 0; }
+    if raw[p..p + rl] != root { return 0; }
+    p += rl;
+    if p + 8 > payload { return 0; }
+    if rd_u64(raw, p) != base_hash { return 0; }
+    p += 8;
+    if p + 4 > payload { return 0; }
+    let nd = rd_u32(raw, p) as i64;
+    p += 4;
+    if nd != ndirs || p + nd * 16 > payload { return 0; }
+    let ops_start = p + nd * 16;
+    let ok_scan, nops = delta_scan_ops(raw, ops_start, payload, nd);
+    if !ok_scan { return 0; }
+    if nops > 0 {
+        ops_out.append(raw[ops_start..payload]);
+    }
+    return nops;
+}
+
+fn build_st_path_map(st: Idx&, pathbuf: u8[>..]&,
+                     offs: i64[>..]&, lens: i64[>..]&) {
+    for i in 0..st.file_dir.len {
+        let d = st.file_dir[i] as i64;
+        let ro = st.dir_off[d];
+        let rl = st.dir_len[d];
+        let no = st.file_noff[i];
+        let nl = st.file_nlen[i];
+        let off = pathbuf.len;
+        if rl > 0 {
+            pathbuf.append(st.relbuf[ro..ro + rl]);
+            pathbuf.push('/');
+        }
+        pathbuf.append(st.file_name[no..no + nl]);
+        offs.push(off);
+        lens.push(pathbuf.len - off);
+    }
+}
+
+fn delta_emit_upsert(ops: u8[>..]&, rel: const u8[:], st: Idx&, fi: i64) {
+    ops.push(1);
+    append_u32(ops, rel.len as u32);
+    ops.append(rel);
+    append_i32(ops, st.file_dir[fi]);
+    append_i32(ops, st.file_tokens[fi]);
+    append_i32(ops, st.file_lang[fi]);
+    append_i64(ops, st.file_size[fi]);
+    append_i64(ops, st.file_mtime[fi]);
+    append_i64(ops, st.file_ctime[fi]);
+    let fo = st.file_fp_off[fi];
+    let fl = st.file_fp_len[fi] as i64;
+    append_u32(ops, fl as u32);
+    for k in 0..fl { append_u64(ops, st.fps_all[fo + k]); }
+}
+
+fn delta_emit_delete(ops: u8[>..]&, rel: const u8[:]) {
+    ops.push(2);
+    append_u32(ops, rel.len as u32);
+    ops.append(rel);
+}
+
+fn delta_write_update(cache_path: const u8[:], root: const u8[:],
+                      base_hash: u64, old: Loaded&, st: Idx&) -> bool {
+    if !delta_layout_same(old, st) { return false; }
+    let nd = old.dir_mtime.len;
+    if nd != st.dir_mtime.len { return false; }
+    var existing_ops: u8[>..] = [];
+    let existing_n = delta_existing_ops(cache_path, root, base_hash, nd,
+                                        existing_ops);
+
+    var old_pathbuf: u8[>..] = [];
+    var old_poff: i64[>..] = [];
+    var old_plen: i64[>..] = [];
+    var old_by_path = dictionary<const u8[:], i64> {};
+    for i in 0..old.n_files {
+        let d = old.file_dir[i] as i64;
+        let ro = old.dir_off[d];
+        let rl = old.dir_len[d];
+        let no = old.file_noff[i];
+        let nl = old.file_nlen[i];
+        let off = old_pathbuf.len;
+        if rl > 0 {
+            old_pathbuf.append(old.relbuf[ro..ro + rl]);
+            old_pathbuf.push('/');
+        }
+        old_pathbuf.append(old.file_name[no..no + nl]);
+        old_poff.push(off);
+        old_plen.push(old_pathbuf.len - off);
+    }
+    for i in 0..old.n_files {
+        let o = old_poff[i];
+        let l = old_plen[i];
+        old_by_path.insert(old_pathbuf[o..o + l], i);
+    }
+
+    var st_pathbuf: u8[>..] = [];
+    var st_poff: i64[>..] = [];
+    var st_plen: i64[>..] = [];
+    var st_by_path = dictionary<const u8[:], i64> {};
+    for i in 0..st.file_dir.len {
+        let d = st.file_dir[i] as i64;
+        let ro = st.dir_off[d];
+        let rl = st.dir_len[d];
+        let no = st.file_noff[i];
+        let nl = st.file_nlen[i];
+        let off = st_pathbuf.len;
+        if rl > 0 {
+            st_pathbuf.append(st.relbuf[ro..ro + rl]);
+            st_pathbuf.push('/');
+        }
+        st_pathbuf.append(st.file_name[no..no + nl]);
+        st_poff.push(off);
+        st_plen.push(st_pathbuf.len - off);
+    }
+    for i in 0..st.file_dir.len {
+        let o = st_poff[i];
+        let l = st_plen[i];
+        st_by_path.insert(st_pathbuf[o..o + l], i);
+    }
+
+    var new_ops: u8[>..] = [];
+    var new_n: i64 = 0;
+    // Deletes and upserts of paths that existed in the old state.
+    for i in 0..old.n_files {
+        let oo = old_poff[i];
+        let ol = old_plen[i];
+        let key = old_pathbuf[oo..oo + ol];
+        let nopt = st_by_path.get(key);
+        if !nopt {
+            delta_emit_delete(new_ops, key);
+            new_n += 1;
+            continue;
+        }
+        let j = nopt;
+        var same = old.file_dir[i] == st.file_dir[j] &&
+                   old.file_tokens[i] == st.file_tokens[j] &&
+                   old.file_lang[i] == st.file_lang[j] &&
+                   old.file_size[i] == st.file_size[j] &&
+                   old.file_mtime[i] == st.file_mtime[j] &&
+                   old.file_ctime[i] == st.file_ctime[j] &&
+                   old.file_fp_len[i] == st.file_fp_len[j];
+        if same {
+            let ofl = old.file_fp_len[i] as i64;
+            let ofo = old.file_fp_off[i];
+            let sfo = st.file_fp_off[j];
+            for k in 0..ofl {
+                if old.fps_all[ofo + k] != st.fps_all[sfo + k] {
+                    same = false;
+                    break;
+                }
+            }
+        }
+        if !same {
+            delta_emit_upsert(new_ops, key, st, j);
+            new_n += 1;
+        }
+    }
+    // New paths (and renames that land on a previously unseen path).
+    for i in 0..st.file_dir.len {
+        let so = st_poff[i];
+        let sl = st_plen[i];
+        let key = st_pathbuf[so..so + sl];
+        if old_by_path.get(key) { continue; }
+        delta_emit_upsert(new_ops, key, st, i);
+        new_n += 1;
+    }
+    if existing_n + new_n > DELTA_MAX_OPS { return false; }
+    if existing_ops.len + new_ops.len > DELTA_MAX_BYTES { return false; }
+
+    var out: u8[>..] = [];
+    out.append(DELTA_MAGIC);
+    append_u32(out, root.len as u32);
+    out.append(root);
+    append_u64(out, base_hash);
+    append_u32(out, nd as u32);
+    for i in 0..nd {
+        append_i64(out, st.dir_mtime[i]);
+        append_i64(out, st.dir_ctime[i]);
+    }
+    out.append(existing_ops);
+    out.append(new_ops);
+    append_u64(out, fnv64(out));
+    let dp = delta_sidecar_path(cache_path);
+    return write_file_atomic(dp, out);
+}
+
+fn count_delta_tables(st: Idx&) -> i64, i64 {
+    let nfiles = st.file_dir.len;
+    var df = dictionary<u64, i32> {};
+    for fi in 0..nfiles {
+        let off = st.file_fp_off[fi];
+        let flen = st.file_fp_len[fi] as i64;
+        var seen = dictionary<u64, bool> {};
+        for k in 0..flen {
+            let f = st.fps_all[off + k];
+            if !seen.contains(f) {
+                seen.insert(f, true);
+                df.update(f, 0) { it += 1; };
+            }
+        }
+    }
+    var kept: i64 = 0;
+    df.each() { f, c => if c <= DF_CAP { kept++; } };
+    var postings: i64 = 0;
+    for fi in 0..nfiles {
+        let off = st.file_fp_off[fi];
+        let flen = st.file_fp_len[fi] as i64;
+        var seen2 = dictionary<u64, bool> {};
+        for k in 0..flen {
+            let f = st.fps_all[off + k];
+            if seen2.contains(f) { continue; }
+            seen2.insert(f, true);
+            let dv = df.get(f);
+            if !dv { continue; }
+            if dv > DF_CAP { continue; }
+            postings += 1;
+        }
+    }
+    return kept, postings;
 }
 
 fn finalize_index(root: const u8[:], st: Idx&, cache_path: const u8[:],
@@ -1161,6 +2038,8 @@ fn finalize_index(root: const u8[:], st: Idx&, cache_path: const u8[:],
     append_u64(bo, fnv64(bo));
     let bp = bloom_sidecar_path(cache_path);
     write_file_atomic(bp, bo);
+    let dp = delta_sidecar_path(cache_path);
+    delete_file(dp);
     }
     let sum = BuildSummary {
         dirs: ndirs, files: nfiles, tokens: tokens_total, stored_fps: stored_fps,
@@ -1173,7 +2052,8 @@ fn finalize_index(root: const u8[:], st: Idx&, cache_path: const u8[:],
 
 fn build_from_scan(root: const u8[:], kw: dictionary<const u8[:], u32>&,
                    old: Loaded&, have_old: bool, sc: Scan&,
-                   cache_path: const u8[:]) -> BuildSummary, bool {
+                   cache_path: const u8[:], base_hash: u64,
+                   delta_mode: bool) -> BuildSummary, bool {
     var syn = dictionary<u64, i32> {};
     var syn_alias = SynTable { .. };
     build_synonyms(syn, syn_alias);
@@ -1278,6 +2158,51 @@ fn build_from_scan(root: const u8[:], kw: dictionary<const u8[:], u32>&,
     load_bloom_cache(cache_path, root, old_bc);
     var old_bc_map = dictionary<const u8[:], i64> {};
     bloom_map_build(old_bc, root, old_bc_map);
+
+    // No-op fast path: if every indexed file and every directory is reused
+    // unchanged and the advisory bloom sidecar is intact for exactly those
+    // files, the on-disk GPIDX003 cache and sidecar are already current.
+    // Skip rebuilding DF/postings tables and skip both atomic rewrites.
+    var all_reused = have_old && ncur == old.n_files && dirs_same(old, st);
+    if all_reused {
+        for j in 0..ncur {
+            if action[j] != 1 { all_reused = false; break; }
+        }
+    }
+    if all_reused && old_bc.ok && old_bc.path_off.len == ncur {
+        var sidecar_ready = true;
+        for j in 0..ncur {
+            if !sidecar_ready { break; }
+            let fid = match_old[j];
+            var rpath: u8[>..] = [];
+            rpath.append(root);
+            rpath.push('/');
+            let ro = sc.cf_reloff[j];
+            let rl = sc.cf_rellen[j];
+            rpath.append(sc.cf_relbuf[ro..ro + rl]);
+            let b_opt = old_bc_map.get(rpath);
+            if !b_opt { sidecar_ready = false; break; }
+            let bi = b_opt;
+            if old_bc.b_size[bi] != old.file_size[fid] ||
+               old_bc.b_mtime[bi] != old.file_mtime[fid] ||
+               old_bc.b_ctime[bi] != old.file_ctime[fid] {
+                sidecar_ready = false;
+                break;
+            }
+        }
+        if sidecar_ready {
+            var tokens_total: i64 = 0;
+            for t in old.file_tokens { tokens_total += t; }
+            let sum = BuildSummary {
+                dirs: st.dir_mtime.len, files: ncur, tokens: tokens_total,
+                stored_fps: old.fps_all.len, kept_keys: old.kept_keys,
+                postings: old.postings, bytes: old.index_bytes,
+                reused: ncur, updated: 0, added: 0, removed: 0,
+                renamed: 0, changed: false,
+            };
+            return sum, true;
+        }
+    }
 
     // Pass 3: reuse fingerprinted records or tokenize changed/new files.
     for j in 0..ncur {
@@ -1407,6 +2332,22 @@ fn build_from_scan(root: const u8[:], kw: dictionary<const u8[:], u32>&,
     if have_old {
         changed = updated_n + added_n + removed_n + renamed_n > 0 || !dirs_same(old, st);
     }
+    if delta_mode && have_old && base_hash != 0 &&
+       delta_layout_same(old, st) {
+        if delta_write_update(cache_path, root, base_hash, old, st) {
+            var tokens_total: i64 = 0;
+            for t in st.file_tokens { tokens_total += t; }
+            let dkept, dpost = count_delta_tables(st);
+            let sum = BuildSummary {
+                dirs: st.dir_mtime.len, files: st.file_dir.len,
+                tokens: tokens_total, stored_fps: st.fps_all.len,
+                kept_keys: dkept, postings: dpost, bytes: old.index_bytes,
+                reused: reused_n, updated: updated_n, added: added_n,
+                removed: removed_n, renamed: renamed_n, changed: changed,
+            };
+            return sum, true;
+        }
+    }
     return finalize_index(root, st, cache_path, reused_n, updated_n, added_n,
                           removed_n, renamed_n, changed);
 }
@@ -1417,15 +2358,17 @@ fn build_full(root: const u8[:], kw: dictionary<const u8[:], u32>&,
     sc.pathbuf.append(root);
     walk_scan(sc, 0, root.len, 0, 0, 0);
     var empty = Loaded { .. };
-    return build_from_scan(root, kw, empty, false, sc, cache_path);
+    return build_from_scan(root, kw, empty, false, sc, cache_path, 0, false);
 }
 
 fn update_incremental(root: const u8[:], kw: dictionary<const u8[:], u32>&,
-                      old: Loaded&, cache_path: const u8[:]) -> BuildSummary, bool {
+                      old: Loaded&, cache_path: const u8[:], base_hash: u64,
+                      delta_mode: bool) -> BuildSummary, bool {
     var sc = Scan { .. };
     sc.pathbuf.append(root);
     walk_scan(sc, 0, root.len, 0, 0, 0);
-    return build_from_scan(root, kw, old, true, sc, cache_path);
+    return build_from_scan(root, kw, old, true, sc, cache_path, base_hash,
+                           delta_mode);
 }
 
 // ---------------------------------------------------------------------------
@@ -1645,8 +2588,15 @@ fn parse_index(data: const u8[:], root: const u8[:], ld: Loaded&) -> bool {
         }
     }
     if total_visited != npost { return false; }
+    var kept_cnt: i64 = 0;
+    for i in 0..cap {
+        if ld.theads[i] != -2 { kept_cnt += 1; }
+    }
     ld.cap = cap;
     ld.n_files = nfiles;
+    ld.kept_keys = kept_cnt;
+    ld.postings = npost;
+    ld.index_bytes = data.len;
     return true;
 }
 
@@ -2105,7 +3055,7 @@ fn block_gap_crossed(blocks: const Blocks&, from: i64, start: i64) -> bool {
         let b = blocks.spans[bi];
         let bs = b.start as i64;
         let be = b.end as i64;
-        if bs <= from && from < be && start >= be { return true; }
+        if bs < from && from < be && start >= be { return true; }
     }
     return false;
 }
@@ -2230,6 +3180,25 @@ fn role_of_word(text: const u8[:], off: i64, len: i64,
            (lang == LANG_RUBY || lang == LANG_SHELL) { return ROLE_LOOP; }
         if role_raw_eq(text, off, len, "raise") &&
            (lang == LANG_PYTHON || lang == LANG_RUBY) { return ROLE_THROW; }
+        if role_raw_eq(text, off, len, "fun") && lang == LANG_KOTLIN {
+            return ROLE_FUNC_DECL;
+        }
+        if role_raw_eq(text, off, len, "when") && lang == LANG_KOTLIN {
+            return ROLE_BRANCH;
+        }
+        if role_raw_eq(text, off, len, "foreach") && lang == LANG_CSHARP {
+            return ROLE_LOOP;
+        }
+        if role_raw_eq(text, off, len, "elseif") && lang == LANG_PHP {
+            return ROLE_BRANCH;
+        }
+        if (role_raw_eq(text, off, len, "guard") ||
+            role_raw_eq(text, off, len, "defer")) && lang == LANG_SWIFT {
+            return ROLE_BRANCH;
+        }
+        if role_raw_eq(text, off, len, "repeat") && lang == LANG_SWIFT {
+            return ROLE_LOOP;
+        }
         if role_raw_eq(text, off, len, "NULL") &&
            (lang == LANG_C || lang == LANG_CPP) { return ROLE_LITERAL_NULL; }
     }
@@ -2260,9 +3229,15 @@ fn build_roles(text: const u8[:], lang: i32, norm: const u32[:],
             if r != 0 {
                 role = r;
             } else if code == 1 {
+                var prev_decl = role_prev_decl(norm, ti);
+                if ti > 0 &&
+                   (roles[ti - 1] == ROLE_FUNC_DECL ||
+                    roles[ti - 1] == ROLE_TYPE_DECL) {
+                    prev_decl = true;
+                }
                 if ti + 1 < n &&
                    norm[ti + 1] == (512 + ('(' as u32)) &&
-                   !role_prev_decl(norm, ti) {
+                   !prev_decl {
                     role = ROLE_CALL;
                 } else {
                     role = ROLE_ID;
@@ -2316,6 +3291,10 @@ struct Match {
     sum_move: i32,
     sum_unchanged: i32,
     drift_truncated: bool,
+    span_start: i32,
+    span_end: i32,
+    ctx_off: i32,
+    ctx_len: i32,
 }
 
 struct Cand {
@@ -2364,6 +3343,11 @@ root struct QOut {
     m_rel: u8[>..] = [],
     chg: DriftChange[>..] = [],
     chg_arena: u8[>..] = [],
+    ctx_line: i32[>..] = [],
+    ctx_off: i64[>..] = [],
+    ctx_len: i64[>..] = [],
+    ctx_matched: i32[>..] = [],
+    ctx_arena: u8[>..] = [],
 }
 
 fn partial_floor(qlen: i64) -> i64 {
@@ -2810,6 +3794,53 @@ fn compute_drift(qout: QOut&, mi: i64, full: bool, is_exact: bool,
     qout.matches[mi].drift_truncated = clipped || dropped;
 }
 
+fn ctx_append_line(qout: QOut&, text: const u8[:], line_no: i64,
+                   ls: i64, le: i64, matched: bool) {
+    var len = le - ls;
+    if len > 0 && text[ls + len - 1] == '\r' { len--; }
+    var truncated = false;
+    if len > MAX_CONTEXT_LINE_BYTES {
+        len = MAX_CONTEXT_LINE_BYTES - 3;
+        if len < 0 { len = 0; }
+        while len > 0 {
+            let cut = text[ls + len];
+            if cut >= 128 && cut < 192 { len--; } else { break; }
+        }
+        truncated = true;
+    }
+    let off = qout.ctx_arena.len;
+    for k in 0..len { qout.ctx_arena.push(text[ls + k]); }
+    if truncated { qout.ctx_arena.append("..."); }
+    qout.ctx_line.push(line_no as i32);
+    qout.ctx_off.push(off);
+    qout.ctx_len.push(qout.ctx_arena.len - off);
+    qout.ctx_matched.push(if matched { 1 } else { 0 });
+}
+
+fn collect_match_context(qout: QOut&, text: const u8[:],
+                         start_line: i64, end_line: i64,
+                         radius: i64) -> i64, i64 {
+    var want_s = start_line - radius;
+    if want_s < 1 { want_s = 1; }
+    let want_e = end_line + radius;
+    let base_off = qout.ctx_line.len;
+    let n = text.len;
+    var line_no: i64 = 1;
+    var pos: i64 = 0;
+    while pos < n && line_no <= want_e {
+        var le = pos;
+        while le < n && text[le] != '\n' { le++; }
+        if line_no >= want_s {
+            let matched = line_no >= start_line && line_no <= end_line;
+            ctx_append_line(qout, text, line_no, pos, le, matched);
+        }
+        if le >= n { break; }
+        pos = le + 1;
+        line_no++;
+    }
+    return base_off, qout.ctx_line.len - base_off;
+}
+
 fn push_q_match(qout: QOut&, fid: i64, rel: const u8[:],
                 qtext: const u8[:], qnorm: const u32[:],
                 qroff: const i32[:], qrlen: const i32[:],
@@ -2818,7 +3849,8 @@ fn push_q_match(qout: QOut&, fid: i64, rel: const u8[:],
                 croff: const i32[:], crlen: const i32[:],
                 cblocks: const Blocks&,
                 qstart: i64, run: i64, cstart: i64,
-                full: bool, want_explain: bool, cross_language: bool) {
+                full: bool, want_explain: bool, cross_language: bool,
+                context_set: bool, context_lines: i64) {
     let qlen = qnorm.len;
     let cov = (run as f64) / (qlen as f64);
     let agree = raw_agreement(qtext, qroff, qrlen, qstart,
@@ -2840,6 +3872,21 @@ fn push_q_match(qout: QOut&, fid: i64, rel: const u8[:],
         if agree == run { kind = 0; } else { kind = 1; }
     }
     let line = line_of(ctext, croff[cstart] as i64);
+    var span_start: i64 = 0;
+    var span_end: i64 = 0;
+    var ctx_off: i64 = 0;
+    var ctx_len: i64 = 0;
+    if context_set {
+        span_start = line;
+        let last = cstart + run - 1;
+        let end_off = (croff[last] as i64) + (crlen[last] as i64);
+        span_end = line_of(ctext, end_off);
+        if span_end < span_start { span_end = span_start; }
+        let co, cl = collect_match_context(qout, ctext, span_start, span_end,
+                                           context_lines);
+        ctx_off = co;
+        ctx_len = cl;
+    }
     let poff = qout.m_rel.len;
     qout.m_rel.append(rel);
     let plen = qout.m_rel.len - poff;
@@ -2853,6 +3900,8 @@ fn push_q_match(qout: QOut&, fid: i64, rel: const u8[:],
         block_start_line: 0, block_end_line: 0,
         sum_rename: 0, sum_literal: 0, sum_insert: 0, sum_delete: 0,
         sum_gap: 0, sum_move: 0, sum_unchanged: 0, drift_truncated: false,
+        span_start: span_start as i32, span_end: span_end as i32,
+        ctx_off: ctx_off as i32, ctx_len: ctx_len as i32,
     });
     if want_explain {
         compute_drift(qout, mi, full, full && agree == run,
@@ -2868,6 +3917,7 @@ fn run_verify(ld: Loaded&, root: const u8[:], qtext: const u8[:],
               kw: dictionary<const u8[:], u32>&, top: i64, min_shape: f64,
               per_file: i64, want_explain: bool, qblocks: const Blocks&,
               qroles: const u32[:], cross_language: bool,
+              context_set: bool, context_lines: i64,
               cands: const Cand[:], qout: QOut&, verified_out: i64&) {
     let qlen = qnorm.len;
     let pfloor = partial_floor(qlen);
@@ -2959,7 +4009,7 @@ fn run_verify(ld: Loaded&, root: const u8[:], qtext: const u8[:],
             push_q_match(qout, fid, relbuf, qtext, qnorm, qroff, qrlen, qblocks,
                          text, cnorm, croff, crlen, cblocks,
                          qstart, run, cstart, full, want_explain,
-                         cross_language);
+                         cross_language, context_set, context_lines);
             continue;
         }
 
@@ -3051,7 +4101,8 @@ fn run_verify(ld: Loaded&, root: const u8[:], qtext: const u8[:],
             push_q_match(qout, fid, relbuf, qtext, qnorm, qroff, qrlen, qblocks,
                          text, cnorm, croff, crlen, cblocks,
                          c.qs as i64, c.run as i64, cs,
-                         c.kind != 2, want_explain, cross_language);
+                         c.kind != 2, want_explain, cross_language,
+                         context_set, context_lines);
         }
     }
     verified_out = verified;
@@ -3421,12 +4472,13 @@ fn run_semantic(ld: Loaded&, root: const u8[:],
                 syn: dictionary<u64, i32>&, aliases: SynTable&,
                 qbag: TermBag&, min_score: f64,
                 bc: BloomCache&, bmap: dictionary<const u8[:], i64>&,
-                sem: SemOut&, scanned_out: i64&) {
+                sem: SemOut&, scanned_out: i64&, skipped_out: i64&) {
     let qnormv = bag_norm(qbag);
     var qtotal: f64 = 0.0;
     for w in qbag.weights { qtotal += w; }
     var scanned: i64 = 0;
-    if qnormv <= 0.0 { scanned_out = 0; return; }
+    var skipped: i64 = 0;
+    if qnormv <= 0.0 { scanned_out = 0; skipped_out = 0; return; }
     var anchors = dictionary<u64, bool> {};
     sem_build_anchors(syn, aliases, qbag, anchors);
     for fid in 0..ld.n_files {
@@ -3449,6 +4501,7 @@ fn run_semantic(ld: Loaded&, root: const u8[:],
         if bc.ok && qbag.hashes.len > 0 {
             if bloom_preflight_skip(bc, bmap, path, fid, ld,
                                     qbag.hashes, false) {
+                skipped += 1;
                 continue;
             }
         }
@@ -3456,7 +4509,10 @@ fn run_semantic(ld: Loaded&, root: const u8[:],
         if !read_file(path, text) { continue; }
         if text.len == 0 || text.len > MAX_FILE_BYTES { continue; }
         if binary_like(text) { continue; }
-        if anchors.count > 0 && !sem_file_has_anchor(text, anchors) { continue; }
+        if anchors.count > 0 && !sem_file_has_anchor(text, anchors) {
+            skipped += 1;
+            continue;
+        }
         let lang = ld.file_lang[fid];
         var cnorm: u32[>..] = [];
         var croff: i32[>..] = [];
@@ -3519,6 +4575,7 @@ fn run_semantic(ld: Loaded&, root: const u8[:],
         });
     }
     scanned_out = scanned;
+    skipped_out = skipped;
 }
 
 // ---------------------------------------------------------------------------
@@ -3889,7 +4946,7 @@ fn run_pattern(ld: Loaded&, root: const u8[:],
                kw: dictionary<const u8[:], u32>&, plan: PatPlan&,
                qtext: const u8[:], bc: BloomCache&,
                bmap: dictionary<const u8[:], i64>&,
-               pat: PatOut&, scanned_out: i64&) {
+               pat: PatOut&, scanned_out: i64&, skipped_out: i64&) {
     var suffix_min: i64[>..] = [];
     for i in 0..plan.seg_off.len { suffix_min.push(0); }
     var acc: i64 = 0;
@@ -3930,8 +4987,12 @@ fn run_pattern(ld: Loaded&, root: const u8[:],
         }
     }
     var scanned: i64 = 0;
+    var skipped: i64 = 0;
     for fid in 0..ld.n_files {
-        if (ld.file_tokens[fid] as i64) < plan.nonwild { continue; }
+        if (ld.file_tokens[fid] as i64) < plan.nonwild {
+            skipped += 1;
+            continue;
+        }
         let dir_id = ld.file_dir[fid] as i64;
         let ro = ld.dir_off[dir_id];
         let rl = ld.dir_len[dir_id];
@@ -3951,6 +5012,7 @@ fn run_pattern(ld: Loaded&, root: const u8[:],
         if bc.ok && anchor_hashes.len > 0 {
             if bloom_preflight_skip(bc, bmap, path, fid, ld,
                                     anchor_hashes, true) {
+                skipped += 1;
                 continue;
             }
         }
@@ -3960,6 +5022,7 @@ fn run_pattern(ld: Loaded&, root: const u8[:],
         if binary_like(text) { continue; }
         if anchor_off.len > 0 &&
            !pat_anchors_present(qtext, text, anchor_off, anchor_len) {
+            skipped += 1;
             continue;
         }
         let lang = ld.file_lang[fid];
@@ -4065,6 +5128,7 @@ fn run_pattern(ld: Loaded&, root: const u8[:],
         });
     }
     scanned_out = scanned;
+    skipped_out = skipped;
 }
 
 // ---------------------------------------------------------------------------
@@ -4372,7 +5436,7 @@ fn run_patch(ld: Loaded&, root: const u8[:],
              bc: BloomCache&, bmap: dictionary<const u8[:], i64>&,
              min_shape: f64, min_score: f64, exclude: const u8[:],
              out: PatchOut&, scanned_out: i64&, skipped_out: i64&,
-             excluded_out: i64&) {
+             excluded_out: i64&, anchors_out: i64&) {
     let bn = bnorm.len;
     let bfloor = partial_floor(bn);
     let shapes_same = patch_norm_equal(bnorm, anorm);
@@ -4532,6 +5596,7 @@ fn run_patch(ld: Loaded&, root: const u8[:],
     scanned_out = scanned;
     skipped_out = skipped;
     excluded_out = excluded;
+    anchors_out = anchor_hashes.len;
 }
 
 // ---------------------------------------------------------------------------
@@ -4759,7 +5824,7 @@ fn main() {
     if a.len < 2 { emit_error("usage", "usage: gprobe index|query|patch <root> ..."); }
     let cmd = a[1];
     if cmd == "version" {
-        print("gprobe 1.7 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, fix-sibling patch search, explainable drift diff, cross-language role shapes, advisory bloom prefilter)");
+        print("gprobe 1.8 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, fix-sibling patch search, explainable drift diff, cross-language role shapes, agent context and receipts, delta index sidecar, MCP stdio, advisory bloom prefilter)");
         return;
     }
     if cmd != "index" && cmd != "query" && cmd != "patch" {
@@ -4810,12 +5875,16 @@ fn main() {
     var refresh = false;
     var full_flag = false;
     var incremental = false;
+    var delta_flag = false;
     var trust = false;
     var explain_flag = false;
     var diff_flag = false;
     var cross_language = false;
     var per_file: i64 = 1;
     var per_file_set = false;
+    var context_lines: i64 = 0;
+    var context_set = false;
+    var receipt_flag = false;
     var format_ansi = false;
     var i = 2;
     while i < a.len {
@@ -4878,6 +5947,9 @@ fn main() {
         } else if arg == "--incremental" {
             incremental = true;
             i++;
+        } else if arg == "--delta" {
+            delta_flag = true;
+            i++;
         } else if arg == "--trust" {
             trust = true;
             i++;
@@ -4899,6 +5971,17 @@ fn main() {
                 emit_error("usage", "--format expects json or ansi");
             }
             i += 2;
+        } else if arg == "--context" && i + 1 < a.len {
+            let cl, ok = parse_int(a[i + 1]);
+            if !ok || cl < 0 || cl > MAX_CONTEXT_LINES {
+                emit_error("usage", "--context expects 0..20");
+            }
+            context_lines = cl;
+            context_set = true;
+            i += 2;
+        } else if arg == "--receipt" {
+            receipt_flag = true;
+            i++;
         } else if arg == "--per-file" && i + 1 < a.len {
             let pf, ok = parse_int(a[i + 1]);
             if !ok || pf < 1 || pf > 100 {
@@ -4910,7 +5993,7 @@ fn main() {
         } else if arg == "--query" || arg == "--cache" || arg == "--top" ||
                   arg == "--min-shape" || arg == "--min-score" || arg == "--mode" ||
                   arg == "--before" || arg == "--after" ||
-                  arg == "--format" || arg == "--per-file" {
+                  arg == "--format" || arg == "--per-file" || arg == "--context" {
             emit_error("usage", "option requires a value");
         } else if arg.len > 0 && arg[0] == '-' {
             emit_error("usage", "unknown option");
@@ -4949,6 +6032,21 @@ fn main() {
     if cross_language && (cmd != "query" || mode_arg != "structural") {
         emit_error("usage", "--cross-language requires structural query mode");
     }
+    if context_set && (cmd != "query" || mode_arg != "structural") {
+        emit_error("usage", "--context requires structural query mode");
+    }
+    if receipt_flag && cmd == "index" {
+        emit_error("usage", "--receipt is only valid with query or patch");
+    }
+    if delta_flag && cmd != "index" {
+        emit_error("usage", "--delta is only valid with index");
+    }
+    if delta_flag && (full_flag || refresh) {
+        emit_error("usage", "--delta conflicts with --full/--refresh");
+    }
+    if (context_set || receipt_flag) && format_ansi {
+        emit_error("usage", "--context/--receipt require JSON output");
+    }
     if diff_flag { explain_flag = true; }
     if incremental && trust { emit_error("usage", "--incremental and --trust conflict"); }
     while root.len > 1 && root[root.len - 1] == '/' {
@@ -4967,10 +6065,15 @@ fn main() {
     if cmd == "index" {
         var old_ld = Loaded { .. };
         var have_old = false;
+        var base_hash: u64 = 0;
         if !force_full {
             var old_data: u8[>..] = [];
             if read_file(cache_path, old_data) {
-                if parse_index(old_data, root, old_ld) { have_old = true; }
+                if parse_index(old_data, root, old_ld) {
+                    have_old = true;
+                    base_hash = fnv64(old_data);
+                    load_delta_into(cache_path, root, base_hash, old_ld);
+                }
             }
         }
         var sum = BuildSummary {
@@ -4985,7 +6088,8 @@ fn main() {
             sum = s;
             mode_out = "rebuilt";
         } else {
-            let s, ok = update_incremental(root, kw, old_ld, cache_path);
+            let s, ok = update_incremental(root, kw, old_ld, cache_path,
+                                           base_hash, delta_flag);
             if !ok { emit_error("cache_write_failed", "could not write index cache"); }
             sum = s;
             if s.changed { mode_out = "updated"; } else { mode_out = "unchanged"; }
@@ -5162,10 +6266,15 @@ fn main() {
     // Load any compatible old index, then choose an index action.
     var old_ld = Loaded { .. };
     var have_old = false;
+    var base_hash: u64 = 0;
     if !force_full {
         var old_data: u8[>..] = [];
         if read_file(cache_path, old_data) {
-            if parse_index(old_data, root, old_ld) { have_old = true; }
+            if parse_index(old_data, root, old_ld) {
+                have_old = true;
+                base_hash = fnv64(old_data);
+                load_delta_into(cache_path, root, base_hash, old_ld);
+            }
         }
     }
     var status: const u8[:] = "loaded";
@@ -5187,7 +6296,8 @@ fn main() {
         status = "loaded";
         st_reused = old_ld.n_files;
     } else if incremental {
-        let sum, ok = update_incremental(root, kw, old_ld, cache_path);
+        let sum, ok = update_incremental(root, kw, old_ld, cache_path,
+                                         base_hash, delta_flag);
         if !ok { emit_error("cache_write_failed", "could not build/write index cache"); }
         if sum.changed { status = "updated"; } else { status = "loaded"; }
         st_reused = sum.reused;
@@ -5199,7 +6309,8 @@ fn main() {
         status = "loaded";
         st_reused = old_ld.n_files;
     } else {
-        let sum, ok = update_incremental(root, kw, old_ld, cache_path);
+        let sum, ok = update_incremental(root, kw, old_ld, cache_path,
+                                         base_hash, delta_flag);
         if !ok { emit_error("cache_write_failed", "could not build/write index cache"); }
         if sum.changed { status = "updated"; } else { status = "loaded"; }
         st_reused = sum.reused;
@@ -5214,6 +6325,19 @@ fn main() {
     if !read_file(cache_path, data2) { emit_error("cache_read_failed", "cannot read index cache"); }
     let index_bytes = data2.len;
     if !parse_index(data2, root, ld) { emit_error("cache_corrupt", "index cache failed validation"); }
+    let base_hash2 = fnv64(data2);
+    let delta_applied = load_delta_into(cache_path, root, base_hash2, ld);
+    var idx_hash = base_hash2;
+    if delta_applied {
+        var draw: u8[>..] = [];
+        if read_file(delta_sidecar_path(cache_path), draw) {
+            let dh = fnv64(draw);
+            idx_hash = mix64(idx_hash ^ (dh * 0x9E3779B97F4A7C15));
+        }
+    }
+    var idx_snap: u8[>..] = [];
+    idx_snap.append("fnv64:");
+    append_hex64(idx_snap, idx_hash);
 
     var bloom_cache = BloomCache { .. };
     load_bloom_cache(cache_path, root, bloom_cache);
@@ -5225,12 +6349,15 @@ fn main() {
         var p_scanned: i64 = 0;
         var p_skipped: i64 = 0;
         var p_excluded: i64 = 0;
+        var p_anchors: i64 = 0;
         let p_excl = p_diff_text[p_excl_off..p_excl_off + p_excl_len];
         run_patch(ld, root, kw, p_before, p_bnorm, p_broff, p_brlen,
                   p_after, p_anorm, p_aroff, p_arlen,
                   p_bch_start, p_bch_end, p_ach_start, p_ach_end,
                   bloom_cache, bloom_map, min_shape, min_score, p_excl,
-                  pout, p_scanned, p_skipped, p_excluded);
+                  pout, p_scanned, p_skipped, p_excluded, p_anchors);
+        var p_strategy: const u8[:] = "change_anchors_bloom";
+        if p_anchors == 0 { p_strategy = "full_scan_no_anchors"; }
         sort(pout.matches) { a, b =>
             if a.score != b.score { a.score > b.score }
             else if a.run != b.run { a.run > b.run }
@@ -5280,6 +6407,28 @@ fn main() {
                     };
                 }
             };
+            if receipt_flag {
+                w.write_key("receipt"); w.write_object() {
+                    w.write_key("deterministic"); w.write_bool(true);
+                    w.write_key("ordering");
+                    w.write_string("score desc, run desc, fid asc, line asc");
+                    w.write_key("index"); w.write_object() {
+                        w.write_key("format"); w.write_string(INDEX_MAGIC);
+                        w.write_key("version"); w.write_int(INDEX_VERSION);
+                        w.write_key("snapshot"); w.write_string(idx_snap);
+                        w.write_key("bytes"); w.write_int(index_bytes);
+                        w.write_key("files"); w.write_int(ld.n_files);
+                        w.write_key("dirs"); w.write_int(ld.dir_mtime.len);
+                    };
+                    w.write_key("prefilter"); w.write_object() {
+                        w.write_key("strategy"); w.write_string(p_strategy);
+                        w.write_key("candidates"); w.write_int(ld.n_files);
+                        w.write_key("verified"); w.write_int(p_scanned);
+                        w.write_key("skipped");
+                        w.write_int(p_skipped + p_excluded);
+                    };
+                };
+            }
             w.write_key("stats"); w.write_object() {
                 w.write_key("root"); w.write_string(root);
                 w.write_key("mode"); w.write_string("patch");
@@ -5308,8 +6457,9 @@ fn main() {
     if pattern {
         var pat = PatOut { .. };
         var scanned: i64 = 0;
+        var pat_skipped: i64 = 0;
         run_pattern(ld, root, kw, pat_plan, qtext, bloom_cache, bloom_map,
-                    pat, scanned);
+                    pat, scanned, pat_skipped);
         sort(pat.matches) { a, b =>
             if a.score != b.score { a.score > b.score }
             else if a.run != b.run { a.run < b.run }
@@ -5378,6 +6528,28 @@ fn main() {
                     };
                 }
             };
+            if receipt_flag {
+                w.write_key("receipt"); w.write_object() {
+                    w.write_key("deterministic"); w.write_bool(true);
+                    w.write_key("ordering");
+                    w.write_string("score desc, run asc, fid asc");
+                    w.write_key("index"); w.write_object() {
+                        w.write_key("format"); w.write_string(INDEX_MAGIC);
+                        w.write_key("version"); w.write_int(INDEX_VERSION);
+                        w.write_key("snapshot"); w.write_string(idx_snap);
+                        w.write_key("bytes"); w.write_int(index_bytes);
+                        w.write_key("files"); w.write_int(ld.n_files);
+                        w.write_key("dirs"); w.write_int(ld.dir_mtime.len);
+                    };
+                    w.write_key("prefilter"); w.write_object() {
+                        w.write_key("strategy");
+                        w.write_string("token_floor_bloom_raw_anchors");
+                        w.write_key("candidates"); w.write_int(ld.n_files);
+                        w.write_key("verified"); w.write_int(scanned);
+                        w.write_key("skipped"); w.write_int(pat_skipped);
+                    };
+                };
+            }
             w.write_key("stats"); w.write_object() {
                 w.write_key("root"); w.write_string(root);
                 w.write_key("mode"); w.write_string("pattern");
@@ -5410,8 +6582,9 @@ fn main() {
         extract_terms(qtext, qnorm, qroff, qrlen, syn, qbag, qidx, true);
         var sem = SemOut { .. };
         var scanned: i64 = 0;
+        var sem_skipped: i64 = 0;
         run_semantic(ld, root, kw, syn, syn_alias, qbag, min_score,
-                     bloom_cache, bloom_map, sem, scanned);
+                     bloom_cache, bloom_map, sem, scanned, sem_skipped);
         sort(sem.matches) { a, b =>
             if a.score != b.score { a.score > b.score }
             else if a.dot != b.dot { a.dot > b.dot }
@@ -5469,6 +6642,28 @@ fn main() {
                     };
                 }
             };
+            if receipt_flag {
+                w.write_key("receipt"); w.write_object() {
+                    w.write_key("deterministic"); w.write_bool(true);
+                    w.write_key("ordering");
+                    w.write_string("score desc, dot desc, fid asc");
+                    w.write_key("index"); w.write_object() {
+                        w.write_key("format"); w.write_string(INDEX_MAGIC);
+                        w.write_key("version"); w.write_int(INDEX_VERSION);
+                        w.write_key("snapshot"); w.write_string(idx_snap);
+                        w.write_key("bytes"); w.write_int(index_bytes);
+                        w.write_key("files"); w.write_int(ld.n_files);
+                        w.write_key("dirs"); w.write_int(ld.dir_mtime.len);
+                    };
+                    w.write_key("prefilter"); w.write_object() {
+                        w.write_key("strategy");
+                        w.write_string("bloom_lexical_anchors");
+                        w.write_key("candidates"); w.write_int(ld.n_files);
+                        w.write_key("verified"); w.write_int(scanned);
+                        w.write_key("skipped"); w.write_int(sem_skipped);
+                    };
+                };
+            }
             w.write_key("stats"); w.write_object() {
                 w.write_key("root"); w.write_string(root);
                 w.write_key("mode"); w.write_string("semantic");
@@ -5511,10 +6706,12 @@ fn main() {
         }
     }
     var cands: Cand[>..] = [];
+    var q_strategy: const u8[:] = "fingerprint_postings";
     if cross_language {
         // GPIDX003 stores token-shape fingerprints, not role fingerprints.
         // Cross-language queries therefore verify every indexed file live so
         // candidates whose keywords differ cannot be missed by postings.
+        q_strategy = "full_scan_cross_language";
         for fid in 0..ld.n_files {
             cands.push(Cand { fid: fid as i32, hits: 0 });
         }
@@ -5523,6 +6720,7 @@ fn main() {
         // (df > DF_CAP), or the query has fewer than 14 tokens and thus
         // zero winnowed fingerprints.  Fall back to verifying all indexed
         // files so short/common/boilerplate queries do not return zero.
+        q_strategy = "full_scan_short_or_common";
         for fid in 0..ld.n_files {
             cands.push(Cand { fid: fid as i32, hits: 0 });
         }
@@ -5538,6 +6736,7 @@ fn main() {
     }
     run_verify(ld, root, qtext, qnorm, qroff, qrlen, kw, top, min_shape,
                per_file, explain_flag, qblocks, qroles, cross_language,
+               context_set, context_lines,
                cands, qout, verified);
     sort(qout.matches) { a, b =>
         if a.score != b.score { a.score > b.score }
@@ -5572,6 +6771,9 @@ fn main() {
             if explain_flag { w.write_key("explain"); w.write_bool(true); }
             if diff_flag { w.write_key("diff"); w.write_bool(true); }
             if per_file > 1 { w.write_key("per_file"); w.write_int(per_file); }
+            if context_set {
+                w.write_key("context_lines"); w.write_int(context_lines);
+            }
         };
         w.write_key("matches"); w.write_array() {
             let limit = min(top, qout.matches.len);
@@ -5593,6 +6795,41 @@ fn main() {
                     w.write_key("line"); w.write_int(m.line);
                     w.write_key("matched_tokens"); w.write_int(m.run);
                     w.write_key("query_tokens"); w.write_int(m.qlen);
+                    if context_set {
+                        w.write_key("span"); w.write_object() {
+                            w.write_key("start_line"); w.write_int(m.span_start);
+                            w.write_key("end_line"); w.write_int(m.span_end);
+                        };
+                        let cx0 = m.ctx_off as i64;
+                        let cx1 = cx0 + (m.ctx_len as i64);
+                        w.write_key("context"); w.write_object() {
+                            if m.ctx_len > 0 {
+                                w.write_key("start_line");
+                                w.write_int(qout.ctx_line[cx0]);
+                                w.write_key("end_line");
+                                w.write_int(qout.ctx_line[cx1 - 1]);
+                            } else {
+                                w.write_key("start_line");
+                                w.write_int(m.span_start);
+                                w.write_key("end_line");
+                                w.write_int(m.span_end);
+                            }
+                            w.write_key("lines"); w.write_array() {
+                                for ci in cx0..cx1 {
+                                    let co = qout.ctx_off[ci];
+                                    let cl = qout.ctx_len[ci];
+                                    w.write_object() {
+                                        w.write_key("line");
+                                        w.write_int(qout.ctx_line[ci]);
+                                        w.write_key("text");
+                                        w.write_string(qout.ctx_arena[co..co + cl]);
+                                        w.write_key("matched");
+                                        w.write_bool(qout.ctx_matched[ci] != 0);
+                                    };
+                                }
+                            };
+                        };
+                    }
                     if cross_language {
                         var expl: u8[>..] = [];
                         expl.append("cross-language structural similarity, not semantic equivalence; role_shape=");
@@ -5703,6 +6940,32 @@ fn main() {
                 };
             }
         };
+        if receipt_flag {
+            let q_skipped = if ld.n_files > cands.len {
+                ld.n_files - cands.len
+            } else {
+                0
+            };
+            w.write_key("receipt"); w.write_object() {
+                w.write_key("deterministic"); w.write_bool(true);
+                w.write_key("ordering");
+                w.write_string("score desc, exact desc, fid asc, line asc");
+                w.write_key("index"); w.write_object() {
+                    w.write_key("format"); w.write_string(INDEX_MAGIC);
+                    w.write_key("version"); w.write_int(INDEX_VERSION);
+                    w.write_key("snapshot"); w.write_string(idx_snap);
+                    w.write_key("bytes"); w.write_int(index_bytes);
+                    w.write_key("files"); w.write_int(ld.n_files);
+                    w.write_key("dirs"); w.write_int(ld.dir_mtime.len);
+                };
+                w.write_key("prefilter"); w.write_object() {
+                    w.write_key("strategy"); w.write_string(q_strategy);
+                    w.write_key("candidates"); w.write_int(cands.len);
+                    w.write_key("verified"); w.write_int(verified);
+                    w.write_key("skipped"); w.write_int(q_skipped);
+                };
+            };
+        }
         w.write_key("stats"); w.write_object() {
             w.write_key("root"); w.write_string(root);
             w.write_key("mode"); w.write_string("structural");

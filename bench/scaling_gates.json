@@ -1,0 +1,46 @@
+{
+  "schema": "gprobe.scaling.gates.v1",
+  "note": "Regression ceilings for this sandbox filesystem and CPU, captured 2026-12-24 with runs=3 warmup=1. They are not portable speed guarantees; re-measure when hardware or the cache format changes. With 3 runs, p95 is the maximum sample, so no-op p95 ceilings are deliberately loose to tolerate observed I/O stalls.",
+  "repos": {
+    "flask": {
+      "commit": "49943b5a94413a530761350f04e896f76e8d620e",
+      "limits": {
+        "max_index_bytes": 700000,
+        "max_bloom_bytes": 400000,
+        "max_rss_kb": 65536,
+        "noop_median_ms": 2000,
+        "noop_p95_ms": 3000,
+        "incremental_median_ms": 2500,
+        "incremental_p95_ms": 4000,
+        "structural_median_ms": 1500,
+        "structural_p95_ms": 2500,
+        "pattern_median_ms": 1500,
+        "pattern_p95_ms": 2500,
+        "semantic_median_ms": 1500,
+        "semantic_p95_ms": 2500,
+        "query_median_ms": 1500,
+        "query_p95_ms": 2500
+      }
+    },
+    "django": {
+      "commit": "bb4be85f88aa6535bcebf2cf2f7ea5661d8b45b5",
+      "limits": {
+        "max_index_bytes": 9000000,
+        "max_bloom_bytes": 8000000,
+        "max_rss_kb": 131072,
+        "noop_median_ms": 30000,
+        "noop_p95_ms": 90000,
+        "incremental_median_ms": 30000,
+        "incremental_p95_ms": 40000,
+        "structural_median_ms": 2500,
+        "structural_p95_ms": 4000,
+        "pattern_median_ms": 15000,
+        "pattern_p95_ms": 25000,
+        "semantic_median_ms": 20000,
+        "semantic_p95_ms": 40000,
+        "query_median_ms": 20000,
+        "query_p95_ms": 40000
+      }
+    }
+  }
+}

@@ -45,6 +45,42 @@ interface GprobeDrift {
   truncated: boolean
 }
 
+interface GprobeSpan {
+  start_line: number
+  end_line: number
+}
+
+interface GprobeContextLine {
+  line: number
+  text: string
+  matched: boolean
+}
+
+interface GprobeContext {
+  start_line: number
+  end_line: number
+  lines: GprobeContextLine[]
+}
+
+interface GprobeReceipt {
+  deterministic: boolean
+  ordering: string
+  index: {
+    format: string
+    version: number
+    snapshot: string
+    bytes: number
+    files: number
+    dirs: number
+  }
+  prefilter: {
+    strategy: string
+    candidates: number
+    verified: number
+    skipped: number
+  }
+}
+
 interface GprobeMatch {
   path: string
   mode?: "structural" | "semantic" | "pattern" | "patch"
@@ -59,6 +95,8 @@ interface GprobeMatch {
   line?: number
   matched_tokens?: number
   query_tokens?: number
+  span?: GprobeSpan
+  context?: GprobeContext
   // pattern fields
   pattern_tokens?: number
   captures?: Record<string, string>
@@ -100,7 +138,9 @@ interface GprobeResult {
     diff?: boolean
     per_file?: number
     cross_language?: boolean
+    context_lines?: number
   }
+  receipt?: GprobeReceipt
   matches?: GprobeMatch[]
   stats?: Record<string, unknown>
 }
@@ -124,6 +164,8 @@ interface SearchInput {
   diff?: boolean
   per_file?: number
   cross_language?: boolean
+  context?: number
+  receipt?: boolean
   format?: "json" | "markdown"
 }
 
@@ -182,9 +224,22 @@ function renderMarkdown(doc: GprobeResult): string {
     )
     lines.push("")
   }
+  const appendReceipt = () => {
+    if (!doc.receipt) return
+    const r = doc.receipt
+    lines.push("")
+    lines.push(
+      `Receipt: deterministic=${r.deterministic}, ordering=${r.ordering}, ` +
+      `index=${r.index.format} v${r.index.version} snapshot=${r.index.snapshot} ` +
+      `(${r.index.files} files, ${r.index.dirs} dirs, ${r.index.bytes} bytes), ` +
+      `prefilter=${r.prefilter.strategy} (candidates=${r.prefilter.candidates}, ` +
+      `verified=${r.prefilter.verified}, skipped=${r.prefilter.skipped})`,
+    )
+  }
   const matches = doc.matches ?? []
   if (matches.length === 0) {
     lines.push("No matches.")
+    appendReceipt()
     return lines.join("\n")
   }
   for (const m of matches) {
@@ -201,6 +256,18 @@ function renderMarkdown(doc: GprobeResult): string {
     if (m.matched_tokens !== undefined) meta.push(`matched_tokens=${m.matched_tokens}`)
     if (meta.length > 0) lines.push(`- ${meta.join(", ")}`)
     if (m.explanation) lines.push(`- ${m.explanation}`)
+    if (m.span) {
+      lines.push(`- span: lines ${m.span.start_line}-${m.span.end_line}`)
+    }
+    if (m.context && m.context.lines.length > 0) {
+      lines.push("")
+      lines.push("```")
+      for (const cl of m.context.lines) {
+        const mark = cl.matched ? ">" : " "
+        lines.push(`${mark} ${String(cl.line).padStart(5, " ")} | ${cl.text}`)
+      }
+      lines.push("```")
+    }
     if (m.drift) {
       const d = m.drift
       lines.push(
@@ -225,6 +292,7 @@ function renderMarkdown(doc: GprobeResult): string {
       lines.push("")
     }
   }
+  appendReceipt()
   return lines.join("\n")
 }
 
@@ -275,7 +343,11 @@ export default Plugin.define({
           "caveat; it verifies all indexed files live and is heuristic, not an AST or semantic translator. " +
           "Use structural/semantic when you have an example snippet (>=4 tokens); use pattern when " +
           "you know the desired token shape or relational structure; use native grep for exact " +
-          "text/regex queries. Returns typed JSON (schema gprobe.result.v1) with mode, per-match " +
+          "text/regex queries. Agent output options: structural mode can set context=0..20 to add " +
+          "each match's span and compact surrounding source lines (truncated to ~240 bytes per line), " +
+          "and receipt=true adds a deterministic search receipt with index metadata snapshot, " +
+          "prefilter strategy/candidates/verified/skipped counts, and ordering description. " +
+          "Returns typed JSON (schema gprobe.result.v1) with mode, per-match " +
           "scores/metadata, and index/verification stats. The index persists in ~/.cache/gprobe and " +
           "updates incrementally by default when directory metadata changes; incremental=true " +
           "performs a metadata diff (size/mtime_ns/ctime_ns/language) even without directory changes, " +
@@ -382,6 +454,18 @@ export default Plugin.define({
               description:
                 "Structural mode only: opt-in lexical role normalization (FUNC_DECL/TYPE_DECL/LOOP/BRANCH/RETURN/TRY/THROW/ASSIGN/CALL and LITERAL_BOOL/NULL) so def/function/fn/func and similar keywords can align across languages. Reports both token_shape and role_shape with an explicit not-semantic-equivalence caveat; verifies all indexed files live (no role postings in GPIDX003).",
             },
+            context: {
+              type: "integer",
+              minimum: 0,
+              maximum: 20,
+              description:
+                "Structural mode only: include each match's token span and context lines within +/- N lines (0 returns just the span lines; lines truncate to ~240 bytes).",
+            },
+            receipt: {
+              type: "boolean",
+              description:
+                "Add a top-level deterministic receipt (index format/version/snapshot/bytes/files/dirs and prefilter strategy/candidates/verified/skipped plus ordering description). Valid for query and patch modes; not with ANSI output.",
+            },
             format: {
               type: "string",
               enum: ["json", "markdown"],
@@ -428,6 +512,9 @@ export default Plugin.define({
               return fail("invalid_options",
                 "explain, diff, per_file, and cross_language are not valid with patch inputs.")
             }
+            if (input.context !== undefined) {
+              return fail("invalid_options", "context is not valid with patch inputs.")
+            }
           } else {
             if (!input.query_path && !input.snippet) {
               return fail(
@@ -448,6 +535,10 @@ export default Plugin.define({
               return fail("invalid_options",
                 "explain, diff, and per_file are only valid in structural mode. cross_language is structural-only too.")
             }
+            if (input.context !== undefined && input.mode !== undefined &&
+                input.mode !== "structural") {
+              return fail("invalid_options", "context is only valid in structural mode.")
+            }
           }
           if (input.format !== undefined && input.format !== "json" && input.format !== "markdown") {
             return fail("invalid_options", "format must be json or markdown.")
@@ -455,6 +546,13 @@ export default Plugin.define({
           if (input.per_file !== undefined &&
               (!Number.isInteger(input.per_file) || input.per_file < 1 || input.per_file > 100)) {
             return fail("invalid_options", "per_file must be an integer from 1 to 100.")
+          }
+          if (input.context !== undefined &&
+              (!Number.isInteger(input.context) || input.context < 0 || input.context > 20)) {
+            return fail("invalid_options", "context must be an integer from 0 to 20.")
+          }
+          if (input.receipt !== undefined && typeof input.receipt !== "boolean") {
+            return fail("invalid_options", "receipt must be a boolean.")
           }
           if (input.incremental && input.trust_index) {
             return fail("invalid_options", "incremental and trust_index cannot be combined.")
@@ -509,6 +607,10 @@ export default Plugin.define({
             if (!wantsPatch && input.cross_language) {
               args.push("--cross-language")
             }
+            if (!wantsPatch && input.context !== undefined) {
+              args.push("--context", String(Math.trunc(input.context)))
+            }
+            if (input.receipt) args.push("--receipt")
             // Bare --diff is the structural drift-diff switch; place it last so
             // the CLI cannot mistake a following valued option for a diff path.
             if (!wantsPatch && input.diff) args.push("--diff")
