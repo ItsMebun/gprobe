@@ -3001,6 +3001,334 @@ def test_phase4_delta_index_sidecar():
 
 
 
+def graph_run(args, cache_dir, expect_ok=True):
+    env = dict(os.environ)
+    env["GPROBE_CACHE_DIR"] = cache_dir
+    p = subprocess.run([GPROBE] + args, capture_output=True, text=True,
+                       env=env, timeout=90)
+    try:
+        doc = json.loads(p.stdout)
+    except Exception:
+        raise AssertionError(
+            f"non-JSON stdout (rc={p.returncode}): {p.stdout!r} stderr={p.stderr!r}")
+    if expect_ok:
+        assert p.returncode == 0, f"rc={p.returncode} doc={doc} stderr={p.stderr}"
+        assert doc.get("ok") is True, doc
+    return doc, p.returncode
+
+
+def graph_raw(args, cache_dir):
+    env = dict(os.environ)
+    env["GPROBE_CACHE_DIR"] = cache_dir
+    p = subprocess.run([GPROBE] + args, capture_output=True, text=True,
+                       env=env, timeout=90)
+    assert p.returncode == 0, f"rc={p.returncode} stderr={p.stderr}"
+    return p.stdout
+
+
+def test_phase1_graph_query_ingest_receipts_and_actions():
+    env = Env()
+    make_base(env)
+    cache_dir = os.path.join(env.base, "gcache")
+    default_doc, _ = env.query_run()
+    assert "graph" not in default_doc
+    assert not os.path.exists(cache_dir)
+    doc, _ = graph_run(["query", env.root, "--query", env.query,
+                        "--cache", env.cache, "--top", "100", "--receipt",
+                        "--graph", "on", "--graph-space", "proj"], cache_dir)
+    assert set(doc.keys()) == set(default_doc.keys()) | {"graph", "receipt"}
+    assert doc["matches"] == default_doc["matches"]
+    gs = doc["graph"]
+    assert gs["schema"] == "gprobe.graph.v1" and gs["ok"] is True
+    assert gs["space"] == "proj" and gs["matches_ingested"] == len(doc["matches"])
+    log_path = os.path.join(cache_dir, "graph", "proj", "events.jsonl")
+    assert gs["path"] == log_path
+    assert os.path.isfile(log_path)
+    raw_lines = open(log_path, "r", encoding="utf-8").read().splitlines()
+    assert len(raw_lines) == gs["events_total"] == gs["events_added"]
+    assert gs["events_added"] > 0 and gs["corrupt_lines"] == 0
+    events = [json.loads(l) for l in raw_lines]
+    rel_counts = {}
+    for e in events:
+        assert set(e) == {"schema", "id", "obs", "kind", "relation",
+                          "subject", "subject_key", "subject_type",
+                          "object", "object_key", "object_type", "receipt",
+                          "observed_at", "expires_at"}
+        assert e["schema"] == "gprobe.graph.v1"
+        assert e["kind"] == "relation"
+        assert e["relation"] in {"matches", "clone_of", "contained_in"}
+        rel_counts[e["relation"]] = rel_counts.get(e["relation"], 0) + 1
+        r = e["receipt"]
+        assert set(r) == {"tool", "tool_version", "engine", "engine_version",
+                          "status", "confidence", "evidence_class", "source",
+                          "binary", "scores", "timestamp"}
+        assert r["tool"] == "gprobe" and r["tool_version"] == "1.9"
+        assert r["engine"] == "gprobe" and r["engine_version"] == "1.9"
+        assert r["status"] and r["confidence"] and r["evidence_class"]
+        assert r["timestamp"] > 0
+        src = r["source"]
+        assert set(src) == {"root", "path", "snapshot", "root_hash", "file_hash",
+                            "span", "quote_hash"}
+        assert src["root"] == env.root
+        assert src["path"] and src["snapshot"].startswith("fnv64:")
+        assert src["root_hash"].startswith("fnv64:")
+        assert src["file_hash"].startswith("fnv64:")
+        assert src["quote_hash"].startswith("fnv64:")
+        sp = src["span"]
+        assert set(sp) == {"start_line", "end_line"}
+        assert 1 <= sp["start_line"] <= sp["end_line"]
+        b = r["binary"]
+        assert set(b) == {"binary_id", "path", "artifact_id", "function",
+                          "address", "pseudocode_line", "instruction_address",
+                          "instruction_bytes"}
+        assert set(r["scores"]) == {"score", "shape", "exact"}
+    assert rel_counts.get("matches") == len(doc["matches"])
+    assert rel_counts.get("contained_in") == len(doc["matches"])
+    assert rel_counts.get("clone_of", 0) >= 2
+    exact = next(m for m in doc["matches"] if m["path"] == "src/exact.ts")
+    match_ev = next(e for e in events if e["relation"] == "matches" and
+                    e["receipt"]["source"]["path"] == "src/exact.ts")
+    sp = match_ev["receipt"]["source"]["span"]
+    assert sp["start_line"] == exact["line"]
+    assert sp["end_line"] >= sp["start_line"]
+    # source snapshot in the receipt matches the query receipt snapshot
+    assert match_ev["receipt"]["source"]["snapshot"] == doc["receipt"]["index"]["snapshot"]
+
+    stats, _ = graph_run(["graph", "stats", "--space", "proj"], cache_dir)
+    assert stats["schema"] == "gprobe.graph.v1" and stats["action"] == "stats"
+    assert stats["events"] == len(events)
+    assert stats["edges"] == len(events)
+    assert stats["nodes"] >= 3 and stats["stale_edges"] == 0
+    assert stats["by_relation"]["matches"] == rel_counts["matches"]
+    assert stats["max_events"] == 1200 and stats["max_bytes"] == 524288
+
+    ents, _ = graph_run(["graph", "entities", "--space", "proj"], cache_dir)
+    assert ents["action"] == "entities"
+    types = {n["type"] for n in ents["nodes"]}
+    assert {"query", "source_region", "source_snapshot"} <= types
+    qnode = next(n for n in ents["nodes"] if n["type"] == "query")
+    rnode = next(n for n in ents["nodes"] if n["type"] == "source_region")
+    filt, _ = graph_run(["graph", "nodes", "--space", "proj", "--type",
+                         "source_region"], cache_dir)
+    assert all(n["type"] == "source_region" for n in filt["nodes"])
+    assert filt["total"] == len(filt["nodes"])
+
+    exp, _ = graph_run(["graph", "expand", "--space", "proj", "--node",
+                        qnode["key"], "--depth", "1"], cache_dir)
+    assert exp["start"] == qnode["key"] and exp["node_total"] >= 2
+    assert exp["edge_total"] >= 2
+
+    pth, _ = graph_run(["graph", "path", "--space", "proj", "--from",
+                        qnode["key"], "--to", rnode["key"]], cache_dir)
+    assert pth["found"] is True and pth["status"] == "evidence_found"
+    assert pth["hops"] >= 1 and len(pth["edges"]) == pth["hops"]
+    assert all("receipt" in e for e in pth["edges"])
+
+    ev_id = match_ev["id"]
+    ex, _ = graph_run(["graph", "explain", "--space", "proj", "--edge", ev_id], cache_dir)
+    assert ex["edge"]["id"] == ev_id
+    assert ex["edge"]["receipt"]["source"]["path"] == "src/exact.ts"
+
+    expjson, _ = graph_run(["graph", "export", "--space", "proj"], cache_dir)
+    assert expjson["action"] == "export" and expjson["format"] == "json"
+    assert expjson["edge_total"] == len(events)
+    jsonl = graph_raw(["graph", "export", "--space", "proj", "--format", "jsonl"], cache_dir)
+    assert len(jsonl.splitlines()) == len(events)
+    mermaid = graph_raw(["graph", "export", "--space", "proj", "--format", "mermaid"], cache_dir)
+    assert mermaid.startswith("graph LR\n") and "-->" in mermaid
+
+    # validation errors use the graph schema
+    bad, rc = graph_run(["graph", "stats", "--space", "../bad"], cache_dir, expect_ok=False)
+    assert rc == 2 and bad["schema"] == "gprobe.graph.v1"
+    assert bad["error"]["code"] == "invalid_space"
+    bad, rc = graph_run(["graph", "bogus", "--space", "proj"], cache_dir, expect_ok=False)
+    assert rc == 2 and bad["error"]["code"] == "usage"
+    err, rc = env.run(["query", env.root, "--query", env.query, "--cache",
+                       env.cache, "--graph", "on"], expect_ok=False)
+    assert rc == 2 and err["error"]["code"] == "usage"
+    err, rc = env.run(["query", env.root, "--query", env.query, "--cache",
+                       env.cache, "--graph-space", "proj"], expect_ok=False)
+    assert rc == 2 and err["error"]["code"] == "usage"
+    err, rc = graph_run(["query", env.root, "--query", env.query, "--cache",
+                         env.cache, "--graph", "on", "--graph-space", "bad/space"],
+                        cache_dir, expect_ok=False)
+    assert rc == 2 and err["error"]["code"] == "usage"
+    return "query ingestion, receipts, stats/nodes/expand/path/explain/export, schema and error gating"
+
+
+def test_phase1_graph_connect_negative_staleness_and_contradictions():
+    env = Env()
+    make_base(env)
+    cache_dir = os.path.join(env.base, "gcache")
+    doc, _ = graph_run(["query", env.root, "--query", env.query, "--cache",
+                        env.cache, "--top", "100", "--graph", "on",
+                        "--graph-space", "proj"], cache_dir)
+    log_path = os.path.join(cache_dir, "graph", "proj", "events.jsonl")
+    events = [json.loads(l) for l in open(log_path, encoding="utf-8").read().splitlines()]
+    qev = next(e for e in events if e["relation"] == "matches")
+    qkey = qev["subject_key"]
+    rkey = qev["object_key"]
+    assert qev["subject_type"] == "query" and qev["object_type"] == "source_region"
+
+    hit, _ = graph_run(["graph", "connect", "--space", "proj", "--from", qkey,
+                        "--to", rkey], cache_dir)
+    assert hit["status"] == "evidence_found" and hit["connected"] is True
+    assert hit["local_first"] is True and hit["engine_calls"] == 0
+    assert len(hit["edges"]) >= 1
+
+    old_n = len(events)
+    miss, _ = graph_run(["graph", "connect", "--space", "proj", "--from", qkey,
+                         "--to", rkey, "--relations", "corresponds_to"], cache_dir)
+    assert miss["status"] == "no_evidence" and miss["connected"] is False
+    assert miss["local_first"] is True and miss["engine_calls"] == 0
+    assert miss["negative_evidence_recorded"] is False
+    assert miss["retrieval"]["engine"] == "zword"
+    assert miss["retrieval"]["status"] == "zword_unavailable"
+    assert miss["retrieval"]["available"] is False
+    assert len(open(log_path, encoding="utf-8").read().splitlines()) == old_n
+
+    err, rc = graph_run(["graph", "connect", "--space", "proj", "--from", qkey,
+                         "--to", rkey, "--relations", "corresponds_to",
+                         "--record-negative"], cache_dir, expect_ok=False)
+    assert rc == 2 and err["schema"] == "gprobe.graph.v1"
+    assert err["error"]["code"] == "analysis_incomplete"
+
+    neg, _ = graph_run(["graph", "connect", "--space", "proj", "--from", qkey,
+                        "--to", rkey, "--relations", "corresponds_to",
+                        "--record-negative", "--complete", "--ttl", "60"], cache_dir)
+    assert neg["status"] == "no_evidence_recorded" and neg["recorded"] is True
+    ne = neg["negative_evidence"]
+    assert ne["kind"] == "no_evidence" and ne["relation"] == "no_evidence"
+    assert ne["subject"]["key"] == qkey and ne["object"]["key"] == rkey
+    assert ne["expires_at"] > ne["observed_at"]
+    assert ne["receipt"]["timestamp"] > 0
+    # replay is deduplicated (no second identical no_evidence event)
+    neg2, _ = graph_run(["graph", "connect", "--space", "proj", "--from", qkey,
+                         "--to", rkey, "--relations", "corresponds_to",
+                         "--record-negative", "--complete", "--ttl", "60"], cache_dir)
+    assert neg2["status"] == "no_evidence" and neg2["recorded"] is False
+
+    con, _ = graph_run(["graph", "contradictions", "--space", "proj"], cache_dir)
+    assert con["count"] >= 1 and con["truncated"] is False
+    item = next(c for c in con["contradictions"] if c["rule"] == "no_evidence_conflict")
+    assert len(item["evidence"]) == 2
+    kinds = {e["kind"] for e in item["evidence"]}
+    assert kinds == {"no_evidence", "relation"}
+    assert all("receipt" in e for e in item["evidence"])
+    ex, _ = graph_run(["graph", "explain", "--space", "proj", "--edge", ne["id"]], cache_dir)
+    assert ex["edge"]["kind"] == "no_evidence"
+
+    # staleness follows source content hashes
+    write(os.path.join(env.root, "src/exact.ts"), "// changed lead\n" + TARGET + NOISE)
+    diff, _ = graph_run(["graph", "diff", "--space", "proj"], cache_dir)
+    assert diff["stale_count"] >= 1
+    assert diff["stale_edges"] and all(e["stale"] is True for e in diff["stale_edges"])
+    assert any(e["receipt"]["source"]["path"] == "src/exact.ts" for e in diff["stale_edges"])
+    stats, _ = graph_run(["graph", "stats", "--space", "proj"], cache_dir)
+    assert stats["stale_edges"] >= 1
+    # re-query after the edit appends fresh evidence alongside stale edges
+    doc2, _ = graph_run(["query", env.root, "--query", env.query, "--cache",
+                         env.cache, "--top", "100", "--graph", "on",
+                         "--graph-space", "proj"], cache_dir)
+    assert doc2["graph"]["events_total"] > doc["graph"]["events_total"]
+    assert any(e["stale"] is False for e in diff["new_edges"])
+
+    # deterministic expiry: age the recorded negative evidence past its TTL
+    now = int(time.time())
+    lines2 = open(log_path, encoding="utf-8").read().splitlines()
+    out2 = []
+    for l in lines2:
+        e = json.loads(l)
+        if e["kind"] == "no_evidence":
+            e["observed_at"] = now - 100
+            e["expires_at"] = now - 50
+            e["receipt"]["timestamp"] = now - 100
+        out2.append(json.dumps(e, separators=(",", ":")))
+    write(log_path, "\n".join(out2) + "\n")
+    stats2, _ = graph_run(["graph", "stats", "--space", "proj"], cache_dir)
+    assert stats2["no_evidence_expired"] >= 1 and stats2["no_evidence_active"] == 0
+    con2, _ = graph_run(["graph", "contradictions", "--space", "proj"], cache_dir)
+    assert all(c["rule"] != "no_evidence_conflict" for c in con2["contradictions"])
+    return "local-first connect, typed zword_unavailable, complete-only negative TTL, staleness, contradictions"
+
+
+def test_phase1_graph_caps_compaction_corruption_lock_and_forget():
+    env = Env()
+    make_base(env)
+    cache_dir = os.path.join(env.base, "gcache")
+    base, _ = graph_run(["query", env.root, "--query", env.query, "--cache",
+                         env.cache, "--top", "20", "--graph", "on",
+                         "--graph-space", "cap"], cache_dir)
+    log_path = os.path.join(cache_dir, "graph", "cap", "events.jsonl")
+    base_lines = open(log_path, encoding="utf-8").read().splitlines()
+    sample = json.loads(base_lines[0])
+    # Simulate a pre-cap log beyond GRAPH_MAX_BYTES; next append compacts it.
+    big = []
+    for i in range(500):
+        e = dict(sample)
+        e["id"] = "e_test_%040d" % i
+        e["obs"] = "obs_test_%040d" % i
+        e["observed_at"] = 1700000000 + i
+        e["receipt"] = dict(sample["receipt"])
+        e["receipt"]["timestamp"] = 1700000000 + i
+        big.append(json.dumps(e, separators=(",", ":")))
+    write(log_path, "\n".join(big) + "\n")
+    assert os.path.getsize(log_path) > 524288
+    doc, _ = graph_run(["query", env.root, "--query", env.query, "--cache",
+                        env.cache, "--top", "20", "--graph", "on",
+                        "--graph-space", "cap"], cache_dir)
+    gs = doc["graph"]
+    assert gs["corrupt_lines"] == 0
+    assert os.path.getsize(log_path) <= 524288
+    assert gs["events_total"] < 500 and gs["events_added"] > 0
+    lines = [json.loads(l) for l in open(log_path, encoding="utf-8").read().splitlines()]
+    assert len(lines) == gs["events_total"]
+    stats, _ = graph_run(["graph", "stats", "--space", "cap"], cache_dir)
+    assert stats["file_bytes"] <= 524288 and stats["events"] <= 1200
+
+    # Corrupt lines are counted and skipped without breaking valid evidence.
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write("not json at all\n")
+        f.write('{"schema":"gprobe.graph.v1"}\n')
+    stats_bad, _ = graph_run(["graph", "stats", "--space", "cap"], cache_dir)
+    assert stats_bad["corrupt_lines"] == 2 and stats_bad["events"] == len(lines)
+
+    # Concurrent queries append complete JSONL lines under the advisory lock.
+    lock_cache = os.path.join(env.base, "gcache")
+    procs = []
+    for k in range(3):
+        qp = os.path.join(env.base, f"q_lock_{k}.ts")
+        write(qp, TARGET + f"\nfunction lockExtra{k}(x) {{ return x + {k}; }}\n")
+        cenv = dict(os.environ)
+        cenv["GPROBE_CACHE_DIR"] = lock_cache
+        procs.append(subprocess.Popen(
+            [GPROBE, "query", env.root, "--query", qp, "--cache", env.cache,
+             "--top", "5", "--graph", "on", "--graph-space", "lock"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=cenv))
+    for pr in procs:
+        out, err = pr.communicate(timeout=90)
+        assert pr.returncode == 0, err
+        assert json.loads(out)["ok"] is True
+    lock_path = os.path.join(cache_dir, "graph", "lock", "events.jsonl")
+    lock_lines = open(lock_path, encoding="utf-8").read().splitlines()
+    assert len(lock_lines) >= 6
+    for l in lock_lines:
+        e = json.loads(l)
+        assert e["schema"] == "gprobe.graph.v1" and "receipt" in e
+    lstats, _ = graph_run(["graph", "stats", "--space", "lock"], cache_dir)
+    assert lstats["corrupt_lines"] == 0 and lstats["events"] == len(lock_lines)
+
+    fgt, _ = graph_run(["graph", "forget", "--space", "cap"], cache_dir)
+    assert fgt["existed"] is True and fgt["removed"] is True
+    assert fgt["events_forgotten"] > 0
+    assert not os.path.exists(log_path)
+    fgt2, _ = graph_run(["graph", "forget", "--space", "cap"], cache_dir)
+    assert fgt2["existed"] is False and fgt2["removed"] is False
+    st0, _ = graph_run(["graph", "stats", "--space", "cap"], cache_dir)
+    assert st0["events"] == 0 and st0["edges"] == 0
+    return "byte-cap compaction, corrupt-line tolerance, locked concurrent append, forget"
+
+
 TESTS = [
     test_empty_dir,
     test_no_match,
@@ -3053,6 +3381,9 @@ TESTS = [
     test_agent_context_span_receipt_and_plugin,
     test_phase4_mcp_stdio_wrapper,
     test_phase4_delta_index_sidecar,
+    test_phase1_graph_query_ingest_receipts_and_actions,
+    test_phase1_graph_connect_negative_staleness_and_contradictions,
+    test_phase1_graph_caps_compaction_corruption_lock_and_forget,
 ]
 
 

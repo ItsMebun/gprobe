@@ -7,9 +7,16 @@
  */
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <unistd.h>
+
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
 
 typedef struct {
     const uint8_t *data;
@@ -81,4 +88,78 @@ int32_t gs_lstat(sl_u8 path, int64_t *size_out, int64_t *mtime_out_ns,
         else *kind_out = 3;
     }
     return 0;
+}
+
+
+/* ------------------------------------------------------------------------- */
+/* Locked append / replace for the headless evidence graph (JSONL log).       */
+/*                                                                           */
+/* gs_graph_append returns 0 on success, 1 when appending would exceed         */
+/* max_bytes (caller may compact and retry), and 2 on an I/O error.  The       */
+/* file is opened O_APPEND with mode 0600 and protected by flock(LOCK_EX) so  */
+/* concurrent gprobe processes never interleave JSON lines.                   */
+/* ------------------------------------------------------------------------- */
+int32_t gs_graph_append(sl_u8 path, sl_u8 line, int64_t max_bytes) {
+    if (!path.data || path.len <= 0 || path.len > 4095) return 2;
+    if (!line.data || line.len <= 0 || line.len > 1024 * 1024) return 2;
+    if (max_bytes <= 0) max_bytes = 524288;
+    char buf[4096];
+    if (!copy_path(path, buf, sizeof buf)) return 2;
+    int fd = open(buf, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd < 0) return 2;
+    if (flock(fd, LOCK_EX) != 0) { close(fd); return 2; }
+    struct stat st;
+    if (fstat(fd, &st) != 0) { flock(fd, LOCK_UN); close(fd); return 2; }
+    if ((int64_t)st.st_size + line.len > max_bytes) {
+        flock(fd, LOCK_UN);
+        close(fd);
+        return 1;
+    }
+    size_t off = 0;
+    const char *p = (const char *)line.data;
+    size_t left = (size_t)line.len;
+    int32_t rc = 0;
+    while (left > 0) {
+        ssize_t w = write(fd, p + off, left);
+        if (w > 0) { off += (size_t)w; left -= (size_t)w; continue; }
+        if (w < 0 && errno == EINTR) continue;
+        rc = 2;
+        break;
+    }
+    flock(fd, LOCK_UN);
+    close(fd);
+    return rc;
+}
+
+/* Replace the graph log atomically from the caller's point of view: lock the
+ * existing inode, truncate, and rewrite under the same advisory lock so a
+ * concurrent appender either saw the old bytes or waits for the compacted log.
+ * Returns 0 on success, 2 on an I/O error. */
+int32_t gs_graph_write(sl_u8 path, sl_u8 data) {
+    if (!path.data || path.len <= 0 || path.len > 4095) return 2;
+    if (!data.data && data.len > 0) return 2;
+    if (data.len > 1024 * 1024) return 2;
+    char buf[4096];
+    if (!copy_path(path, buf, sizeof buf)) return 2;
+    int fd = open(buf, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return 2;
+    if (flock(fd, LOCK_EX) != 0) { close(fd); return 2; }
+    int32_t rc = 0;
+    if (ftruncate(fd, 0) != 0) {
+        rc = 2;
+    } else {
+        size_t off = 0;
+        const char *p = (const char *)data.data;
+        size_t left = (size_t)data.len;
+        while (left > 0) {
+            ssize_t w = write(fd, p + off, left);
+            if (w > 0) { off += (size_t)w; left -= (size_t)w; continue; }
+            if (w < 0 && errno == EINTR) continue;
+            rc = 2;
+            break;
+        }
+    }
+    flock(fd, LOCK_UN);
+    close(fd);
+    return rc;
 }

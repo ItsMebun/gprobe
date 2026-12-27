@@ -581,12 +581,21 @@ gprobe query <root> --query <file> [--cache <file>] [--top N]
                     [--explain] [--diff] [--per-file N]
                     [--cross-language] [--context 0..20] [--receipt]
                     [--ansi] [--format json|ansi]
+                    [--graph on|off --graph-space <name>]
                     [--refresh] [--full] [--incremental] [--trust]
 gprobe patch <root> (--diff <file> | --before <file> --after <file>)
                     [--cache <file>] [--top N]
                     [--min-shape 0.65] [--min-score 0.15]
                     [--receipt]
+                    [--graph on|off --graph-space <name>]
                     [--refresh] [--full] [--incremental] [--trust]
+gprobe graph <stats|entities|nodes|expand|path|connect|explain|contradictions|diff|export|forget>
+                    [--space <name>] [--node <key-or-label>]
+                    [--from <key-or-label>] [--to <key-or-label>]
+                    [--edge <id>] [--type <node-type>] [--relations a,b]
+                    [--depth N] [--max-hops N] [--since <epoch>] [--limit N]
+                    [--format json|jsonl|mermaid]
+                    [--record-negative --complete --ttl <seconds>]
 gprobe version
 ```
 
@@ -616,6 +625,8 @@ There is no `--help` flag; `gprobe` with no arguments or `gprobe help` returns a
 | `--full` | off | Force a full index rebuild instead of reusing unchanged files. Same effect as `--refresh`; takes precedence if combined with `--incremental`. |
 | `--incremental` | off | Force a per-file metadata diff (path, size, mtime_ns, ctime_ns, language) and reuse unchanged files' tokens/fingerprints even when directory mtimes match. On `gprobe index` this is already the default behavior with a compatible cache; on `query` it detects in-place edits, including same-size + same-mtime writes whose ctime changed. Conflicts with `--trust`. |
 | `--trust` | off | Query only: skip directory-manifest validation and query the cached snapshot immediately (fastest, possibly stale). Still validates cache structure/root (including posting-chain acyclicity and metadata bounds) and rebuilds if missing/corrupt/incompatible. Conflicts with `--incremental`. |
+| `--graph on\|off` | `off` | Query and patch only: opt in to appending proof-carrying source evidence to the headless evidence graph (`gprobe.graph.v1`). When `on`, the result gains an additive top-level `graph` summary; the default `gprobe.result.v1` keys and behavior are unchanged when `off`. Requires `--graph-space` and JSON output; rejected for `index`. |
+| `--graph-space <name>` | none | Graph space name when `--graph on`: 1–32 characters from letters, digits, `.`, `_`, `-`. Stored at `$GPROBE_CACHE_DIR/graph/<space>/events.jsonl` (fallback `$HOME/.cache/gprobe/graph/<space>/events.jsonl`). Providing it without `--graph on` returns `usage`. |
 
 Notes on flag scope/precedence:
 
@@ -625,6 +636,24 @@ Notes on flag scope/precedence:
 - Explain/drift, cross-language, and context options (`--explain`, bare query `--diff`, `--per-file`, `--format`, `--ansi`, `--cross-language`, `--context`) are valid only for structural `query` mode; using them with `index`, `patch`, `semantic`, or `pattern` returns `usage` even if `--per-file 1` restates the default. `--context`/`--receipt` with ANSI output returns `usage`; `--receipt` is valid for queries and `patch`, rejected with `index`.
 - Value-taking options (`--query`, `--cache`, `--top`, `--min-shape`, `--min-score`, `--mode`, patch `--diff`, `--before`, `--after`, `--format`, `--per-file`, `--context`) reject a missing value with a structured `usage` error (exit 2); unknown options also return `usage`. `--context` must be an integer in `0..20`. `--delta` is a boolean index flag; combining it with `--full`/`--refresh` or using it with `query`/`patch` returns `usage`. In structural query mode, bare `--diff` is a boolean flag and a following non-option value (e.g. `--diff query.js`) returns `usage`.
 - `--cache` is not exposed by the OpenCode plugin; plugin calls use the binary's default cache path (including `$GPROBE_CACHE_DIR` if set in the plugin's environment).
+
+### Headless evidence graph (`gprobe.graph.v1`)
+
+`gprobe` can keep an optional, append-only evidence log that links source queries to the exact source regions they matched. It is off by default and does not use a daemon, server, SQLite, or Python:
+
+```sh
+GPROBE_CACHE_DIR=.cache gprobe query src --query fix.ts --graph on --graph-space myproj
+GPROBE_CACHE_DIR=.cache gprobe graph stats --space myproj
+GPROBE_CACHE_DIR=.cache gprobe graph entities --space myproj --type source_region
+GPROBE_CACHE_DIR=.cache gprobe graph connect --space myproj --from query:<key> --to region:<key>
+```
+
+- Graph log: append-only JSONL at `$GPROBE_CACHE_DIR/graph/<space>/events.jsonl` (or `$HOME/.cache/gprobe/...`, fallback `/tmp/gprobe-cache/...`). Appends use a locked `O_APPEND` C helper with mode `0600`; sizes are capped (`524288` bytes, `1200` events) and compacted in place by keeping the newest evidence under both limits. Per-call ingestion is capped (`200` events).
+- No edge without a receipt. `relation` events have a nested `receipt` with `tool`, `tool_version`, `engine`, `engine_version`, `status`, `confidence`, `evidence_class`, source `root`/`path`/`snapshot`/`root_hash`/`file_hash`/`span`/`quote_hash`, binary fields, `scores`, and `timestamp`; source bytes/symbols are `observed`, while query matches and clones are `candidate`/heuristic, never proven equivalence. The event log stores hashes and bounded IDs, not source copies.
+- Query/patch ingestion adds `contained_in` (source region → source snapshot), `matches` for each returned match, and `clone_of` for exact/renamed structural matches. `corresponds_to` between source and binary is reserved for the optional binary lens and is always labelled `candidate`.
+- Actions: `stats`, `entities`/`nodes` (filters: `--type`, `--relations`, `--since`, `--limit`), `expand` (`--node`, `--depth 0..5`), `path` (`--from`, `--to`, `--max-hops 1..8`), `connect` (local-first; zero engine calls on a graph hit; missing evidence reports typed `retrieval.status: "zword_unavailable"` when the optional binary lens is not configured), `explain` (`--edge <id>`), `contradictions`, `diff` (`--since`), `export` (`json`, `jsonl`, `mermaid`), and `forget` (deletes the space log). Results use `schema: "gprobe.graph.v1"`; errors use the same schema.
+- Staleness is recomputed from source content hashes: if a referenced source file changed or disappeared, dependent edges report `stale: true` in graph views and `graph diff` (`stale_edges`), and new queries append fresh evidence alongside the stale edges. `no_evidence` events expire after their TTL and are never written unless an explicit complete analysis records them (`graph connect --record-negative --complete`). Contradictions surface explicit `contradicts` edges, live `no_evidence` vs positive relations, and conflicting functional `same_as` claims, always with the underlying receipts.
+- The graph command uses the **same trust boundary as the index cache**: it is local cache data, not a cryptographic proof system or a remote service. `forget` removes one space log only.
 
 ### Fresh captured examples
 
@@ -1215,6 +1244,7 @@ Bloom false positives only cost an extra live read; false negatives cannot occur
 - **MCP wrapper scope** — the stdio wrapper is a thin local adapter with one tool (`gprobe_search`), stdio newline-delimited JSON-RPC only (no HTTP/SSE, resources, prompts, or server-initiated requests), and a 600-second subprocess timeout per call. It trusts the local `GPROBE_BIN` path and inherits the CLI's cache/security model; it has no authentication or sandboxing of its own. Live MCP client interoperability beyond the in-repo stdio test is not claimed.
 - **Benchmark provenance** — the 30,000-file fixture numbers in this repo were captured on the earlier `GPIDX001` build and were not re-run; treat them as historical baselines, not current measurements. The v1.4 real-repository comparison and v1.8 scaling benchmark are current for the listed commits/environment but are not general performance guarantees. `bench/scaling_gates.json` contains sandbox-specific regression ceilings, not portable speed targets.
 - **Advisory bloom sidecar** — the sidecar is optional and advisory; missing/unreadable/corrupt/stale sidecars fall back to live scans. Its FNV-1a checksum detects accidental corruption only, not tampering. A maliciously crafted valid sidecar could cause false-negative skips (it is local cache data under the same trust model as the index); rebuild with `--full`/`--refresh` for a clean cache. Sidecar generation adds index-build work and disk space (~5.4 MB for the 4,950-file Django tree vs 6.45 MB index). `stats.scanned` means files actually re-read/tokenized after preflight, not all indexed files.
+- **Headless evidence graph is advisory evidence, not proof** — `gprobe.graph.v1` records deterministic observations and candidate heuristic links; it does not prove source/binary equivalence and performs no binary analysis by itself. JSONL logs are capped and compacted by rewriting under the append lock (concurrent readers/compaction are not a transaction); corrupt or truncated lines are skipped and counted in `corrupt_lines`. Staleness uses FNV-1a file/quote hashes, which detect accidental changes but are not cryptographic authentication. Negative `no_evidence` records are only written by explicit complete-analysis calls, expire by TTL, and never treat partial/unsupported/failed/busy engine states as negative evidence. The graph core works without `zword`; binary-lens actions remain typed `zword_unavailable` until an optional compatible engine is configured.
 
 ---
 

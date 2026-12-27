@@ -32,6 +32,15 @@ extern fn gs_dir_next(handle: u64, out: u8[:], dtype: i32&) -> i32;
 extern fn gs_dir_close(handle: u64);
 extern fn gs_lstat(path: const u8[:], size_out: i64&, mtime_out: i64&,
                    ctime_out: i64&, kind_out: i32&, err_out: i32&) -> i32;
+extern fn gs_graph_append(path: const u8[:], line: const u8[:], max_bytes: i64) -> i32;
+extern fn gs_graph_write(path: const u8[:], data: const u8[:]) -> i32;
+
+let GPROBE_VERSION = "1.9";
+let GRAPH_SCHEMA = "gprobe.graph.v1";
+let GRAPH_MAX_BYTES = 524288;
+let GRAPH_MAX_EVENTS = 1200;
+let GRAPH_MAX_QUERY_EVENTS = 200;
+let GRAPH_DEFAULT_NEG_TTL = 86400;
 
 let KGRAM = 5;
 let WINNOW = 10;
@@ -3872,16 +3881,15 @@ fn push_q_match(qout: QOut&, fid: i64, rel: const u8[:],
         if agree == run { kind = 0; } else { kind = 1; }
     }
     let line = line_of(ctext, croff[cstart] as i64);
-    var span_start: i64 = 0;
+    var span_start: i64 = line;
     var span_end: i64 = 0;
     var ctx_off: i64 = 0;
     var ctx_len: i64 = 0;
+    let last = cstart + run - 1;
+    let end_off = (croff[last] as i64) + (crlen[last] as i64);
+    span_end = line_of(ctext, end_off);
+    if span_end < span_start { span_end = span_start; }
     if context_set {
-        span_start = line;
-        let last = cstart + run - 1;
-        let end_off = (croff[last] as i64) + (crlen[last] as i64);
-        span_end = line_of(ctext, end_off);
-        if span_end < span_start { span_end = span_start; }
         let co, cl = collect_match_context(qout, ctext, span_start, span_end,
                                            context_lines);
         ctx_off = co;
@@ -4612,6 +4620,7 @@ root struct PatPlan {
 struct PatMatch {
     fid: i32,
     line: i32,
+    span_end: i32,
     run: i32,
     ptokens: i32,
     poff: i64,
@@ -5105,6 +5114,8 @@ fn run_pattern(ld: Loaded&, root: const u8[:],
         let span = out_end - out_start;
         if span <= 0 { continue; }
         let line = line_of(text, croff[out_start] as i64);
+        let p_end_off = (croff[out_end - 1] as i64) + (crlen[out_end - 1] as i64);
+        let span_end = line_of(text, p_end_off);
         let poff = pat.m_rel.len;
         if rl > 0 {
             pat.m_rel.append(ld.relbuf[ro..ro + rl]);
@@ -5122,7 +5133,8 @@ fn run_pattern(ld: Loaded&, root: const u8[:],
         }
         let score = (plan.nonwild as f64) / (span as f64);
         pat.matches.push(PatMatch {
-            fid: fid as i32, line: line as i32, run: span as i32,
+            fid: fid as i32, line: line as i32, span_end: span_end as i32,
+            run: span as i32,
             ptokens: plan.nonwild as i32, poff: poff, plen: plen,
             cap_base: cap_base, score: score,
         });
@@ -5144,6 +5156,7 @@ fn run_pattern(ld: Loaded&, root: const u8[:],
 struct PatchMatch {
     fid: i32,
     line: i32,
+    span_end: i32,
     run: i32,
     qlen: i32,
     poff: i64,
@@ -5584,11 +5597,15 @@ fn run_patch(ld: Loaded&, root: const u8[:],
         let score = 0.70 * coverage + 0.30 * raw_ratio;
         if score < min_score { continue; }
         let line = line_of(text, croff[cstart] as i64);
+        let p_end_off = (croff[cstart + run - 1] as i64) +
+                        (crlen[cstart + run - 1] as i64);
+        let span_end = line_of(text, p_end_off);
         let poff = out.m_rel.len;
         out.m_rel.append(rel);
         let plen = out.m_rel.len - poff;
         out.matches.push(PatchMatch {
-            fid: fid as i32, line: line as i32, run: run as i32,
+            fid: fid as i32, line: line as i32, span_end: span_end as i32,
+            run: run as i32,
             qlen: bn as i32, poff: poff, plen: plen, score: score,
             shape: coverage, raw: raw_ratio,
         });
@@ -5597,6 +5614,2017 @@ fn run_patch(ld: Loaded&, root: const u8[:],
     skipped_out = skipped;
     excluded_out = excluded;
     anchors_out = anchor_hashes.len;
+}
+
+// ---------------------------------------------------------------------------
+// HGC: headless proof-carrying cross-domain evidence graph (gprobe.graph.v1)
+// ---------------------------------------------------------------------------
+// Nodes: source_snapshot | source_region | binary | binary_function |
+//        artifact | query | space
+// Edges: matches | clone_of | corresponds_to | called_by | calls |
+//        references_string | contained_in | changed_in | same_as | supports |
+//        contradicts | stale | no_evidence
+// Every edge carries a bounded receipt; storage is an append-only JSONL event
+// log with locked append, byte/event/field caps and compaction.
+
+fn gs_set_str(dst: u8[>..]&, src: const u8[:]) {
+    dst.clear();
+    for b in src { dst.push(b); }
+}
+
+fn graph_slice_eq(a: const u8[:], b: const u8[:]) -> bool {
+    if a.len != b.len { return false; }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false; }
+    }
+    return true;
+}
+
+fn graph_json_str(out: u8[>..]&, s: const u8[:]) {
+    out.push('"');
+    let hexd = "0123456789abcdef";
+    for b in s {
+        if b == '"' { out.push('\\'); out.push('"'); }
+        else if b == '\\' { out.push('\\'); out.push('\\'); }
+        else if b == '\n' { out.push('\\'); out.push('n'); }
+        else if b == '\r' { out.push('\\'); out.push('r'); }
+        else if b == '\t' { out.push('\\'); out.push('t'); }
+        else if b < 0x20 {
+            out.push('\\'); out.push('u'); out.push('0'); out.push('0');
+            out.push(hexd[((b >> 4) & 15) as i64] as u8);
+            out.push(hexd[(b & 15) as i64] as u8);
+        } else {
+            out.push(b);
+        }
+    }
+    out.push('"');
+}
+
+fn graph_space_valid(s: const u8[:]) -> bool {
+    if s.len == 0 || s.len > 32 { return false; }
+    if graph_slice_eq(s, ".") || graph_slice_eq(s, "..") { return false; }
+    for b in s {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+                 (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.';
+        if !ok { return false; }
+    }
+    return true;
+}
+
+fn graph_node_type_valid(s: const u8[:]) -> bool {
+    return graph_slice_eq(s, "source_snapshot") ||
+           graph_slice_eq(s, "source_region") ||
+           graph_slice_eq(s, "binary") ||
+           graph_slice_eq(s, "binary_function") ||
+           graph_slice_eq(s, "artifact") ||
+           graph_slice_eq(s, "query") ||
+           graph_slice_eq(s, "space");
+}
+
+fn graph_relation_valid(s: const u8[:]) -> bool {
+    return graph_slice_eq(s, "matches") ||
+           graph_slice_eq(s, "clone_of") ||
+           graph_slice_eq(s, "corresponds_to") ||
+           graph_slice_eq(s, "called_by") ||
+           graph_slice_eq(s, "calls") ||
+           graph_slice_eq(s, "references_string") ||
+           graph_slice_eq(s, "contained_in") ||
+           graph_slice_eq(s, "changed_in") ||
+           graph_slice_eq(s, "same_as") ||
+           graph_slice_eq(s, "supports") ||
+           graph_slice_eq(s, "contradicts") ||
+           graph_slice_eq(s, "stale") ||
+           graph_slice_eq(s, "no_evidence");
+}
+
+fn graph_positive_relation(s: const u8[:]) -> bool {
+    return graph_slice_eq(s, "matches") || graph_slice_eq(s, "clone_of") ||
+           graph_slice_eq(s, "corresponds_to") || graph_slice_eq(s, "called_by") ||
+           graph_slice_eq(s, "calls") || graph_slice_eq(s, "references_string") ||
+           graph_slice_eq(s, "same_as") || graph_slice_eq(s, "supports");
+}
+
+root struct SrcInfo {
+    ok: bool = false,
+    file_hash: u8[>..] = [],
+    quote_hash: u8[>..] = [],
+    span_start: i64 = 0,
+    span_end: i64 = 0,
+}
+
+root struct GInput {
+    kind: i32 = 0,
+    rel: u8[>..] = [],
+    subj: u8[>..] = [],
+    skey: u8[>..] = [],
+    stype: u8[>..] = [],
+    obj: u8[>..] = [],
+    okey: u8[>..] = [],
+    otype: u8[>..] = [],
+    tool: u8[>..] = [],
+    tool_version: u8[>..] = [],
+    engine: u8[>..] = [],
+    engine_version: u8[>..] = [],
+    status: u8[>..] = [],
+    confidence: u8[>..] = [],
+    evidence_class: u8[>..] = [],
+    source_root: u8[>..] = [],
+    source_path: u8[>..] = [],
+    snapshot: u8[>..] = [],
+    root_hash: u8[>..] = [],
+    file_hash: u8[>..] = [],
+    quote_hash: u8[>..] = [],
+    span_start: i64 = 0,
+    span_end: i64 = 0,
+    binary_id: u8[>..] = [],
+    binary_path: u8[>..] = [],
+    artifact_id: u8[>..] = [],
+    function: u8[>..] = [],
+    address: u8[>..] = [],
+    pseudocode_line: i64 = 0,
+    instruction_address: u8[>..] = [],
+    instruction_bytes: u8[>..] = [],
+    score: f64 = 0.0,
+    shape: f64 = 0.0,
+    exact: f64 = 0.0,
+    expires_at: i64 = 0,
+}
+
+struct GEvent {
+    kind: i32,
+    observed_at: i64,
+    expires_at: i64,
+    span_start: i64,
+    span_end: i64,
+    pseudocode_line: i64,
+    receipt_ts: i64,
+    score: f64,
+    shape: f64,
+    exact: f64,
+    id_o: i32, id_l: i32,
+    obs_o: i32, obs_l: i32,
+    rel_o: i32, rel_l: i32,
+    subj_o: i32, subj_l: i32,
+    skey_o: i32, skey_l: i32,
+    stype_o: i32, stype_l: i32,
+    obj_o: i32, obj_l: i32,
+    okey_o: i32, okey_l: i32,
+    otype_o: i32, otype_l: i32,
+    tool_o: i32, tool_l: i32,
+    toolv_o: i32, toolv_l: i32,
+    engine_o: i32, engine_l: i32,
+    enginev_o: i32, enginev_l: i32,
+    status_o: i32, status_l: i32,
+    conf_o: i32, conf_l: i32,
+    evc_o: i32, evc_l: i32,
+    sroot_o: i32, sroot_l: i32,
+    spath_o: i32, spath_l: i32,
+    snap_o: i32, snap_l: i32,
+    rooth_o: i32, rooth_l: i32,
+    fhash_o: i32, fhash_l: i32,
+    qhash_o: i32, qhash_l: i32,
+    bid_o: i32, bid_l: i32,
+    bpath_o: i32, bpath_l: i32,
+    art_o: i32, art_l: i32,
+    func_o: i32, func_l: i32,
+    addr_o: i32, addr_l: i32,
+    iaddr_o: i32, iaddr_l: i32,
+    ibytes_o: i32, ibytes_l: i32,
+}
+
+root struct Graph {
+    blob: u8[>..] = [],
+    events: GEvent[>..] = [],
+    path: u8[>..] = [],
+    space: u8[>..] = [],
+    added: i64 = 0,
+    corrupt: i64 = 0,
+}
+
+fn graph_cache_base() -> u8[>..] {
+    var out: u8[>..] = [];
+    var dir: u8[>..] = [];
+    if env("GPROBE_CACHE_DIR", dir) && dir.len > 0 {
+        gs_set_str(out, dir);
+        return out;
+    }
+    var home: u8[>..] = [];
+    if env("HOME", home) && home.len > 0 {
+        for b in home { out.push(b); }
+        out.append("/.cache/gprobe");
+        return out;
+    }
+    out.append("/tmp/gprobe-cache");
+    return out;
+}
+
+fn graph_space_path(space: const u8[:]) -> u8[>..] {
+    var out = graph_cache_base();
+    out.append("/graph/");
+    for b in space { out.push(b); }
+    return out;
+}
+
+fn graph_file_path(space: const u8[:]) -> u8[>..] {
+    var out = graph_space_path(space);
+    out.append("/events.jsonl");
+    return out;
+}
+
+fn graph_ensure_dirs(space: const u8[:]) {
+    let base = graph_cache_base();
+    if !is_dir(base) { make_dir(base); }
+    var root: u8[>..] = [];
+    for b in base { root.push(b); }
+    root.append("/graph");
+    if !is_dir(root) { make_dir(root); }
+    let sp = graph_space_path(space);
+    if !is_dir(sp) { make_dir(sp); }
+}
+
+fn graph_append_hex16(out: u8[>..]&, v: u64) {
+    append_hex64(out, mix64(v));
+}
+
+fn graph_blobs_eq(g: Graph&, a: const u8[:], b: const u8[:]) -> bool {
+    if a.len != b.len { return false; }
+    for k in 0..a.len {
+        if a[k] != b[k] { return false; }
+    }
+    return true;
+}
+
+fn gblob_put(g: Graph&, s: const u8[:], cap: i64) -> i32, i32 {
+    var n = s.len;
+    if n > cap {
+        n = cap;
+        while n > 0 && (s[n - 1] & 0xC0) == 0x80 { n--; }
+    }
+    let o = g.blob.len as i32;
+    for k in 0..n { g.blob.push(s[k]); }
+    return o, n as i32;
+}
+
+fn gblob_get(g: Graph&, o: i32, l: i32) -> const u8[:] {
+    let a = o as i64;
+    let b = a + (l as i64);
+    return g.blob[a..b];
+}
+
+fn gtake(g: Graph&, root: json::Node?, key: const u8[:], cap: i64) -> i32, i32 {
+    let s, ok = json::as_string(json::member(root, key));
+    if !ok || s.len == 0 { return 0, 0; }
+    return gblob_put(g, s, cap);
+}
+
+fn graph_key_eq_ev(g: Graph&, ao: i32, al: i32, bo: i32, bl: i32) -> bool {
+    return graph_blobs_eq(g, gblob_get(g, ao, al), gblob_get(g, bo, bl));
+}
+
+fn graph_receipt_json(g: Graph&, ev: GEvent, out: u8[>..]&) {
+    out.append("{\"tool\":");
+    graph_json_str(out, gblob_get(g, ev.tool_o, ev.tool_l));
+    out.append(",\"tool_version\":");
+    graph_json_str(out, gblob_get(g, ev.toolv_o, ev.toolv_l));
+    out.append(",\"engine\":");
+    graph_json_str(out, gblob_get(g, ev.engine_o, ev.engine_l));
+    out.append(",\"engine_version\":");
+    graph_json_str(out, gblob_get(g, ev.enginev_o, ev.enginev_l));
+    out.append(",\"status\":");
+    graph_json_str(out, gblob_get(g, ev.status_o, ev.status_l));
+    out.append(",\"confidence\":");
+    graph_json_str(out, gblob_get(g, ev.conf_o, ev.conf_l));
+    out.append(",\"evidence_class\":");
+    graph_json_str(out, gblob_get(g, ev.evc_o, ev.evc_l));
+    out.append(",\"source\":{\"root\":");
+    graph_json_str(out, gblob_get(g, ev.sroot_o, ev.sroot_l));
+    out.append(",\"path\":");
+    graph_json_str(out, gblob_get(g, ev.spath_o, ev.spath_l));
+    out.append(",\"snapshot\":");
+    graph_json_str(out, gblob_get(g, ev.snap_o, ev.snap_l));
+    out.append(",\"root_hash\":");
+    graph_json_str(out, gblob_get(g, ev.rooth_o, ev.rooth_l));
+    out.append(",\"file_hash\":");
+    graph_json_str(out, gblob_get(g, ev.fhash_o, ev.fhash_l));
+    out.append(",\"span\":{\"start_line\":");
+    format_int(out, ev.span_start);
+    out.append(",\"end_line\":");
+    format_int(out, ev.span_end);
+    out.append("},\"quote_hash\":");
+    graph_json_str(out, gblob_get(g, ev.qhash_o, ev.qhash_l));
+    out.append("},\"binary\":{\"binary_id\":");
+    graph_json_str(out, gblob_get(g, ev.bid_o, ev.bid_l));
+    out.append(",\"path\":");
+    graph_json_str(out, gblob_get(g, ev.bpath_o, ev.bpath_l));
+    out.append(",\"artifact_id\":");
+    graph_json_str(out, gblob_get(g, ev.art_o, ev.art_l));
+    out.append(",\"function\":");
+    graph_json_str(out, gblob_get(g, ev.func_o, ev.func_l));
+    out.append(",\"address\":");
+    graph_json_str(out, gblob_get(g, ev.addr_o, ev.addr_l));
+    out.append(",\"pseudocode_line\":");
+    format_int(out, ev.pseudocode_line);
+    out.append(",\"instruction_address\":");
+    graph_json_str(out, gblob_get(g, ev.iaddr_o, ev.iaddr_l));
+    out.append(",\"instruction_bytes\":");
+    graph_json_str(out, gblob_get(g, ev.ibytes_o, ev.ibytes_l));
+    out.append("},\"scores\":{\"score\":");
+    append_fixed4(out, ev.score);
+    out.append(",\"shape\":");
+    append_fixed4(out, ev.shape);
+    out.append(",\"exact\":");
+    append_fixed4(out, ev.exact);
+    out.append("},\"timestamp\":");
+    format_int(out, ev.receipt_ts);
+    out.push('}');
+}
+
+fn graph_ev_json(g: Graph&, ev: GEvent, out: u8[>..]&) {
+    out.append("{\"schema\":");
+    graph_json_str(out, GRAPH_SCHEMA);
+    out.append(",\"id\":");
+    graph_json_str(out, gblob_get(g, ev.id_o, ev.id_l));
+    out.append(",\"obs\":");
+    graph_json_str(out, gblob_get(g, ev.obs_o, ev.obs_l));
+    out.append(",\"kind\":");
+    graph_json_str(out, if ev.kind == 1 { "no_evidence" } else { "relation" });
+    out.append(",\"relation\":");
+    graph_json_str(out, gblob_get(g, ev.rel_o, ev.rel_l));
+    out.append(",\"subject\":");
+    graph_json_str(out, gblob_get(g, ev.subj_o, ev.subj_l));
+    out.append(",\"subject_key\":");
+    graph_json_str(out, gblob_get(g, ev.skey_o, ev.skey_l));
+    out.append(",\"subject_type\":");
+    graph_json_str(out, gblob_get(g, ev.stype_o, ev.stype_l));
+    out.append(",\"object\":");
+    graph_json_str(out, gblob_get(g, ev.obj_o, ev.obj_l));
+    out.append(",\"object_key\":");
+    graph_json_str(out, gblob_get(g, ev.okey_o, ev.okey_l));
+    out.append(",\"object_type\":");
+    graph_json_str(out, gblob_get(g, ev.otype_o, ev.otype_l));
+    out.append(",\"receipt\":");
+    graph_receipt_json(g, ev, out);
+    out.append(",\"observed_at\":");
+    format_int(out, ev.observed_at);
+    out.append(",\"expires_at\":");
+    format_int(out, ev.expires_at);
+    out.push('}');
+}
+
+fn graph_parse_line(g: Graph&, lv: const u8[:]) -> bool {
+    var doc: json::Node[>..] = [];
+    var dec: u8[>..] = [];
+    let root, perr = json::parse(lv, doc, dec);
+    if !root { return false; }
+    let schema, sok = json::as_string(json::member(root, "schema"));
+    if !sok || !graph_slice_eq(schema, GRAPH_SCHEMA) { return false; }
+    let ks, kok = json::as_string(json::member(root, "kind"));
+    if !kok { return false; }
+    var kind: i32 = 0;
+    if graph_slice_eq(ks, "no_evidence") { kind = 1; }
+    else if graph_slice_eq(ks, "relation") { kind = 0; }
+    else { return false; }
+    let rel, rok = json::as_string(json::member(root, "relation"));
+    if !rok || !graph_relation_valid(rel) { return false; }
+    if kind == 1 && !graph_slice_eq(rel, "no_evidence") { return false; }
+    if kind == 0 && graph_slice_eq(rel, "no_evidence") { return false; }
+    let id, iok = json::as_string(json::member(root, "id"));
+    let obs, ook = json::as_string(json::member(root, "obs"));
+    let subj, sjok = json::as_string(json::member(root, "subject"));
+    let skey, skok = json::as_string(json::member(root, "subject_key"));
+    let stype, stok = json::as_string(json::member(root, "subject_type"));
+    let obj, ojok = json::as_string(json::member(root, "object"));
+    let okey, okok = json::as_string(json::member(root, "object_key"));
+    let otype, otok = json::as_string(json::member(root, "object_type"));
+    if !iok || id.len == 0 || !ook || obs.len == 0 || !sjok || !skok || skey.len == 0 ||
+       !stok || !graph_node_type_valid(stype) || !ojok || !okok || okey.len == 0 ||
+       !otok || !graph_node_type_valid(otype) {
+        return false;
+    }
+    let rc = json::member(root, "receipt");
+    if !rc { return false; }
+    let tool, tok = json::as_string(json::member(rc, "tool"));
+    let toolv, tvok = json::as_string(json::member(rc, "tool_version"));
+    let eng, eok = json::as_string(json::member(rc, "engine"));
+    let engv, evok = json::as_string(json::member(rc, "engine_version"));
+    let st, stsok = json::as_string(json::member(rc, "status"));
+    let cf, cfok = json::as_string(json::member(rc, "confidence"));
+    let evc, evcok = json::as_string(json::member(rc, "evidence_class"));
+    let ts, tsok = json::as_i64(json::member(rc, "timestamp"));
+    if !tok || tool.len == 0 || !tvok || toolv.len == 0 || !eok || eng.len == 0 ||
+       !evok || engv.len == 0 || !stsok || st.len == 0 || !cfok || cf.len == 0 ||
+       !evcok || evc.len == 0 || !tsok || ts <= 0 {
+        return false;
+    }
+    let src = json::member(rc, "source");
+    let bin = json::member(rc, "binary");
+    let spn = json::member(src, "span");
+    let sc = json::member(rc, "scores");
+    let observed_at, _oa = json::as_i64(json::member(root, "observed_at"));
+    let expires_at, _ea = json::as_i64(json::member(root, "expires_at"));
+    let span_s, _ss = json::as_i64(json::member(spn, "start_line"));
+    let span_e, _se = json::as_i64(json::member(spn, "end_line"));
+    let pl, _pl = json::as_i64(json::member(bin, "pseudocode_line"));
+    let score, _s1 = json::as_f64(json::member(sc, "score"));
+    let shape, _s2 = json::as_f64(json::member(sc, "shape"));
+    let exact, _s3 = json::as_f64(json::member(sc, "exact"));
+
+    let id_o, id_l = gblob_put(g, id, 48);
+    let obs_o, obs_l = gblob_put(g, obs, 64);
+    let rel_o, rel_l = gblob_put(g, rel, 32);
+    let subj_o, subj_l = gblob_put(g, subj, 160);
+    let skey_o, skey_l = gblob_put(g, skey, 160);
+    let stype_o, stype_l = gblob_put(g, stype, 24);
+    let obj_o, obj_l = gblob_put(g, obj, 160);
+    let okey_o, okey_l = gblob_put(g, okey, 160);
+    let otype_o, otype_l = gblob_put(g, otype, 24);
+    let tool_o, tool_l = gblob_put(g, tool, 32);
+    let toolv_o, toolv_l = gblob_put(g, toolv, 24);
+    let eng_o, eng_l = gblob_put(g, eng, 32);
+    let engv_o, engv_l = gblob_put(g, engv, 32);
+    let st_o, st_l = gblob_put(g, st, 32);
+    let cf_o, cf_l = gblob_put(g, cf, 32);
+    let evc_o, evc_l = gblob_put(g, evc, 24);
+    let sroot_o, sroot_l = gtake(g, src, "root", 420);
+    let spath_o, spath_l = gtake(g, src, "path", 260);
+    let snap_o, snap_l = gtake(g, src, "snapshot", 80);
+    let rooth_o, rooth_l = gtake(g, src, "root_hash", 80);
+    let fhash_o, fhash_l = gtake(g, src, "file_hash", 80);
+    let qhash_o, qhash_l = gtake(g, src, "quote_hash", 80);
+    let bid_o, bid_l = gtake(g, bin, "binary_id", 80);
+    let bpath_o, bpath_l = gtake(g, bin, "path", 420);
+    let art_o, art_l = gtake(g, bin, "artifact_id", 80);
+    let func_o, func_l = gtake(g, bin, "function", 160);
+    let addr_o, addr_l = gtake(g, bin, "address", 32);
+    let iaddr_o, iaddr_l = gtake(g, bin, "instruction_address", 32);
+    let ibytes_o, ibytes_l = gtake(g, bin, "instruction_bytes", 80);
+    g.events.push(GEvent {
+        kind: kind, observed_at: observed_at, expires_at: expires_at,
+        span_start: span_s, span_end: span_e, pseudocode_line: pl,
+        receipt_ts: ts, score: score, shape: shape, exact: exact,
+        id_o: id_o, id_l: id_l, obs_o: obs_o, obs_l: obs_l,
+        rel_o: rel_o, rel_l: rel_l,
+        subj_o: subj_o, subj_l: subj_l, skey_o: skey_o, skey_l: skey_l,
+        stype_o: stype_o, stype_l: stype_l,
+        obj_o: obj_o, obj_l: obj_l, okey_o: okey_o, okey_l: okey_l,
+        otype_o: otype_o, otype_l: otype_l,
+        tool_o: tool_o, tool_l: tool_l, toolv_o: toolv_o, toolv_l: toolv_l,
+        engine_o: eng_o, engine_l: eng_l, enginev_o: engv_o, enginev_l: engv_l,
+        status_o: st_o, status_l: st_l, conf_o: cf_o, conf_l: cf_l,
+        evc_o: evc_o, evc_l: evc_l,
+        sroot_o: sroot_o, sroot_l: sroot_l, spath_o: spath_o, spath_l: spath_l,
+        snap_o: snap_o, snap_l: snap_l, rooth_o: rooth_o, rooth_l: rooth_l,
+        fhash_o: fhash_o, fhash_l: fhash_l, qhash_o: qhash_o, qhash_l: qhash_l,
+        bid_o: bid_o, bid_l: bid_l, bpath_o: bpath_o, bpath_l: bpath_l,
+        art_o: art_o, art_l: art_l, func_o: func_o, func_l: func_l,
+        addr_o: addr_o, addr_l: addr_l, iaddr_o: iaddr_o, iaddr_l: iaddr_l,
+        ibytes_o: ibytes_o, ibytes_l: ibytes_l,
+    });
+    return true;
+}
+
+fn graph_load(g: Graph&, space: const u8[:]) {
+    g.blob.clear();
+    g.events.clear();
+    g.added = 0;
+    g.corrupt = 0;
+    g.space.clear();
+    for b in space { g.space.push(b); }
+    let p = graph_file_path(space);
+    g.path.clear();
+    for b in p { g.path.push(b); }
+    if !file_exists(g.path) { return; }
+    var data: u8[>..] = [];
+    if !read_file(g.path, data) { g.corrupt++; return; }
+    var st: i64 = 0;
+    while st < data.len {
+        var en = st;
+        while en < data.len && data[en] != '\n' { en++; }
+        if en > st {
+            let lv = data[st..en];
+            if !graph_parse_line(g, lv) { g.corrupt++; }
+        }
+        st = en + 1;
+    }
+}
+
+fn graph_compact(g: Graph&) {
+    if g.path.len == 0 || g.events.len == 0 { return; }
+    let keep_bytes = GRAPH_MAX_BYTES / 2;
+    let keep_events = GRAPH_MAX_EVENTS / 2;
+    var st = g.events.len;
+    var total: i64 = 0;
+    while st > 0 && (g.events.len - st) < keep_events {
+        var tmp: u8[>..] = [];
+        graph_ev_json(g, g.events[st - 1], tmp);
+        let add = tmp.len + 1;
+        if st < g.events.len && total + add > keep_bytes { break; }
+        total += add;
+        st--;
+    }
+    if st >= g.events.len { st = g.events.len - 1; }
+    var out: u8[>..] = [];
+    for i in st..g.events.len {
+        graph_ev_json(g, g.events[i], out);
+        out.push('\n');
+    }
+    let rc = gs_graph_write(g.path, out);
+    if rc == 0 {
+        let kept = g.events.len - st;
+        for i in 0..kept { g.events[i] = g.events[st + i]; }
+        g.events.resize(kept);
+    }
+}
+
+fn graph_append_raw(g: Graph&, line: const u8[:]) -> bool {
+    if g.path.len == 0 || line.len == 0 { return false; }
+    if g.events.len >= GRAPH_MAX_EVENTS { graph_compact(g); }
+    var rc = gs_graph_append(g.path, line, GRAPH_MAX_BYTES);
+    if rc == 1 {
+        graph_compact(g);
+        rc = gs_graph_append(g.path, line, GRAPH_MAX_BYTES);
+    }
+    if rc != 0 { return false; }
+    g.added++;
+    return true;
+}
+
+fn graph_contains_obs(g: Graph&, id: const u8[:], obs: const u8[:], now: i64) -> bool {
+    for i in 0..g.events.len {
+        let e = g.events[i];
+        if graph_blobs_eq(g, gblob_get(g, e.id_o, e.id_l), id) &&
+           graph_blobs_eq(g, gblob_get(g, e.obs_o, e.obs_l), obs) {
+            if e.kind != 1 || e.expires_at > now { return true; }
+        }
+    }
+    return false;
+}
+
+fn graph_or(s: const u8[:], fallback: const u8[:]) -> const u8[:] {
+    if s.len == 0 { return fallback; }
+    return s;
+}
+
+fn graph_add_event(g: Graph&, inp: GInput&) -> bool {
+    if g.path.len == 0 { return false; }
+    if g.added >= GRAPH_MAX_QUERY_EVENTS { return false; }
+    if inp.rel.len == 0 && inp.kind != 1 { return false; }
+    let rel: const u8[:] = if inp.rel.len > 0 { inp.rel } else { "no_evidence" };
+    if !graph_relation_valid(rel) { return false; }
+    var kind: i32 = inp.kind;
+    if graph_slice_eq(rel, "no_evidence") { kind = 1; } else { kind = 0; }
+    if !graph_node_type_valid(inp.stype) || !graph_node_type_valid(inp.otype) { return false; }
+    let skey: const u8[:] = inp.skey;
+    let okey: const u8[:] = inp.okey;
+    if skey.len == 0 || okey.len == 0 || inp.subj.len == 0 || inp.obj.len == 0 { return false; }
+    let now = time() as i64;
+    var id: u8[>..] = [];
+    id.append("e_");
+    var idb: u8[>..] = [];
+    for x in skey { idb.push(x); }
+    idb.push(31);
+    for x in rel { idb.push(x); }
+    idb.push(31);
+    for x in okey { idb.push(x); }
+    graph_append_hex16(id, fnv64(idb));
+    // observation id: deterministic over the evidence payload, excluding time.
+    var ob: u8[>..] = [];
+    for x in id { ob.push(x); }
+    ob.push(31); for x in rel { ob.push(x); } ob.push(31);
+    for x in skey { ob.push(x); } ob.push(31);
+    for x in okey { ob.push(x); } ob.push(31);
+    for x in inp.stype { ob.push(x); } ob.push(31);
+    for x in inp.otype { ob.push(x); } ob.push(31);
+    for x in inp.source_root { ob.push(x); } ob.push(31);
+    for x in inp.source_path { ob.push(x); } ob.push(31);
+    for x in inp.snapshot { ob.push(x); } ob.push(31);
+    for x in inp.root_hash { ob.push(x); } ob.push(31);
+    for x in inp.file_hash { ob.push(x); } ob.push(31);
+    for x in inp.quote_hash { ob.push(x); } ob.push(31);
+    for x in inp.binary_id { ob.push(x); } ob.push(31);
+    for x in inp.function { ob.push(x); } ob.push(31);
+    for x in inp.address { ob.push(x); } ob.push(31);
+    for x in inp.instruction_address { ob.push(x); } ob.push(31);
+    for x in inp.instruction_bytes { ob.push(x); } ob.push(31);
+    var num: u8[>..] = [];
+    format_int(num, inp.span_start); ob.append(num); ob.push(31);
+    num.clear(); format_int(num, inp.span_end); ob.append(num); ob.push(31);
+    num.clear(); format_int(num, inp.pseudocode_line); ob.append(num); ob.push(31);
+    if inp.status.len > 0 { ob.append(inp.status); }
+    ob.push(31);
+    if inp.confidence.len > 0 { ob.append(inp.confidence); }
+    ob.push(31);
+    if inp.evidence_class.len > 0 { ob.append(inp.evidence_class); }
+    ob.push(31);
+    if inp.engine_version.len > 0 { ob.append(inp.engine_version); }
+    var obs: u8[>..] = [];
+    graph_append_hex16(obs, fnv64(ob));
+    let obs_s = obs[0..obs.len];
+    if graph_contains_obs(g, id[0..id.len], obs_s, now) { return false; }
+
+    let tool_s = graph_or(inp.tool, "gprobe");
+    let toolv_s = graph_or(inp.tool_version, GPROBE_VERSION);
+    let engine_s = graph_or(inp.engine, "gprobe");
+    let enginev_s = graph_or(inp.engine_version, GPROBE_VERSION);
+    let status_s = graph_or(inp.status, "candidate");
+    let conf_s = graph_or(inp.confidence, "candidate");
+    let evc_s = graph_or(inp.evidence_class, "observed");
+    let rel_s = rel;
+
+    let id_o, id_l = gblob_put(g, id[0..id.len], 48);
+    let obs_o, obs_l = gblob_put(g, obs_s, 64);
+    let rel_o, rel_l = gblob_put(g, rel_s, 32);
+    let subj_o, subj_l = gblob_put(g, inp.subj, 160);
+    let skey_o, skey_l = gblob_put(g, skey, 160);
+    let stype_o, stype_l = gblob_put(g, inp.stype, 24);
+    let obj_o, obj_l = gblob_put(g, inp.obj, 160);
+    let okey_o, okey_l = gblob_put(g, okey, 160);
+    let otype_o, otype_l = gblob_put(g, inp.otype, 24);
+    let tool_o, tool_l = gblob_put(g, tool_s, 32);
+    let toolv_o, toolv_l = gblob_put(g, toolv_s, 24);
+    let eng_o, eng_l = gblob_put(g, engine_s, 32);
+    let engv_o, engv_l = gblob_put(g, enginev_s, 32);
+    let st_o, st_l = gblob_put(g, status_s, 32);
+    let cf_o, cf_l = gblob_put(g, conf_s, 32);
+    let evc_o, evc_l = gblob_put(g, evc_s, 24);
+    let sroot_o, sroot_l = gblob_put(g, inp.source_root, 420);
+    let spath_o, spath_l = gblob_put(g, inp.source_path, 260);
+    let snap_o, snap_l = gblob_put(g, inp.snapshot, 80);
+    let rooth_o, rooth_l = gblob_put(g, inp.root_hash, 80);
+    let fhash_o, fhash_l = gblob_put(g, inp.file_hash, 80);
+    let qhash_o, qhash_l = gblob_put(g, inp.quote_hash, 80);
+    let bid_o, bid_l = gblob_put(g, inp.binary_id, 80);
+    let bpath_o, bpath_l = gblob_put(g, inp.binary_path, 420);
+    let art_o, art_l = gblob_put(g, inp.artifact_id, 80);
+    let func_o, func_l = gblob_put(g, inp.function, 160);
+    let addr_o, addr_l = gblob_put(g, inp.address, 32);
+    let iaddr_o, iaddr_l = gblob_put(g, inp.instruction_address, 32);
+    let ibytes_o, ibytes_l = gblob_put(g, inp.instruction_bytes, 80);
+    var ev = GEvent {
+        kind: kind, observed_at: now, expires_at: inp.expires_at,
+        span_start: inp.span_start, span_end: inp.span_end,
+        pseudocode_line: inp.pseudocode_line, receipt_ts: now,
+        score: inp.score, shape: inp.shape, exact: inp.exact,
+        id_o: id_o, id_l: id_l, obs_o: obs_o, obs_l: obs_l,
+        rel_o: rel_o, rel_l: rel_l,
+        subj_o: subj_o, subj_l: subj_l, skey_o: skey_o, skey_l: skey_l,
+        stype_o: stype_o, stype_l: stype_l,
+        obj_o: obj_o, obj_l: obj_l, okey_o: okey_o, okey_l: okey_l,
+        otype_o: otype_o, otype_l: otype_l,
+        tool_o: tool_o, tool_l: tool_l, toolv_o: toolv_o, toolv_l: toolv_l,
+        engine_o: eng_o, engine_l: eng_l, enginev_o: engv_o, enginev_l: engv_l,
+        status_o: st_o, status_l: st_l, conf_o: cf_o, conf_l: cf_l,
+        evc_o: evc_o, evc_l: evc_l,
+        sroot_o: sroot_o, sroot_l: sroot_l,
+        spath_o: spath_o, spath_l: spath_l,
+        snap_o: snap_o, snap_l: snap_l,
+        rooth_o: rooth_o, rooth_l: rooth_l,
+        fhash_o: fhash_o, fhash_l: fhash_l,
+        qhash_o: qhash_o, qhash_l: qhash_l,
+        bid_o: bid_o, bid_l: bid_l,
+        bpath_o: bpath_o, bpath_l: bpath_l,
+        art_o: art_o, art_l: art_l,
+        func_o: func_o, func_l: func_l,
+        addr_o: addr_o, addr_l: addr_l,
+        iaddr_o: iaddr_o, iaddr_l: iaddr_l,
+        ibytes_o: ibytes_o, ibytes_l: ibytes_l,
+    };
+    var line: u8[>..] = [];
+    graph_ev_json(g, ev, line);
+    line.push('\n');
+    if !graph_append_raw(g, line) { return false; }
+    g.events.push(ev);
+    return true;
+}
+
+fn graph_hash_str(out: u8[>..]&, v: u64) {
+    out.append("fnv64:");
+    append_hex64(out, v);
+}
+
+fn graph_root_hash(root: const u8[:], idx_hash: u64) -> u8[>..] {
+    var out: u8[>..] = [];
+    graph_hash_str(out, mix64(fnv64(root) ^ idx_hash));
+    return out;
+}
+
+fn graph_region_key(relpath: const u8[:], file_hash: const u8[:],
+                    quote_hash: const u8[:], sl: i64, el: i64) -> u8[>..] {
+    var b: u8[>..] = [];
+    for x in relpath { b.push(x); } b.push(31);
+    for x in file_hash { b.push(x); } b.push(31);
+    for x in quote_hash { b.push(x); } b.push(31);
+    var num: u8[>..] = [];
+    format_int(num, sl); b.append(num); b.push(31);
+    num.clear(); format_int(num, el); b.append(num);
+    var out: u8[>..] = [];
+    out.append("region:");
+    append_hex64(out, mix64(fnv64(b)));
+    return out;
+}
+
+fn graph_query_key(kind: const u8[:], p1: const u8[:], p2: const u8[:],
+                   text: const u8[:]) -> u8[>..] {
+    var b: u8[>..] = [];
+    for x in kind { b.push(x); } b.push(31);
+    for x in p1 { b.push(x); } b.push(31);
+    for x in p2 { b.push(x); } b.push(31);
+    for x in text { b.push(x); }
+    var out: u8[>..] = [];
+    out.append("query:");
+    append_hex64(out, mix64(fnv64(b)));
+    return out;
+}
+
+fn graph_line_count(text: const u8[:]) -> i64 {
+    var n: i64 = 1;
+    var i = 0;
+    while i < text.len {
+        if text[i] == '\n' { n++; }
+        i++;
+    }
+    if text.len > 0 && text[text.len - 1] == '\n' { n--; }
+    if n < 1 { n = 1; }
+    return n;
+}
+
+fn graph_line_start(text: const u8[:], ln: i64) -> i64 {
+    if ln <= 1 { return 0; }
+    var cur: i64 = 1;
+    var i = 0;
+    while i < text.len {
+        if text[i] == '\n' {
+            cur++;
+            i++;
+            if cur == ln { return i; }
+        } else {
+            i++;
+        }
+    }
+    return text.len;
+}
+
+fn graph_line_end(text: const u8[:], ln: i64) -> i64 {
+    let s = graph_line_start(text, ln);
+    var i = s;
+    while i < text.len && text[i] != '\n' { i++; }
+    return i;
+}
+
+fn graph_span_hash(text: const u8[:], sl: i64, el: i64) -> u64 {
+    let s = graph_line_start(text, sl);
+    let e = graph_line_end(text, el);
+    if e < s { return fnv64(text[0..0]); }
+    return fnv64(text[s..e]);
+}
+
+fn graph_source_info(root: const u8[:], relpath: const u8[:],
+                     span_start: i64, span_end: i64, si: SrcInfo&) {
+    si.ok = false;
+    si.file_hash.clear();
+    si.quote_hash.clear();
+    si.span_start = span_start;
+    si.span_end = span_end;
+    var full: u8[>..] = [];
+    for b in root { full.push(b); }
+    if root.len > 0 && root[root.len - 1] != '/' { full.push('/'); }
+    for b in relpath { full.push(b); }
+    var text: u8[>..] = [];
+    if !read_file(full, text) { return; }
+    si.ok = true;
+    var fh: u8[>..] = [];
+    graph_hash_str(fh, fnv64(text));
+    gs_set_str(si.file_hash, fh);
+    var sl = span_start;
+    var el = span_end;
+    if sl < 1 { sl = 1; }
+    let maxl = graph_line_count(text);
+    if el < sl { el = maxl; }
+    if el > maxl { el = maxl; }
+    if el < sl { el = sl; }
+    si.span_start = sl;
+    si.span_end = el;
+    var ph: u8[>..] = [];
+    graph_hash_str(ph, graph_span_hash(text, sl, el));
+    gs_set_str(si.quote_hash, ph);
+}
+
+fn graph_set_source_receipt(inp: GInput&, root: const u8[:], relpath: const u8[:],
+                            snapshot: const u8[:], root_hash: const u8[:],
+                            si: SrcInfo&) {
+    gs_set_str(inp.source_root, root);
+    gs_set_str(inp.source_path, relpath);
+    gs_set_str(inp.snapshot, snapshot);
+    gs_set_str(inp.root_hash, root_hash);
+    gs_set_str(inp.file_hash, si.file_hash);
+    gs_set_str(inp.quote_hash, si.quote_hash);
+    inp.span_start = si.span_start;
+    inp.span_end = si.span_end;
+}
+
+fn graph_ingest_region(g: Graph&, root: const u8[:], root_hash: const u8[:],
+                       snapshot: const u8[:], qkey: const u8[:],
+                       qname: const u8[:], relpath: const u8[:],
+                       span_start: i64, span_end: i64, score: f64,
+                       shape: f64, exact: f64, add_clone: bool) {
+    var si = SrcInfo { .. };
+    graph_source_info(root, relpath, span_start, span_end, si);
+    if !si.ok { return; }
+    let rkey = graph_region_key(relpath, si.file_hash, si.quote_hash,
+                                si.span_start, si.span_end);
+    var rdisp: u8[>..] = [];
+    for b in relpath { rdisp.push(b); }
+    rdisp.push(':');
+    format_int(rdisp, si.span_start);
+    rdisp.push('-');
+    format_int(rdisp, si.span_end);
+
+    // source region contained_in source snapshot
+    var inside = GInput { .. };
+    inside.rel.append("contained_in");
+    gs_set_str(inside.subj, rdisp);
+    gs_set_str(inside.skey, rkey);
+    inside.stype.append("source_region");
+    gs_set_str(inside.obj, root);
+    gs_set_str(inside.okey, root_hash);
+    inside.otype.append("source_snapshot");
+    graph_set_source_receipt(inside, root, relpath, snapshot, root_hash, si);
+    inside.status.append("observed");
+    inside.confidence.append("observed");
+    inside.evidence_class.append("observed");
+    graph_add_event(g, inside);
+
+    // query matches source region (always a candidate correspondence)
+    var m = GInput { .. };
+    m.rel.append("matches");
+    gs_set_str(m.subj, qname);
+    gs_set_str(m.skey, qkey);
+    m.stype.append("query");
+    gs_set_str(m.obj, rdisp);
+    gs_set_str(m.okey, rkey);
+    m.otype.append("source_region");
+    graph_set_source_receipt(m, root, relpath, snapshot, root_hash, si);
+    m.score = score; m.shape = shape; m.exact = exact;
+    m.status.append("candidate");
+    m.confidence.append("candidate");
+    m.evidence_class.append("observed");
+    graph_add_event(g, m);
+
+    if add_clone {
+        var c = GInput { .. };
+        c.rel.append("clone_of");
+        gs_set_str(c.subj, qname);
+        gs_set_str(c.skey, qkey);
+        c.stype.append("query");
+        gs_set_str(c.obj, rdisp);
+        gs_set_str(c.okey, rkey);
+        c.otype.append("source_region");
+        graph_set_source_receipt(c, root, relpath, snapshot, root_hash, si);
+        c.score = score; c.shape = shape; c.exact = exact;
+        c.status.append("candidate");
+        c.confidence.append("candidate");
+        c.evidence_class.append("observed");
+        graph_add_event(g, c);
+    }
+}
+
+fn graph_query_identity(kind: const u8[:], path: const u8[:],
+                        extra: const u8[:], text: const u8[:]) -> u8[>..] {
+    var hs: u8[>..] = [];
+    graph_hash_str(hs, fnv64(text));
+    return graph_query_key(kind, path, extra, hs);
+}
+
+fn graph_slice_less(a: const u8[:], b: const u8[:]) -> bool {
+    let n = min(a.len, b.len);
+    for i in 0..n {
+        if a[i] != b[i] { return a[i] < b[i]; }
+    }
+    return a.len < b.len;
+}
+
+fn graph_csv_match(csv: const u8[:], item: const u8[:]) -> bool {
+    if csv.len == 0 { return true; }
+    var st: i64 = 0;
+    while st <= csv.len {
+        var en = st;
+        while en < csv.len && csv[en] != ',' { en++; }
+        var s = st;
+        var e = en;
+        while s < e && csv[s] == ' ' { s++; }
+        while e > s && csv[e - 1] == ' ' { e--; }
+        if graph_slice_eq(csv[s..e], item) { return true; }
+        st = en + 1;
+    }
+    return false;
+}
+
+fn graph_event_live(ev: GEvent, now: i64) -> bool {
+    if ev.kind == 1 && ev.expires_at > 0 && ev.expires_at <= now { return false; }
+    return true;
+}
+
+fn graph_event_stale(g: Graph&, ev: GEvent) -> bool {
+    let spath = gblob_get(g, ev.spath_o, ev.spath_l);
+    let fhash = gblob_get(g, ev.fhash_o, ev.fhash_l);
+    if spath.len == 0 || fhash.len == 0 { return false; }
+    let sroot = gblob_get(g, ev.sroot_o, ev.sroot_l);
+    var si = SrcInfo { .. };
+    graph_source_info(sroot, spath, ev.span_start, ev.span_end, si);
+    if !si.ok { return true; }
+    return !graph_blobs_eq(g, si.file_hash, fhash);
+}
+
+fn graph_path_bytes(path: const u8[:]) -> i64 {
+    var sz: i64 = 0;
+    var mt: i64 = 0;
+    var ct: i64 = 0;
+    var kind: i32 = 0;
+    var err: i32 = 0;
+    let rc = gs_lstat(path, sz, mt, ct, kind, err);
+    if rc == 0 { return sz; }
+    return 0;
+}
+
+struct GNodeRec {
+    key_o: i64,
+    key_l: i64,
+    label_o: i64,
+    label_l: i64,
+    type_o: i64,
+    type_l: i64,
+    indeg: i64 = 0,
+    outdeg: i64 = 0,
+    latest: i64 = 0,
+    stale: bool = false,
+}
+
+root struct GNodeList {
+    blob: u8[>..] = [],
+    nodes: GNodeRec[>..] = [],
+}
+
+fn gnode_put(nl: GNodeList&, s: const u8[:]) -> i64, i64 {
+    let o = nl.blob.len;
+    for b in s { nl.blob.push(b); }
+    return o, s.len;
+}
+
+fn gnode_key(nl: const GNodeList&, n: GNodeRec) -> const u8[:] {
+    return nl.blob[n.key_o..n.key_o + n.key_l];
+}
+
+fn gnode_label(nl: const GNodeList&, n: GNodeRec) -> const u8[:] {
+    return nl.blob[n.label_o..n.label_o + n.label_l];
+}
+
+fn gnode_type(nl: const GNodeList&, n: GNodeRec) -> const u8[:] {
+    return nl.blob[n.type_o..n.type_o + n.type_l];
+}
+
+fn graph_nodes_add(nodes: GNodeList&, idx: dictionary<const u8[:], i64>&,
+                   g: Graph&, k_o: i32, k_l: i32, l_o: i32, l_l: i32,
+                   t_o: i32, t_l: i32, is_out: bool, stale: bool, ts: i64) {
+    let key = gblob_get(g, k_o, k_l);
+    var ni: i64 = -1;
+    let found = idx.get(key);
+    if found {
+        ni = found;
+    } else {
+        var n = GNodeRec { .. };
+        let ko, kl = gnode_put(nodes, key);
+        let lo, ll = gnode_put(nodes, gblob_get(g, l_o, l_l));
+        let to, tl = gnode_put(nodes, gblob_get(g, t_o, t_l));
+        n.key_o = ko; n.key_l = kl;
+        n.label_o = lo; n.label_l = ll;
+        n.type_o = to; n.type_l = tl;
+        n.latest = ts;
+        ni = nodes.nodes.len;
+        nodes.nodes.push(n);
+        idx.insert(gnode_key(nodes, nodes.nodes[ni]), ni);
+    }
+    if is_out { nodes.nodes[ni].outdeg++; } else { nodes.nodes[ni].indeg++; }
+    if stale { nodes.nodes[ni].stale = true; }
+    if ts > nodes.nodes[ni].latest { nodes.nodes[ni].latest = ts; }
+}
+
+fn graph_collect_nodes(g: Graph&, now: i64, rel_filter: const u8[:],
+                       type_filter: const u8[:], use_since: bool, since: i64,
+                       nodes: GNodeList&) {
+    var idx = dictionary<const u8[:], i64> {};
+    for i in 0..g.events.len {
+        let ev = g.events[i];
+        if ev.kind == 1 { continue; }
+        if !graph_event_live(ev, now) { continue; }
+        let rel = gblob_get(g, ev.rel_o, ev.rel_l);
+        if !graph_csv_match(rel_filter, rel) { continue; }
+        if use_since && ev.observed_at < since { continue; }
+        let stale = graph_event_stale(g, ev);
+        if type_filter.len == 0 ||
+           graph_blobs_eq(g, gblob_get(g, ev.stype_o, ev.stype_l), type_filter) {
+            graph_nodes_add(nodes, idx, g, ev.skey_o, ev.skey_l,
+                            ev.subj_o, ev.subj_l, ev.stype_o, ev.stype_l,
+                            true, stale, ev.observed_at);
+        }
+        if type_filter.len == 0 ||
+           graph_blobs_eq(g, gblob_get(g, ev.otype_o, ev.otype_l), type_filter) {
+            graph_nodes_add(nodes, idx, g, ev.okey_o, ev.okey_l,
+                            ev.obj_o, ev.obj_l, ev.otype_o, ev.otype_l,
+                            false, stale, ev.observed_at);
+        }
+    }
+}
+
+fn graph_node_find(nodes: const GNodeList&, q: const u8[:]) -> i64 {
+    for i in 0..nodes.nodes.len {
+        if graph_slice_eq(gnode_key(nodes, nodes.nodes[i]), q) { return i as i64; }
+    }
+    for i in 0..nodes.nodes.len {
+        if graph_slice_eq(gnode_label(nodes, nodes.nodes[i]), q) { return i as i64; }
+    }
+    return -1;
+}
+
+fn graph_nodes_find_key(nodes: const GNodeList&, key: const u8[:]) -> i64 {
+    for i in 0..nodes.nodes.len {
+        if graph_slice_eq(gnode_key(nodes, nodes.nodes[i]), key) { return i as i64; }
+    }
+    return -1;
+}
+
+fn graph_write_receipt(w: json::Writer&, g: Graph&, ev: GEvent) {
+    w.write_key("tool"); w.write_string(gblob_get(g, ev.tool_o, ev.tool_l));
+    w.write_key("tool_version"); w.write_string(gblob_get(g, ev.toolv_o, ev.toolv_l));
+    w.write_key("engine"); w.write_string(gblob_get(g, ev.engine_o, ev.engine_l));
+    w.write_key("engine_version"); w.write_string(gblob_get(g, ev.enginev_o, ev.enginev_l));
+    w.write_key("status"); w.write_string(gblob_get(g, ev.status_o, ev.status_l));
+    w.write_key("confidence"); w.write_string(gblob_get(g, ev.conf_o, ev.conf_l));
+    w.write_key("evidence_class"); w.write_string(gblob_get(g, ev.evc_o, ev.evc_l));
+    w.write_key("source"); w.write_object() {
+        w.write_key("root"); w.write_string(gblob_get(g, ev.sroot_o, ev.sroot_l));
+        w.write_key("path"); w.write_string(gblob_get(g, ev.spath_o, ev.spath_l));
+        w.write_key("snapshot"); w.write_string(gblob_get(g, ev.snap_o, ev.snap_l));
+        w.write_key("root_hash"); w.write_string(gblob_get(g, ev.rooth_o, ev.rooth_l));
+        w.write_key("file_hash"); w.write_string(gblob_get(g, ev.fhash_o, ev.fhash_l));
+        w.write_key("span"); w.write_object() {
+            w.write_key("start_line"); w.write_int(ev.span_start);
+            w.write_key("end_line"); w.write_int(ev.span_end);
+        };
+        w.write_key("quote_hash"); w.write_string(gblob_get(g, ev.qhash_o, ev.qhash_l));
+    };
+    w.write_key("binary"); w.write_object() {
+        w.write_key("binary_id"); w.write_string(gblob_get(g, ev.bid_o, ev.bid_l));
+        w.write_key("path"); w.write_string(gblob_get(g, ev.bpath_o, ev.bpath_l));
+        w.write_key("artifact_id"); w.write_string(gblob_get(g, ev.art_o, ev.art_l));
+        w.write_key("function"); w.write_string(gblob_get(g, ev.func_o, ev.func_l));
+        w.write_key("address"); w.write_string(gblob_get(g, ev.addr_o, ev.addr_l));
+        w.write_key("pseudocode_line"); w.write_int(ev.pseudocode_line);
+        w.write_key("instruction_address");
+        w.write_string(gblob_get(g, ev.iaddr_o, ev.iaddr_l));
+        w.write_key("instruction_bytes");
+        w.write_string(gblob_get(g, ev.ibytes_o, ev.ibytes_l));
+    };
+    w.write_key("scores"); w.write_object() {
+        w.write_key("score"); w.write_number(round4(ev.score));
+        w.write_key("shape"); w.write_number(round4(ev.shape));
+        w.write_key("exact"); w.write_number(round4(ev.exact));
+    };
+    w.write_key("timestamp"); w.write_int(ev.receipt_ts);
+}
+
+fn graph_write_event(w: json::Writer&, g: Graph&, ev: GEvent, stale: bool) {
+    w.write_object() {
+        w.write_key("id"); w.write_string(gblob_get(g, ev.id_o, ev.id_l));
+        w.write_key("kind");
+        w.write_string(if ev.kind == 1 { "no_evidence" } else { "relation" });
+        w.write_key("relation"); w.write_string(gblob_get(g, ev.rel_o, ev.rel_l));
+        w.write_key("subject"); w.write_object() {
+            w.write_key("key"); w.write_string(gblob_get(g, ev.skey_o, ev.skey_l));
+            w.write_key("type"); w.write_string(gblob_get(g, ev.stype_o, ev.stype_l));
+            w.write_key("label"); w.write_string(gblob_get(g, ev.subj_o, ev.subj_l));
+        };
+        w.write_key("object"); w.write_object() {
+            w.write_key("key"); w.write_string(gblob_get(g, ev.okey_o, ev.okey_l));
+            w.write_key("type"); w.write_string(gblob_get(g, ev.otype_o, ev.otype_l));
+            w.write_key("label"); w.write_string(gblob_get(g, ev.obj_o, ev.obj_l));
+        };
+        w.write_key("receipt"); w.write_object() {
+            graph_write_receipt(w, g, ev);
+        };
+        w.write_key("observed_at"); w.write_int(ev.observed_at);
+        w.write_key("expires_at"); w.write_int(ev.expires_at);
+        w.write_key("stale"); w.write_bool(stale);
+    };
+}
+
+fn graph_write_node(w: json::Writer&, nodes: const GNodeList&, n: GNodeRec,
+                    has_depth: bool, depth: i64) {
+    w.write_object() {
+        w.write_key("key"); w.write_string(gnode_key(nodes, n));
+        w.write_key("type"); w.write_string(gnode_type(nodes, n));
+        w.write_key("label"); w.write_string(gnode_label(nodes, n));
+        w.write_key("in"); w.write_int(n.indeg);
+        w.write_key("out"); w.write_int(n.outdeg);
+        w.write_key("degree"); w.write_int(n.indeg + n.outdeg);
+        w.write_key("latest_at"); w.write_int(n.latest);
+        w.write_key("stale"); w.write_bool(n.stale);
+        if has_depth { w.write_key("depth"); w.write_int(depth); }
+    };
+}
+
+fn graph_write_summary(w: json::Writer&, g: Graph&, space: const u8[:],
+                       ingested: i64, ok: bool) {
+    w.write_object() {
+        w.write_key("schema"); w.write_string(GRAPH_SCHEMA);
+        w.write_key("ok"); w.write_bool(ok);
+        w.write_key("space"); w.write_string(space);
+        w.write_key("path"); w.write_string(g.path[0..g.path.len]);
+        w.write_key("matches_ingested"); w.write_int(ingested);
+        w.write_key("events_added"); w.write_int(g.added);
+        w.write_key("events_total"); w.write_int(g.events.len);
+        w.write_key("corrupt_lines"); w.write_int(g.corrupt);
+    };
+}
+
+fn graph_ingest_structural(g: Graph&, root: const u8[:], root_hash: const u8[:],
+                           snapshot: const u8[:], qkey: const u8[:],
+                           qname: const u8[:], qout: const QOut&, limit: i64) -> i64 {
+    var n: i64 = 0;
+    for mi in 0..limit {
+        let m = qout.matches[mi];
+        let relpath = qout.m_rel[m.poff..m.poff + m.plen];
+        let sl = m.span_start as i64;
+        var el = m.span_end as i64;
+        if el < sl { el = sl; }
+        let add_clone = m.kind == 0 || m.kind == 1;
+        graph_ingest_region(g, root, root_hash, snapshot, qkey, qname,
+                            relpath, sl, el, m.score, m.shape, m.exact,
+                            add_clone);
+        n++;
+    }
+    return n;
+}
+
+fn graph_ingest_pattern(g: Graph&, root: const u8[:], root_hash: const u8[:],
+                        snapshot: const u8[:], qkey: const u8[:],
+                        qname: const u8[:], pat: const PatOut&, limit: i64) -> i64 {
+    var n: i64 = 0;
+    for mi in 0..limit {
+        let m = pat.matches[mi];
+        let relpath = pat.m_rel[m.poff..m.poff + m.plen];
+        let sl = m.line as i64;
+        var el = m.span_end as i64;
+        if el < sl { el = sl; }
+        graph_ingest_region(g, root, root_hash, snapshot, qkey, qname,
+                            relpath, sl, el, m.score, 0.0, 0.0, false);
+        n++;
+    }
+    return n;
+}
+
+fn graph_ingest_semantic(g: Graph&, root: const u8[:], root_hash: const u8[:],
+                         snapshot: const u8[:], qkey: const u8[:],
+                         qname: const u8[:], sem: const SemOut&, limit: i64) -> i64 {
+    var n: i64 = 0;
+    for mi in 0..limit {
+        let m = sem.matches[mi];
+        let relpath = sem.m_rel[m.poff..m.poff + m.plen];
+        graph_ingest_region(g, root, root_hash, snapshot, qkey, qname,
+                            relpath, 1, 0, m.score, 0.0, 0.0, false);
+        n++;
+    }
+    return n;
+}
+
+fn graph_ingest_patch(g: Graph&, root: const u8[:], root_hash: const u8[:],
+                      snapshot: const u8[:], qkey: const u8[:],
+                      qname: const u8[:], pout: const PatchOut&, limit: i64) -> i64 {
+    var n: i64 = 0;
+    for mi in 0..limit {
+        let m = pout.matches[mi];
+        let relpath = pout.m_rel[m.poff..m.poff + m.plen];
+        let sl = m.line as i64;
+        var el = m.span_end as i64;
+        if el < sl { el = sl; }
+        graph_ingest_region(g, root, root_hash, snapshot, qkey, qname,
+                            relpath, sl, el, m.score, m.shape, m.raw, false);
+        n++;
+    }
+    return n;
+}
+
+fn graph_error(code: const u8[:], msg: const u8[:]) {
+    var out: u8[>..] = [];
+    var w = json::Writer { out: out, .. };
+    w.write_object() {
+        w.write_key("schema"); w.write_string(GRAPH_SCHEMA);
+        w.write_key("ok"); w.write_bool(false);
+        w.write_key("error"); w.write_object() {
+            w.write_key("code"); w.write_string(code);
+            w.write_key("message"); w.write_string(msg);
+        };
+    };
+    out.push('\n');
+    write_stdout(out);
+    exit(2);
+}
+
+fn graph_emit_action<F>(action: const u8[:], space: const u8[:]) {
+    var out: u8[>..] = [];
+    var w = json::Writer { out: out, .. };
+    w.write_object() {
+        w.write_key("schema"); w.write_string(GRAPH_SCHEMA);
+        w.write_key("ok"); w.write_bool(true);
+        w.write_key("action"); w.write_string(action);
+        w.write_key("space"); w.write_string(space);
+        F(w);
+    };
+    out.push('\n');
+    write_stdout(out);
+}
+
+fn graph_count_relation(g: Graph&, rel_name: const u8[:], now: i64) -> i64 {
+    var n: i64 = 0;
+    for i in 0..g.events.len {
+        let ev = g.events[i];
+        if ev.kind != 0 || !graph_event_live(ev, now) { continue; }
+        if graph_slice_eq(gblob_get(g, ev.rel_o, ev.rel_l), rel_name) { n++; }
+    }
+    return n;
+}
+
+fn graph_main(a: u8[:][>..]) {
+    if a.len < 3 { graph_error("usage", "missing graph action; expected stats, entities, nodes, expand, path, connect, explain, contradictions, diff, export, or forget"); }
+    let action = a[2];
+    let valid = graph_slice_eq(action, "stats") ||
+                graph_slice_eq(action, "entities") ||
+                graph_slice_eq(action, "nodes") ||
+                graph_slice_eq(action, "expand") ||
+                graph_slice_eq(action, "path") ||
+                graph_slice_eq(action, "connect") ||
+                graph_slice_eq(action, "explain") ||
+                graph_slice_eq(action, "contradictions") ||
+                graph_slice_eq(action, "diff") ||
+                graph_slice_eq(action, "export") ||
+                graph_slice_eq(action, "forget");
+    if !valid { graph_error("usage", "unknown graph action"); }
+
+    var space: const u8[:] = "";
+    var node_arg: const u8[:] = "";
+    var from_arg: const u8[:] = "";
+    var to_arg: const u8[:] = "";
+    var edge_arg: const u8[:] = "";
+    var type_filter: const u8[:] = "";
+    var rel_filter: const u8[:] = "";
+    var fmt_arg: const u8[:] = "json";
+    var depth: i64 = 1;
+    var max_hops: i64 = 3;
+    var limit: i64 = 100;
+    var since: i64 = 0;
+    var use_since = false;
+    var ttl: i64 = GRAPH_DEFAULT_NEG_TTL;
+    var record_negative = false;
+    var analysis_complete = false;
+    var pos1: const u8[:] = "";
+    var pos2: const u8[:] = "";
+    var posn: i64 = 0;
+    var i: i64 = 3;
+    while i < a.len {
+        let arg = a[i];
+        if (arg == "--space" || arg == "--graph-space") && i + 1 < a.len {
+            space = a[i + 1]; i += 2;
+        } else if arg == "--cache-dir" && i + 1 < a.len {
+            i += 2;
+        } else if arg == "--node" && i + 1 < a.len {
+            node_arg = a[i + 1]; i += 2;
+        } else if arg == "--from" && i + 1 < a.len {
+            from_arg = a[i + 1]; i += 2;
+        } else if arg == "--to" && i + 1 < a.len {
+            to_arg = a[i + 1]; i += 2;
+        } else if arg == "--edge" && i + 1 < a.len {
+            edge_arg = a[i + 1]; i += 2;
+        } else if arg == "--type" && i + 1 < a.len {
+            type_filter = a[i + 1]; i += 2;
+        } else if arg == "--relations" && i + 1 < a.len {
+            rel_filter = a[i + 1]; i += 2;
+        } else if arg == "--format" && i + 1 < a.len {
+            fmt_arg = a[i + 1]; i += 2;
+        } else if arg == "--depth" && i + 1 < a.len {
+            let n, ok = parse_int(a[i + 1]);
+            if !ok || n < 0 || n > 5 { graph_error("usage", "--depth expects 0..5"); }
+            depth = n; i += 2;
+        } else if arg == "--max-hops" && i + 1 < a.len {
+            let n, ok = parse_int(a[i + 1]);
+            if !ok || n < 1 || n > 8 { graph_error("usage", "--max-hops expects 1..8"); }
+            max_hops = n; i += 2;
+        } else if arg == "--limit" && i + 1 < a.len {
+            let n, ok = parse_int(a[i + 1]);
+            if !ok || n < 1 || n > 1000 { graph_error("usage", "--limit expects 1..1000"); }
+            limit = n; i += 2;
+        } else if arg == "--since" && i + 1 < a.len {
+            let n, ok = parse_int(a[i + 1]);
+            if !ok || n < 0 { graph_error("usage", "--since expects a non-negative timestamp"); }
+            since = n; use_since = true; i += 2;
+        } else if arg == "--ttl" && i + 1 < a.len {
+            let n, ok = parse_int(a[i + 1]);
+            if !ok || n < 1 || n > 2592000 { graph_error("usage", "--ttl expects 1..2592000 seconds"); }
+            ttl = n; i += 2;
+        } else if arg == "--record-negative" {
+            record_negative = true; i++;
+        } else if arg == "--complete" {
+            analysis_complete = true; i++;
+        } else if arg == "--space" || arg == "--graph-space" || arg == "--cache-dir" ||
+                  arg == "--node" || arg == "--from" || arg == "--to" ||
+                  arg == "--edge" || arg == "--type" || arg == "--relations" ||
+                  arg == "--format" || arg == "--depth" || arg == "--max-hops" ||
+                  arg == "--limit" || arg == "--since" || arg == "--ttl" {
+            graph_error("usage", "option requires a value");
+        } else if arg.len > 0 && arg[0] == '-' {
+            graph_error("usage", "unknown option");
+        } else {
+            if posn == 0 { pos1 = arg; } else if posn == 1 { pos2 = arg; }
+            else { graph_error("usage", "too many positional arguments"); }
+            posn++; i++;
+        }
+    }
+    if space.len == 0 { space = "default"; }
+    if !graph_space_valid(space) {
+        graph_error("invalid_space", "graph space must be 1..32 chars from letters, digits, dot, underscore or hyphen");
+    }
+    if pos1.len > 0 && node_arg.len == 0 { node_arg = pos1; }
+    if pos1.len > 0 && from_arg.len == 0 { from_arg = pos1; }
+    if pos2.len > 0 && to_arg.len == 0 { to_arg = pos2; }
+    if pos1.len > 0 && edge_arg.len == 0 { edge_arg = pos1; }
+
+    if graph_slice_eq(action, "forget") {
+        let p = graph_file_path(space);
+        var existed = file_exists(p);
+        var n: i64 = 0;
+        if existed {
+            var g = Graph { .. };
+            graph_load(g, space);
+            n = g.events.len;
+            let ok = delete_file(p);
+            if !ok { graph_error("forget_failed", "could not delete graph log"); }
+        }
+        graph_emit_action(action, space) { w =>
+            w.write_key("path"); w.write_string(p);
+            w.write_key("existed"); w.write_bool(existed);
+            w.write_key("removed"); w.write_bool(existed);
+            w.write_key("events_forgotten"); w.write_int(n);
+        };
+        return;
+    }
+
+    var g = Graph { .. };
+    graph_load(g, space);
+    let now = time() as i64;
+
+    if graph_slice_eq(action, "stats") {
+        var nodes = GNodeList { .. };
+        graph_collect_nodes(g, now, "", "", false, 0, nodes);
+        var edges_n: i64 = 0;
+        var neg_active: i64 = 0;
+        var neg_expired: i64 = 0;
+        var stale_n: i64 = 0;
+        var latest: i64 = 0;
+        for i in 0..g.events.len {
+            let ev = g.events[i];
+            if ev.observed_at > latest { latest = ev.observed_at; }
+            if ev.kind == 1 {
+                if graph_event_live(ev, now) { neg_active++; } else { neg_expired++; }
+            } else {
+                edges_n++;
+                if graph_event_stale(g, ev) { stale_n++; }
+            }
+        }
+        let bytes = graph_path_bytes(g.path);
+        graph_emit_action(action, space) { w =>
+            w.write_key("path"); w.write_string(g.path[0..g.path.len]);
+            w.write_key("file_bytes"); w.write_int(bytes);
+            w.write_key("events"); w.write_int(g.events.len);
+            w.write_key("edges"); w.write_int(edges_n);
+            w.write_key("nodes"); w.write_int(nodes.nodes.len);
+            w.write_key("no_evidence_active"); w.write_int(neg_active);
+            w.write_key("no_evidence_expired"); w.write_int(neg_expired);
+            w.write_key("stale_edges"); w.write_int(stale_n);
+            w.write_key("corrupt_lines"); w.write_int(g.corrupt);
+            w.write_key("latest_at"); w.write_int(latest);
+            w.write_key("max_events"); w.write_int(GRAPH_MAX_EVENTS);
+            w.write_key("max_bytes"); w.write_int(GRAPH_MAX_BYTES);
+            w.write_key("by_relation"); w.write_object() {
+                let rels = ["matches", "clone_of", "corresponds_to", "called_by",
+                            "calls", "references_string", "contained_in",
+                            "changed_in", "same_as", "supports", "contradicts",
+                            "stale"];
+                for r in rels {
+                    w.write_key(r); w.write_int(graph_count_relation(g, r, now));
+                }
+            };
+        };
+        return;
+    }
+
+    if graph_slice_eq(action, "entities") || graph_slice_eq(action, "nodes") {
+        var nodes = GNodeList { .. };
+        graph_collect_nodes(g, now, rel_filter, type_filter, use_since, since, nodes);
+        sort(nodes.nodes) { a, b =>
+            let da = a.indeg + a.outdeg;
+            let db = b.indeg + b.outdeg;
+            if da != db { da > db }
+            else { graph_slice_less(gnode_key(nodes, a), gnode_key(nodes, b)) }
+        };
+        let total = nodes.nodes.len;
+        let lim = min(limit, total);
+        graph_emit_action(action, space) { w =>
+            w.write_key("nodes"); w.write_array() {
+                for i in 0..lim {
+                    graph_write_node(w, nodes, nodes.nodes[i], false, 0);
+                }
+            };
+            w.write_key("total"); w.write_int(total);
+            w.write_key("returned"); w.write_int(lim);
+            w.write_key("truncated"); w.write_bool(total > lim);
+        };
+        return;
+    }
+
+    if graph_slice_eq(action, "explain") {
+        if edge_arg.len == 0 { graph_error("usage", "explain requires --edge <id>"); }
+        var found = false;
+        for i in 0..g.events.len {
+            let ev = g.events[i];
+            if graph_blobs_eq(g, gblob_get(g, ev.id_o, ev.id_l), edge_arg) {
+                found = true;
+                let stale = ev.kind == 0 && graph_event_stale(g, ev);
+                graph_emit_action(action, space) { w =>
+                    w.write_key("edge");
+                    graph_write_event(w, g, ev, stale);
+                };
+                return;
+            }
+        }
+        if !found { graph_error("edge_not_found", "no graph edge has that id"); }
+        return;
+    }
+
+    if graph_slice_eq(action, "expand") {
+        if node_arg.len == 0 { graph_error("usage", "expand requires --node <key-or-label>"); }
+        var nodes = GNodeList { .. };
+        graph_collect_nodes(g, now, "", "", false, 0, nodes);
+        let start = graph_node_find(nodes, node_arg);
+        if start < 0 { graph_error("node_not_found", "no graph node matches that key or label"); }
+        var visited = dictionary<i64, bool> {};
+        var selected = dictionary<i64, bool> {};
+        var frontier: i64[>..] = [];
+        visited.insert(start, true);
+        frontier.push(start);
+        var layer: i64 = 0;
+        while frontier.len > 0 && layer <= depth {
+            if layer == depth {
+                break;
+            }
+            var next: i64[>..] = [];
+            for ei in 0..g.events.len {
+                let ev = g.events[ei];
+                if ev.kind != 0 || !graph_event_live(ev, now) { continue; }
+                if !graph_csv_match(rel_filter, gblob_get(g, ev.rel_o, ev.rel_l)) { continue; }
+                let si = graph_nodes_find_key(nodes, gblob_get(g, ev.skey_o, ev.skey_l));
+                let oi = graph_nodes_find_key(nodes, gblob_get(g, ev.okey_o, ev.okey_l));
+                if si < 0 || oi < 0 { continue; }
+                var touch = false;
+                for fi in 0..frontier.len {
+                    if frontier[fi] == si || frontier[fi] == oi { touch = true; }
+                }
+                if !touch { continue; }
+                selected.insert(ei, true);
+                if !visited.contains(si) {
+                    visited.insert(si, true);
+                    next.push(si);
+                }
+                if !visited.contains(oi) {
+                    visited.insert(oi, true);
+                    next.push(oi);
+                }
+            }
+            frontier.clear(); for x in next { frontier.push(x); }
+            layer++;
+        }
+        var out_nodes: i64[>..] = [];
+        for ni in 0..nodes.nodes.len {
+            if visited.contains(ni) { out_nodes.push(ni); }
+        }
+        var out_edges: i64[>..] = [];
+        for ei in 0..g.events.len {
+            if selected.contains(ei) { out_edges.push(ei); }
+        }
+        let total_n = out_nodes.len;
+        let total_e = out_edges.len;
+        let lim_n = min(limit, total_n);
+        let lim_e = min(limit, total_e);
+        graph_emit_action(action, space) { w =>
+            w.write_key("start"); w.write_string(gnode_key(nodes, nodes.nodes[start]));
+            w.write_key("depth"); w.write_int(depth);
+            w.write_key("nodes"); w.write_array() {
+                for i in 0..lim_n { graph_write_node(w, nodes, nodes.nodes[out_nodes[i]], false, 0); }
+            };
+            w.write_key("edges"); w.write_array() {
+                for i in 0..lim_e {
+                    let ev = g.events[out_edges[i]];
+                    graph_write_event(w, g, ev, graph_event_stale(g, ev));
+                }
+            };
+            w.write_key("node_total"); w.write_int(total_n);
+            w.write_key("edge_total"); w.write_int(total_e);
+            w.write_key("truncated"); w.write_bool(total_n > lim_n || total_e > lim_e);
+        };
+        return;
+    }
+
+    if graph_slice_eq(action, "path") {
+        if from_arg.len == 0 || to_arg.len == 0 {
+            graph_error("usage", "path requires --from <key-or-label> --to <key-or-label>");
+        }
+        var nodes = GNodeList { .. };
+        graph_collect_nodes(g, now, "", "", false, 0, nodes);
+        let start = graph_node_find(nodes, from_arg);
+        if start < 0 { graph_error("node_not_found", "no graph node matches --from"); }
+        let target = graph_node_find(nodes, to_arg);
+        if target < 0 { graph_error("node_not_found", "no graph node matches --to"); }
+        var visited = dictionary<i64, bool> {};
+        var parent = dictionary<i64, i64> {};
+        var pedge = dictionary<i64, i64> {};
+        var frontier: i64[>..] = [];
+        visited.insert(start, true);
+        frontier.push(start);
+        var hops: i64 = 0;
+        var found = start == target;
+        while frontier.len > 0 && !found && hops < max_hops {
+            var next: i64[>..] = [];
+            for ei in 0..g.events.len {
+                let ev = g.events[ei];
+                if ev.kind != 0 || !graph_event_live(ev, now) { continue; }
+                if !graph_csv_match(rel_filter, gblob_get(g, ev.rel_o, ev.rel_l)) { continue; }
+                let si = graph_nodes_find_key(nodes, gblob_get(g, ev.skey_o, ev.skey_l));
+                let oi = graph_nodes_find_key(nodes, gblob_get(g, ev.okey_o, ev.okey_l));
+                if si < 0 || oi < 0 { continue; }
+                var touch = -1;
+                var other = -1;
+                for fi in 0..frontier.len {
+                    if frontier[fi] == si { touch = si; other = oi; }
+                    else if frontier[fi] == oi { touch = oi; other = si; }
+                }
+                if touch < 0 || visited.contains(other) { continue; }
+                visited.insert(other, true);
+                parent.insert(other, touch);
+                pedge.insert(other, ei);
+                next.push(other);
+                if other == target { found = true; }
+            }
+            frontier.clear(); for x in next { frontier.push(x); }
+            hops++;
+        }
+        if !found {
+            graph_emit_action(action, space) { w =>
+                w.write_key("from"); w.write_string(gnode_key(nodes, nodes.nodes[start]));
+                w.write_key("to"); w.write_string(gnode_key(nodes, nodes.nodes[target]));
+                w.write_key("found"); w.write_bool(false);
+                w.write_key("status"); w.write_string("no_evidence");
+                w.write_key("hops"); w.write_int(0);
+                w.write_key("nodes"); w.write_array() {};
+                w.write_key("edges"); w.write_array() {};
+                w.write_key("max_hops"); w.write_int(max_hops);
+            };
+            return;
+        }
+        var rnodes: i64[>..] = [];
+        var redges: i64[>..] = [];
+        var cur = target;
+        while true {
+            rnodes.push(cur);
+            if cur == start { break; }
+            let p = parent.get(cur);
+            let pe = pedge.get(cur);
+            if !p || !pe { break; }
+            redges.push(pe);
+            cur = p;
+        }
+        // reverse both
+        var rev_nodes: i64[>..] = [];
+        var k = rnodes.len - 1;
+        while k >= 0 { rev_nodes.push(rnodes[k]); k--; }
+        var rev_edges: i64[>..] = [];
+        k = redges.len - 1;
+        while k >= 0 { rev_edges.push(redges[k]); k--; }
+        graph_emit_action(action, space) { w =>
+            w.write_key("from"); w.write_string(gnode_key(nodes, nodes.nodes[start]));
+            w.write_key("to"); w.write_string(gnode_key(nodes, nodes.nodes[target]));
+            w.write_key("found"); w.write_bool(true);
+            w.write_key("status"); w.write_string("evidence_found");
+            w.write_key("hops"); w.write_int(rev_edges.len);
+            w.write_key("nodes"); w.write_array() {
+                for i in 0..rev_nodes.len {
+                    graph_write_node(w, nodes, nodes.nodes[rev_nodes[i]], false, 0);
+                }
+            };
+            w.write_key("edges"); w.write_array() {
+                for i in 0..rev_edges.len {
+                    let ev = g.events[rev_edges[i]];
+                    graph_write_event(w, g, ev, graph_event_stale(g, ev));
+                }
+            };
+            w.write_key("max_hops"); w.write_int(max_hops);
+        };
+        return;
+    }
+
+    if graph_slice_eq(action, "connect") {
+        if from_arg.len == 0 { from_arg = node_arg; }
+        if from_arg.len == 0 {
+            graph_error("usage", "connect requires --from <key-or-label> [--to <key-or-label>]");
+        }
+        var nodes = GNodeList { .. };
+        graph_collect_nodes(g, now, "", "", false, 0, nodes);
+        let start = graph_node_find(nodes, from_arg);
+        var target: i64 = -1;
+        if to_arg.len > 0 { target = graph_node_find(nodes, to_arg); }
+        var found = false;
+        var selected_nodes: i64[>..] = [];
+        var selected_edges: i64[>..] = [];
+        if start >= 0 {
+            if to_arg.len == 0 {
+                // local neighborhood up to max_hops
+                var visited = dictionary<i64, bool> {};
+                visited.insert(start, true);
+                var frontier: i64[>..] = [];
+                frontier.push(start);
+                var layer: i64 = 0;
+                let mdepth = min(max_hops, depth);
+                while frontier.len > 0 && layer < mdepth {
+                    var next: i64[>..] = [];
+                    for ei in 0..g.events.len {
+                        let ev = g.events[ei];
+                        if ev.kind != 0 || !graph_event_live(ev, now) { continue; }
+                        if !graph_csv_match(rel_filter, gblob_get(g, ev.rel_o, ev.rel_l)) { continue; }
+                        let si = graph_nodes_find_key(nodes, gblob_get(g, ev.skey_o, ev.skey_l));
+                        let oi = graph_nodes_find_key(nodes, gblob_get(g, ev.okey_o, ev.okey_l));
+                        if si < 0 || oi < 0 { continue; }
+                        var touch = false;
+                        for fi in 0..frontier.len {
+                            if frontier[fi] == si || frontier[fi] == oi { touch = true; }
+                        }
+                        if !touch { continue; }
+                        selected_edges.push(ei);
+                        if !visited.contains(si) { visited.insert(si, true); next.push(si); }
+                        if !visited.contains(oi) { visited.insert(oi, true); next.push(oi); }
+                    }
+                    frontier.clear(); for x in next { frontier.push(x); }
+                    layer++;
+                }
+                if selected_edges.len > 0 {
+                    found = true;
+                    for ni in 0..nodes.nodes.len {
+                        if visited.contains(ni) { selected_nodes.push(ni); }
+                    }
+                }
+            } else if target >= 0 {
+                var visited = dictionary<i64, bool> {};
+                var parent = dictionary<i64, i64> {};
+                var pedge = dictionary<i64, i64> {};
+                var frontier: i64[>..] = [];
+                visited.insert(start, true);
+                frontier.push(start);
+                var hops: i64 = 0;
+                found = start == target;
+                while frontier.len > 0 && !found && hops < max_hops {
+                    var next: i64[>..] = [];
+                    for ei in 0..g.events.len {
+                        let ev = g.events[ei];
+                        if ev.kind != 0 || !graph_event_live(ev, now) { continue; }
+                        if !graph_csv_match(rel_filter, gblob_get(g, ev.rel_o, ev.rel_l)) { continue; }
+                        let si = graph_nodes_find_key(nodes, gblob_get(g, ev.skey_o, ev.skey_l));
+                        let oi = graph_nodes_find_key(nodes, gblob_get(g, ev.okey_o, ev.okey_l));
+                        if si < 0 || oi < 0 { continue; }
+                        var touch = -1;
+                        var other = -1;
+                        for fi in 0..frontier.len {
+                            if frontier[fi] == si { touch = si; other = oi; }
+                            else if frontier[fi] == oi { touch = oi; other = si; }
+                        }
+                        if touch < 0 || visited.contains(other) { continue; }
+                        visited.insert(other, true);
+                        parent.insert(other, touch);
+                        pedge.insert(other, ei);
+                        next.push(other);
+                        if other == target { found = true; }
+                    }
+                    frontier.clear(); for x in next { frontier.push(x); }
+                    hops++;
+                }
+                if found {
+                    var cur = target;
+                    while true {
+                        selected_nodes.push(cur);
+                        if cur == start { break; }
+                        let p = parent.get(cur);
+                        let pe = pedge.get(cur);
+                        if !p || !pe { break; }
+                        selected_edges.push(pe);
+                        cur = p;
+                    }
+                    var rn: i64[>..] = [];
+                    var k = selected_nodes.len - 1;
+                    while k >= 0 { rn.push(selected_nodes[k]); k--; }
+                    selected_nodes.clear(); for x in rn { selected_nodes.push(x); }
+                    var re: i64[>..] = [];
+                    k = selected_edges.len - 1;
+                    while k >= 0 { re.push(selected_edges[k]); k--; }
+                    selected_edges.clear(); for x in re { selected_edges.push(x); }
+                }
+            }
+        }
+        if found {
+            graph_emit_action(action, space) { w =>
+                w.write_key("status"); w.write_string("evidence_found");
+                w.write_key("connected"); w.write_bool(true);
+                w.write_key("local_first"); w.write_bool(true);
+                w.write_key("engine_calls"); w.write_int(0);
+                w.write_key("from"); w.write_string(if start >= 0 { gnode_key(nodes, nodes.nodes[start]) } else { from_arg });
+                if to_arg.len > 0 { w.write_key("to"); w.write_string(to_arg); }
+                w.write_key("nodes"); w.write_array() {
+                    for i in 0..selected_nodes.len {
+                        graph_write_node(w, nodes, nodes.nodes[selected_nodes[i]], false, 0);
+                    }
+                };
+                w.write_key("edges"); w.write_array() {
+                    for i in 0..selected_edges.len {
+                        let ev = g.events[selected_edges[i]];
+                        graph_write_event(w, g, ev, graph_event_stale(g, ev));
+                    }
+                };
+            };
+            return;
+        }
+        // no local evidence: never infer a negative unless explicitly complete.
+        if record_negative {
+            if !analysis_complete {
+                graph_error("analysis_incomplete", "no_evidence is only recorded after complete analysis; pass --complete");
+            }
+            if start < 0 || target < 0 || to_arg.len == 0 {
+                graph_error("node_not_found", "recording no_evidence requires existing --from and --to nodes");
+            }
+            var inp = GInput { .. };
+            inp.kind = 1;
+            inp.rel.append("no_evidence");
+            gs_set_str(inp.subj, gnode_label(nodes, nodes.nodes[start]));
+            gs_set_str(inp.skey, gnode_key(nodes, nodes.nodes[start]));
+            gs_set_str(inp.stype, gnode_type(nodes, nodes.nodes[start]));
+            gs_set_str(inp.obj, gnode_label(nodes, nodes.nodes[target]));
+            gs_set_str(inp.okey, gnode_key(nodes, nodes.nodes[target]));
+            gs_set_str(inp.otype, gnode_type(nodes, nodes.nodes[target]));
+            gs_set_str(inp.source_root, "");
+            gs_set_str(inp.source_path, "");
+            inp.expires_at = now + ttl;
+            let before = g.events.len;
+            let ok = graph_add_event(g, inp);
+            var neg_id = "";
+            var neg_idx: i64 = -1;
+            if ok && g.events.len > before {
+                neg_idx = g.events.len - 1;
+                neg_id = "recorded";
+            }
+            graph_emit_action(action, space) { w =>
+                w.write_key("status"); w.write_string(if ok { "no_evidence_recorded" } else { "no_evidence" });
+                w.write_key("connected"); w.write_bool(false);
+                w.write_key("local_first"); w.write_bool(true);
+                w.write_key("engine_calls"); w.write_int(0);
+                w.write_key("from"); w.write_string(gnode_key(nodes, nodes.nodes[start]));
+                w.write_key("to"); w.write_string(gnode_key(nodes, nodes.nodes[target]));
+                w.write_key("recorded"); w.write_bool(ok);
+                w.write_key("negative_ttl"); w.write_int(ttl);
+                w.write_key("expires_at"); w.write_int(now + ttl);
+                if neg_idx >= 0 {
+                    w.write_key("negative_evidence");
+                    graph_write_event(w, g, g.events[neg_idx], false);
+                }
+                w.write_key("nodes"); w.write_array() {};
+                w.write_key("edges"); w.write_array() {};
+            };
+            return;
+        }
+        graph_emit_action(action, space) { w =>
+            w.write_key("status"); w.write_string("no_evidence");
+            w.write_key("connected"); w.write_bool(false);
+            w.write_key("local_first"); w.write_bool(true);
+            w.write_key("engine_calls"); w.write_int(0);
+            w.write_key("from"); w.write_string(if start >= 0 { gnode_key(nodes, nodes.nodes[start]) } else { from_arg });
+            if to_arg.len > 0 { w.write_key("to"); w.write_string(to_arg); }
+            w.write_key("retrieval"); w.write_object() {
+                w.write_key("engine"); w.write_string("zword");
+                w.write_key("status"); w.write_string("zword_unavailable");
+                w.write_key("available"); w.write_bool(false);
+                w.write_key("skipped"); w.write_bool(true);
+                w.write_key("reason"); w.write_string("binary lens not configured; no negative evidence recorded");
+            };
+            w.write_key("negative_evidence_recorded"); w.write_bool(false);
+            w.write_key("nodes"); w.write_array() {};
+            w.write_key("edges"); w.write_array() {};
+        };
+        return;
+    }
+
+    if graph_slice_eq(action, "contradictions") {
+        var count: i64 = 0;
+        var truncated = false;
+        // We need to stream items; build JSON string? Easier precompute pairs.
+        // Use arrays of (kind, ev1, ev2).
+        var c_rule: i32[>..] = [];
+        var c_a: i64[>..] = [];
+        var c_b: i64[>..] = [];
+        for i in 0..g.events.len {
+            let ev = g.events[i];
+            if ev.kind != 0 || !graph_event_live(ev, now) { continue; }
+            if graph_slice_eq(gblob_get(g, ev.rel_o, ev.rel_l), "contradicts") {
+                if c_rule.len < limit {
+                    c_rule.push(0); c_a.push(i); c_b.push(-1);
+                } else { truncated = true; }
+            }
+        }
+        // live no_evidence vs positive relation sharing endpoints (either order)
+        for i in 0..g.events.len {
+            let nev = g.events[i];
+            if nev.kind != 1 || !graph_event_live(nev, now) { continue; }
+            for j in 0..g.events.len {
+                let pev = g.events[j];
+                if pev.kind != 0 || !graph_event_live(pev, now) { continue; }
+                let pr = gblob_get(g, pev.rel_o, pev.rel_l);
+                if !graph_positive_relation(pr) { continue; }
+                let same = (graph_key_eq_ev(g, nev.skey_o, nev.skey_l, pev.skey_o, pev.skey_l) &&
+                            graph_key_eq_ev(g, nev.okey_o, nev.okey_l, pev.okey_o, pev.okey_l)) ||
+                           (graph_key_eq_ev(g, nev.skey_o, nev.skey_l, pev.okey_o, pev.okey_l) &&
+                            graph_key_eq_ev(g, nev.okey_o, nev.okey_l, pev.skey_o, pev.skey_l));
+                if !same { continue; }
+                if c_rule.len < limit {
+                    c_rule.push(1); c_a.push(i); c_b.push(j);
+                } else { truncated = true; }
+            }
+        }
+        // functional same_as conflicting claims
+        for i in 0..g.events.len {
+            let aev = g.events[i];
+            if aev.kind != 0 || !graph_event_live(aev, now) { continue; }
+            if !graph_slice_eq(gblob_get(g, aev.rel_o, aev.rel_l), "same_as") { continue; }
+            for j in i + 1..g.events.len {
+                let bev = g.events[j];
+                if bev.kind != 0 || !graph_event_live(bev, now) { continue; }
+                if !graph_slice_eq(gblob_get(g, bev.rel_o, bev.rel_l), "same_as") { continue; }
+                if !graph_key_eq_ev(g, aev.skey_o, aev.skey_l, bev.skey_o, bev.skey_l) { continue; }
+                if graph_key_eq_ev(g, aev.okey_o, aev.okey_l, bev.okey_o, bev.okey_l) { continue; }
+                if c_rule.len < limit {
+                    c_rule.push(2); c_a.push(i); c_b.push(j);
+                } else { truncated = true; }
+            }
+        }
+        count = c_rule.len;
+        graph_emit_action(action, space) { w =>
+            w.write_key("count"); w.write_int(count);
+            w.write_key("truncated"); w.write_bool(truncated);
+            w.write_key("contradictions"); w.write_array() {
+                for k in 0..count {
+                    w.write_object() {
+                        w.write_key("rule");
+                        if c_rule[k] == 0 { w.write_string("explicit_contradicts"); }
+                        else if c_rule[k] == 1 { w.write_string("no_evidence_conflict"); }
+                        else { w.write_string("functional_same_as_conflict"); }
+                        w.write_key("evidence"); w.write_array() {
+                            let ea = g.events[c_a[k]];
+                            graph_write_event(w, g, ea, ea.kind == 0 && graph_event_stale(g, ea));
+                            if c_b[k] >= 0 {
+                                let eb = g.events[c_b[k]];
+                                graph_write_event(w, g, eb, eb.kind == 0 && graph_event_stale(g, eb));
+                            }
+                        };
+                    };
+                }
+            };
+        };
+        return;
+    }
+
+    if graph_slice_eq(action, "diff") {
+        var new_edges: i64[>..] = [];
+        var stale_edges: i64[>..] = [];
+        for i in 0..g.events.len {
+            let ev = g.events[i];
+            if ev.kind != 0 || !graph_event_live(ev, now) { continue; }
+            if use_since && ev.observed_at < since { continue; }
+            let rel = gblob_get(g, ev.rel_o, ev.rel_l);
+            if graph_event_stale(g, ev) || graph_slice_eq(rel, "stale") {
+                stale_edges.push(i);
+            } else if !use_since || ev.observed_at >= since {
+                new_edges.push(i);
+            }
+        }
+        let total_n = new_edges.len;
+        let total_s = stale_edges.len;
+        let lim_n = min(limit, total_n);
+        let lim_s = min(limit, total_s);
+        graph_emit_action(action, space) { w =>
+            w.write_key("since"); w.write_int(since);
+            w.write_key("new_count"); w.write_int(total_n);
+            w.write_key("stale_count"); w.write_int(total_s);
+            w.write_key("new_edges"); w.write_array() {
+                for i in 0..lim_n {
+                    let ev = g.events[new_edges[i]];
+                    graph_write_event(w, g, ev, false);
+                }
+            };
+            w.write_key("stale_edges"); w.write_array() {
+                for i in 0..lim_s {
+                    let ev = g.events[stale_edges[i]];
+                    graph_write_event(w, g, ev, true);
+                }
+            };
+            w.write_key("truncated"); w.write_bool(total_n > lim_n || total_s > lim_s);
+        };
+        return;
+    }
+
+    if graph_slice_eq(action, "export") {
+        if !graph_slice_eq(fmt_arg, "json") && !graph_slice_eq(fmt_arg, "jsonl") &&
+           !graph_slice_eq(fmt_arg, "mermaid") {
+            graph_error("usage", "--format expects json, jsonl, or mermaid");
+        }
+        if graph_slice_eq(fmt_arg, "jsonl") {
+            var out: u8[>..] = [];
+            for i in 0..g.events.len {
+                graph_ev_json(g, g.events[i], out);
+                out.push('\n');
+            }
+            write_stdout(out);
+            return;
+        }
+        var nodes = GNodeList { .. };
+        graph_collect_nodes(g, now, "", "", false, 0, nodes);
+        var edges: i64[>..] = [];
+        for i in 0..g.events.len {
+            let ev = g.events[i];
+            if ev.kind != 0 || !graph_event_live(ev, now) { continue; }
+            edges.push(i);
+        }
+        if graph_slice_eq(fmt_arg, "mermaid") {
+            var idx = dictionary<const u8[:], i64> {};
+            for ni in 0..nodes.nodes.len {
+                idx.insert(gnode_key(nodes, nodes.nodes[ni]), ni);
+            }
+            let ln = min(limit, nodes.nodes.len);
+            let le = min(limit, edges.len);
+            var out: u8[>..] = [];
+            out.append("graph LR\n");
+            for ni in 0..ln {
+                out.append("  n"); append_dec(out, ni);
+                out.append("[\"");
+                for b in gnode_label(nodes, nodes.nodes[ni]) {
+                    if b == '"' { out.push('\''); } else { out.push(b); }
+                }
+                out.append("\"]\n");
+            }
+            for k in 0..le {
+                let ev = g.events[edges[k]];
+                let si = idx.get(gblob_get(g, ev.skey_o, ev.skey_l));
+                let oi = idx.get(gblob_get(g, ev.okey_o, ev.okey_l));
+                if !si || !oi { continue; }
+                out.append("  n"); append_dec(out, si);
+                out.append(" -->|");
+                out.append(gblob_get(g, ev.rel_o, ev.rel_l));
+                out.append("| n"); append_dec(out, oi);
+                out.push('\n');
+            }
+            write_stdout(out);
+            return;
+        }
+        let total_n = nodes.nodes.len;
+        let total_e = edges.len;
+        let lim_n = min(limit, total_n);
+        let lim_e = min(limit, total_e);
+        graph_emit_action(action, space) { w =>
+            w.write_key("format"); w.write_string("json");
+            w.write_key("nodes"); w.write_array() {
+                for i in 0..lim_n { graph_write_node(w, nodes, nodes.nodes[i], false, 0); }
+            };
+            w.write_key("edges"); w.write_array() {
+                for i in 0..lim_e {
+                    let ev = g.events[edges[i]];
+                    graph_write_event(w, g, ev, graph_event_stale(g, ev));
+                }
+            };
+            w.write_key("node_total"); w.write_int(total_n);
+            w.write_key("edge_total"); w.write_int(total_e);
+            w.write_key("events_total"); w.write_int(g.events.len);
+            w.write_key("truncated"); w.write_bool(total_n > lim_n || total_e > lim_e);
+        };
+        return;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5824,11 +7852,15 @@ fn main() {
     if a.len < 2 { emit_error("usage", "usage: gprobe index|query|patch <root> ..."); }
     let cmd = a[1];
     if cmd == "version" {
-        print("gprobe 1.8 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, fix-sibling patch search, explainable drift diff, cross-language role shapes, agent context and receipts, delta index sidecar, MCP stdio, advisory bloom prefilter)");
+        print("gprobe 1.9 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, fix-sibling patch search, explainable drift diff, cross-language role shapes, agent context and receipts, delta index sidecar, headless evidence graph gprobe.graph.v1, advisory bloom prefilter)");
+        return;
+    }
+    if cmd == "graph" {
+        graph_main(copy(a));
         return;
     }
     if cmd != "index" && cmd != "query" && cmd != "patch" {
-        emit_error("usage", "unknown command; expected index, query, patch, or version");
+        emit_error("usage", "unknown command; expected index, query, patch, graph, or version");
     }
 
     var kw = dictionary<const u8[:], u32> {};
@@ -5886,6 +7918,9 @@ fn main() {
     var context_set = false;
     var receipt_flag = false;
     var format_ansi = false;
+    var graph_on = false;
+    var graph_seen = false;
+    var graph_space_arg: const u8[:] = "";
     var i = 2;
     while i < a.len {
         let arg = a[i];
@@ -5982,6 +8017,19 @@ fn main() {
         } else if arg == "--receipt" {
             receipt_flag = true;
             i++;
+        } else if arg == "--graph" && i + 1 < a.len {
+            graph_seen = true;
+            if a[i + 1] == "on" {
+                graph_on = true;
+            } else if a[i + 1] == "off" {
+                graph_on = false;
+            } else {
+                emit_error("usage", "--graph expects on or off");
+            }
+            i += 2;
+        } else if arg == "--graph-space" && i + 1 < a.len {
+            graph_space_arg = a[i + 1];
+            i += 2;
         } else if arg == "--per-file" && i + 1 < a.len {
             let pf, ok = parse_int(a[i + 1]);
             if !ok || pf < 1 || pf > 100 {
@@ -5993,7 +8041,8 @@ fn main() {
         } else if arg == "--query" || arg == "--cache" || arg == "--top" ||
                   arg == "--min-shape" || arg == "--min-score" || arg == "--mode" ||
                   arg == "--before" || arg == "--after" ||
-                  arg == "--format" || arg == "--per-file" || arg == "--context" {
+                  arg == "--format" || arg == "--per-file" || arg == "--context" ||
+                  arg == "--graph" || arg == "--graph-space" {
             emit_error("usage", "option requires a value");
         } else if arg.len > 0 && arg[0] == '-' {
             emit_error("usage", "unknown option");
@@ -6037,6 +8086,22 @@ fn main() {
     }
     if receipt_flag && cmd == "index" {
         emit_error("usage", "--receipt is only valid with query or patch");
+    }
+    if graph_seen && cmd == "index" {
+        emit_error("usage", "--graph is only valid with query or patch");
+    }
+    if graph_on {
+        if graph_space_arg.len == 0 {
+            emit_error("usage", "--graph on requires --graph-space <name>");
+        }
+        if !graph_space_valid(graph_space_arg) {
+            emit_error("usage", "--graph-space expects 1..32 chars from letters, digits, dot, underscore or hyphen");
+        }
+        if format_ansi {
+            emit_error("usage", "--graph on requires JSON output");
+        }
+    } else if graph_space_arg.len > 0 {
+        emit_error("usage", "--graph-space requires --graph on");
     }
     if delta_flag && cmd != "index" {
         emit_error("usage", "--delta is only valid with index");
@@ -6338,6 +8403,15 @@ fn main() {
     var idx_snap: u8[>..] = [];
     idx_snap.append("fnv64:");
     append_hex64(idx_snap, idx_hash);
+    var g = Graph { .. };
+    var graph_ok = false;
+    var graph_ingested: i64 = 0;
+    if graph_on {
+        graph_ensure_dirs(graph_space_arg);
+        graph_load(g, graph_space_arg);
+        graph_ok = true;
+    }
+    let root_hash = graph_root_hash(root, idx_hash);
 
     var bloom_cache = BloomCache { .. };
     load_bloom_cache(cache_path, root, bloom_cache);
@@ -6364,6 +8438,16 @@ fn main() {
             else if a.fid != b.fid { a.fid < b.fid }
             else { a.line < b.line }
         };
+        if graph_on {
+            let qname = if has_diff { diff_arg } else { after_arg };
+            var ptext: u8[>..] = [];
+            ptext.append(p_before); ptext.append(p_after);
+            let qkey = graph_query_identity("patch", qname, patch_source, ptext[0..ptext.len]);
+            graph_ingested = graph_ingest_patch(g, root, root_hash[0..root_hash.len],
+                                                idx_snap[0..idx_snap.len],
+                                                qkey[0..qkey.len], qname, pout,
+                                                min(top, pout.matches.len));
+        }
         let elapsed_ms = ((clock_ns() - t0) as f64) / 1000000.0;
         var out: u8[>..] = [];
         var w = json::Writer { out: out, .. };
@@ -6448,6 +8532,10 @@ fn main() {
                 w.write_key("returned"); w.write_int(min(top, pout.matches.len));
                 w.write_key("elapsed_ms"); w.write_number(elapsed_ms);
             };
+            if graph_on {
+                w.write_key("graph");
+                graph_write_summary(w, g, graph_space_arg, graph_ingested, graph_ok);
+            }
         };
         out.push('\n');
         write_stdout(out);
@@ -6465,6 +8553,13 @@ fn main() {
             else if a.run != b.run { a.run < b.run }
             else { a.fid < b.fid }
         };
+        if graph_on {
+            let qkey = graph_query_identity("pattern", qpath, "", qtext[0..qtext.len]);
+            graph_ingested = graph_ingest_pattern(g, root, root_hash[0..root_hash.len],
+                                                  idx_snap[0..idx_snap.len],
+                                                  qkey[0..qkey.len], qpath, pat,
+                                                  min(top, pat.matches.len));
+        }
         let elapsed_ms = ((clock_ns() - t0) as f64) / 1000000.0;
         var out: u8[>..] = [];
         var w = json::Writer { out: out, .. };
@@ -6567,6 +8662,10 @@ fn main() {
                 w.write_key("returned"); w.write_int(min(top, pat.matches.len));
                 w.write_key("elapsed_ms"); w.write_number(elapsed_ms);
             };
+            if graph_on {
+                w.write_key("graph");
+                graph_write_summary(w, g, graph_space_arg, graph_ingested, graph_ok);
+            }
         };
         out.push('\n');
         write_stdout(out);
@@ -6590,6 +8689,13 @@ fn main() {
             else if a.dot != b.dot { a.dot > b.dot }
             else { a.fid < b.fid }
         };
+        if graph_on {
+            let qkey = graph_query_identity("semantic", qpath, "", qtext[0..qtext.len]);
+            graph_ingested = graph_ingest_semantic(g, root, root_hash[0..root_hash.len],
+                                                   idx_snap[0..idx_snap.len],
+                                                   qkey[0..qkey.len], qpath, sem,
+                                                   min(top, sem.matches.len));
+        }
         let elapsed_ms = ((clock_ns() - t0) as f64) / 1000000.0;
         var out: u8[>..] = [];
         var w = json::Writer { out: out, .. };
@@ -6681,6 +8787,10 @@ fn main() {
                 w.write_key("returned"); w.write_int(min(top, sem.matches.len));
                 w.write_key("elapsed_ms"); w.write_number(elapsed_ms);
             };
+            if graph_on {
+                w.write_key("graph");
+                graph_write_summary(w, g, graph_space_arg, graph_ingested, graph_ok);
+            }
         };
         out.push('\n');
         write_stdout(out);
@@ -6745,6 +8855,14 @@ fn main() {
         else { a.line < b.line }
     };
 
+    if graph_on {
+        let extra = if cross_language { "cross_language" } else { "structural" };
+        let qkey = graph_query_identity("structural", qpath, extra, qtext[0..qtext.len]);
+        graph_ingested = graph_ingest_structural(g, root, root_hash[0..root_hash.len],
+                                                 idx_snap[0..idx_snap.len],
+                                                 qkey[0..qkey.len], qpath, qout,
+                                                 min(top, qout.matches.len));
+    }
     let elapsed_ms = ((clock_ns() - t0) as f64) / 1000000.0;
     if format_ansi {
         var aout: u8[>..] = [];
@@ -6984,6 +9102,10 @@ fn main() {
             w.write_key("returned"); w.write_int(min(top, qout.matches.len));
             w.write_key("elapsed_ms"); w.write_number(elapsed_ms);
         };
+        if graph_on {
+            w.write_key("graph");
+            graph_write_summary(w, g, graph_space_arg, graph_ingested, graph_ok);
+        }
     };
     out.push('\n');
     write_stdout(out);
