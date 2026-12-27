@@ -25,6 +25,19 @@ vendored in this repository:
   licensed separately and is not included in this repository.
 - The plugin's import of `@opencode/plugin` does not redistribute OpenCode.
 
+## zword (optional external engine)
+
+- Project: zword (`https://github.com/sai2fast/zword`)
+- License: Apache License 2.0 (see the zword repository's `LICENSE` file)
+- Relationship: zword is an optional, external reverse-engineering CLI that
+  `gprobe zword` may discover through `ZWORD_BIN` or `PATH`. It is **not**
+  vendored, linked, or distributed with gprobe, and no zword source code is
+  included in this repository. gprobe invokes it only through an argv-only
+  read/analysis command allowlist with an isolated store and bounded process
+  adapter; gprobe's source index/query/patch/graph features work without it.
+  If you install or redistribute zword, follow zword's own Apache-2.0 license
+  and notices.
+
 ## Tools and systems cited for comparison
 
 `ripgrep`, GNU `grep`, `find`, Zoekt, ast-grep, Comby, Siamese, PMD CPD,

@@ -34,13 +34,45 @@ extern fn gs_lstat(path: const u8[:], size_out: i64&, mtime_out: i64&,
                    ctime_out: i64&, kind_out: i32&, err_out: i32&) -> i32;
 extern fn gs_graph_append(path: const u8[:], line: const u8[:], max_bytes: i64) -> i32;
 extern fn gs_graph_write(path: const u8[:], data: const u8[:]) -> i32;
+extern fn gs_proc_run(argv: const u8[:], input: const u8[:], timeout_ms: i64,
+                      max_out: i64, max_err: i64,
+                      out: u8[>..]&, err: u8[>..]&,
+                      exit_out: i32&, timed_out_out: i32&,
+                      out_truncated_out: i32&, err_truncated_out: i32&) -> i32;
 
-let GPROBE_VERSION = "1.9";
+let GPROBE_VERSION = "1.10";
 let GRAPH_SCHEMA = "gprobe.graph.v1";
 let GRAPH_MAX_BYTES = 524288;
 let GRAPH_MAX_EVENTS = 1200;
 let GRAPH_MAX_QUERY_EVENTS = 200;
 let GRAPH_DEFAULT_NEG_TTL = 86400;
+let ZWORD_SCHEMA = "gprobe.zword.v1";
+let ZWORD_MIN_VERSION = "0.2.6";
+let ZWORD_PROBE_TIMEOUT_MS = 3000;
+let ZWORD_CALL_TIMEOUT_MS = 30000;
+let ZWORD_MAX_STDOUT = 262144;
+let ZWORD_MAX_STDERR = 8192;
+let ZWORD_MAX_ARG_BYTES = 4096;
+let ZWORD_MAX_ARGS = 64;
+let ZWORD_MAX_ARGV_BYTES = 65536;
+let ZW_CAP_IMPORT = 1;
+let ZW_CAP_FUNCTIONS = 2;
+let ZW_CAP_DECOMPILE = 4;
+let ZW_CAP_CALLERS = 8;
+let ZW_CAP_CALLEES = 16;
+let ZW_CAP_XREFS = 32;
+let ZW_CAP_FIND_STRING = 64;
+let ZW_CAP_FIND_FUNCTION = 128;
+let ZW_CAP_FUNCTION_AT = 256;
+let ZW_CAP_DIFF = 512;
+let ZW_CAP_SOURCE_IMPORT = 1024;
+let ZW_CAP_SOURCE_INVENTORY = 2048;
+let ZW_CAP_SOURCE_SEARCH = 4096;
+let ZW_CAP_SOURCE_READ = 8192;
+let ZW_CAP_SOURCE_BUILD_SYMBOLS = 16384;
+let ZW_CAP_SOURCE_SYMBOLS = 32768;
+let ZW_CAP_REQUIRED_MASK = 1023;
+let ZW_CAP_SOURCE_MASK = 64512;
 
 let KGRAM = 5;
 let WINNOW = 10;
@@ -7628,6 +7660,747 @@ fn graph_main(a: u8[:][>..]) {
 }
 
 // ---------------------------------------------------------------------------
+// Phase 2: optional zword binary-lens bridge (process adapter + compatibility)
+// ---------------------------------------------------------------------------
+// zword stays external and optional.  This bridge only discovers an installed
+// executable (ZWORD_BIN, else PATH), checks an explicit version/capability
+// contract, and invokes an argv-only allowlist of read/analysis commands with
+// an isolated store under the gprobe cache.  It never uses a shell and never
+// records graph negative evidence from partial/preparing/unsupported/failed/
+// busy responses.
+
+root struct ZWCmd {
+    blob: u8[>..] = [],
+    argc: i64 = 0,
+    ok: bool = true,
+}
+
+root struct ZWordInfo {
+    checked: bool = false,
+    available: bool = false,
+    compatible: bool = false,
+    caps_probed: bool = false,
+    binary: u8[>..] = [],
+    discovered_via: u8[>..] = [],
+    version: u8[>..] = [],
+    version_major: i64 = 0,
+    version_minor: i64 = 0,
+    version_patch: i64 = 0,
+    store: u8[>..] = [],
+    status: u8[>..] = [],
+    reason: u8[>..] = [],
+    caps: i64 = 0,
+    probe_ms: f64 = 0.0,
+}
+
+root struct ZWordRun {
+    status: u8[>..] = [],
+    reason: u8[>..] = [],
+    command: u8[>..] = [],
+    stdout: u8[>..] = [],
+    stderr: u8[>..] = [],
+    engine_status: u8[>..] = [],
+    exit_code: i32 = -1,
+    proc_rc: i32 = 2,
+    timed_out: bool = false,
+    out_truncated: bool = false,
+    err_truncated: bool = false,
+    has_json: bool = false,
+}
+
+fn zw_is_ws(c: u8) -> bool {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+fn zw_trim_bounds(s: const u8[:]) -> i64, i64 {
+    var a = 0;
+    var b = s.len;
+    while a < b && zw_is_ws(s[a]) { a++; }
+    while b > a && zw_is_ws(s[b - 1]) { b--; }
+    return a, b;
+}
+
+fn zw_copy_trimmed_cap(dst: u8[>..]&, src: const u8[:], cap: i64) {
+    dst.clear();
+    let a, b = zw_trim_bounds(src);
+    var n = b - a;
+    if n > cap { n = cap; }
+    for i in 0..n { dst.push(src[a + i]); }
+}
+
+fn zw_reset_run(run: ZWordRun&) {
+    run.status.clear();
+    run.reason.clear();
+    run.command.clear();
+    run.stdout.clear();
+    run.stderr.clear();
+    run.engine_status.clear();
+    run.exit_code = -1;
+    run.proc_rc = 2;
+    run.timed_out = false;
+    run.out_truncated = false;
+    run.err_truncated = false;
+    run.has_json = false;
+}
+
+fn zw_cmd_start(c: ZWCmd&, first: const u8[:]) {
+    c.blob.clear();
+    c.argc = 0;
+    c.ok = true;
+    zw_cmd_push(c, first);
+}
+
+fn zw_cmd_push(c: ZWCmd&, arg: const u8[:]) {
+    if !c.ok { return; }
+    if arg.len == 0 || arg.len > ZWORD_MAX_ARG_BYTES ||
+       c.argc >= ZWORD_MAX_ARGS - 1 ||
+       c.blob.len + arg.len + 1 > ZWORD_MAX_ARGV_BYTES {
+        c.ok = false;
+        return;
+    }
+    for b in arg { c.blob.push(b); }
+    c.blob.push(0);
+    c.argc++;
+}
+
+fn zword_store_dir() -> u8[>..] {
+    var out = graph_cache_base();
+    out.append("/zword");
+    return out;
+}
+
+fn zword_ensure_store() {
+    let base = graph_cache_base();
+    if !is_dir(base) { make_dir(base); }
+    let store = zword_store_dir();
+    if !is_dir(store) { make_dir(store); }
+}
+
+fn zw_exec_cmd(bin: const u8[:], c: const ZWCmd&, timeout_ms: i64,
+               max_out: i64, max_err: i64, run: ZWordRun&) {
+    zw_reset_run(run);
+    if bin.len == 0 || c.blob.len == 0 || !c.ok ||
+       bin.len + 1 + c.blob.len > ZWORD_MAX_ARGV_BYTES {
+        gs_set_str(run.status, "zword_failed");
+        gs_set_str(run.reason, "invalid zword command or argument");
+        run.proc_rc = 2;
+        return;
+    }
+    var argv: u8[>..] = [];
+    for b in bin { argv.push(b); }
+    argv.push(0);
+    for b in c.blob { argv.push(b); }
+    var ex: i32 = -1;
+    var timed: i32 = 0;
+    var otr: i32 = 0;
+    var etr: i32 = 0;
+    let rc = gs_proc_run(argv, "", timeout_ms, max_out, max_err,
+                         run.stdout, run.stderr, ex, timed, otr, etr);
+    run.proc_rc = rc;
+    run.exit_code = ex;
+    run.timed_out = timed != 0;
+    run.out_truncated = otr != 0;
+    run.err_truncated = etr != 0;
+    if rc == 1 || timed != 0 {
+        gs_set_str(run.status, "zword_timeout");
+        gs_set_str(run.reason, "zword command timed out");
+    } else if rc != 0 {
+        gs_set_str(run.status, "zword_failed");
+        if run.stderr.len > 0 { zw_copy_trimmed_cap(run.reason, run.stderr, 512); }
+        if run.reason.len == 0 { gs_set_str(run.reason, "could not launch zword"); }
+    } else if otr != 0 || etr != 0 {
+        gs_set_str(run.status, "zword_output_capped");
+        gs_set_str(run.reason, "zword output exceeded the bridge cap");
+    } else if ex == 127 && run.stdout.len == 0 {
+        gs_set_str(run.status, "zword_unavailable");
+        gs_set_str(run.reason, "zword executable not found or could not be launched");
+    } else if ex != 0 {
+        gs_set_str(run.status, "zword_failed");
+        if run.stderr.len > 0 { zw_copy_trimmed_cap(run.reason, run.stderr, 512); }
+        if run.reason.len == 0 { gs_set_str(run.reason, "zword exited with a non-zero status"); }
+    } else {
+        gs_set_str(run.status, "ok");
+        gs_set_str(run.reason, "");
+    }
+}
+
+fn zw_parse_uint_part(s: const u8[:], at: i64, limit: i64) -> i64, i64, bool {
+    if at >= limit || s[at] < '0' || s[at] > '9' { return 0, at, false; }
+    var v: i64 = 0;
+    var pos = at;
+    var digits = 0;
+    while pos < limit && s[pos] >= '0' && s[pos] <= '9' {
+        if digits >= 6 { return 0, pos, false; }
+        v = v * 10 + (s[pos] - '0');
+        pos++;
+        digits++;
+    }
+    return v, pos, true;
+}
+
+fn zw_version_parse(raw: const u8[:], ver: u8[>..]&,
+                    maj_out: i64&, min_out: i64&, pat_out: i64&) -> bool {
+    ver.clear();
+    maj_out = 0;
+    min_out = 0;
+    pat_out = 0;
+    var a, b = zw_trim_bounds(raw);
+    if a >= b { return false; }
+    if b - a >= 5 && graph_slice_eq(raw[a..a + 5], "zword") {
+        if a + 5 >= b || zw_is_ws(raw[a + 5]) {
+            a += 5;
+            while a < b && (raw[a] == ' ' || raw[a] == '\t') { a++; }
+        }
+    }
+    let start = a;
+    let v1, p1, ok1 = zw_parse_uint_part(raw, a, b);
+    if !ok1 || p1 >= b || raw[p1] != '.' { return false; }
+    let v2, p2, ok2 = zw_parse_uint_part(raw, p1 + 1, b);
+    if !ok2 || p2 >= b || raw[p2] != '.' { return false; }
+    let v3, p3, ok3 = zw_parse_uint_part(raw, p2 + 1, b);
+    if !ok3 || p3 != b { return false; }
+    maj_out = v1;
+    min_out = v2;
+    pat_out = v3;
+    for i in start..b { ver.push(raw[i]); }
+    return true;
+}
+
+fn zw_help_has_command(help: const u8[:], name: const u8[:]) -> bool {
+    var i = 0;
+    while i < help.len {
+        var j = i;
+        while j < help.len && (help[j] == ' ' || help[j] == '\t') { j++; }
+        var k = j;
+        while k < help.len && !zw_is_ws(help[k]) { k++; }
+        if k - j == name.len && graph_slice_eq(help[j..k], name) {
+            return true;
+        }
+        i = k;
+        while i < help.len && help[i] != '\n' { i++; }
+        if i < help.len { i++; }
+    }
+    return false;
+}
+
+fn zw_command_bit(name: const u8[:]) -> i64 {
+    if graph_slice_eq(name, "import") { return ZW_CAP_IMPORT; }
+    if graph_slice_eq(name, "functions") { return ZW_CAP_FUNCTIONS; }
+    if graph_slice_eq(name, "decompile") { return ZW_CAP_DECOMPILE; }
+    if graph_slice_eq(name, "callers") { return ZW_CAP_CALLERS; }
+    if graph_slice_eq(name, "callees") { return ZW_CAP_CALLEES; }
+    if graph_slice_eq(name, "xrefs") { return ZW_CAP_XREFS; }
+    if graph_slice_eq(name, "find-string") { return ZW_CAP_FIND_STRING; }
+    if graph_slice_eq(name, "find-function") { return ZW_CAP_FIND_FUNCTION; }
+    if graph_slice_eq(name, "function-at") { return ZW_CAP_FUNCTION_AT; }
+    if graph_slice_eq(name, "diff") { return ZW_CAP_DIFF; }
+    if graph_slice_eq(name, "source-import") { return ZW_CAP_SOURCE_IMPORT; }
+    if graph_slice_eq(name, "source-inventory") { return ZW_CAP_SOURCE_INVENTORY; }
+    if graph_slice_eq(name, "source-search") { return ZW_CAP_SOURCE_SEARCH; }
+    if graph_slice_eq(name, "source-read") { return ZW_CAP_SOURCE_READ; }
+    if graph_slice_eq(name, "source-build-symbols") { return ZW_CAP_SOURCE_BUILD_SYMBOLS; }
+    if graph_slice_eq(name, "source-symbols") { return ZW_CAP_SOURCE_SYMBOLS; }
+    return 0;
+}
+
+fn zw_command_allowed(name: const u8[:]) -> bool {
+    return zw_command_bit(name) != 0;
+}
+
+fn zw_arg_is_store_override(arg: const u8[:]) -> bool {
+    if graph_slice_eq(arg, "--store") { return true; }
+    if arg.len >= 8 && graph_slice_eq(arg[0..8], "--store=") { return true; }
+    return false;
+}
+
+fn zw_blob_has_store_override(blob: const u8[:]) -> bool {
+    var pos = 0;
+    while pos < blob.len {
+        var end = pos;
+        while end < blob.len && blob[end] != 0 { end++; }
+        if end > pos && zw_arg_is_store_override(blob[pos..end]) { return true; }
+        pos = end + 1;
+    }
+    return false;
+}
+
+fn zw_append_missing_caps(out: u8[>..]&, caps: i64) {
+    if (caps & ZW_CAP_IMPORT) == 0 { if out.len > 0 { out.push(','); } out.append("import"); }
+    if (caps & ZW_CAP_FUNCTIONS) == 0 { if out.len > 0 { out.push(','); } out.append("functions"); }
+    if (caps & ZW_CAP_DECOMPILE) == 0 { if out.len > 0 { out.push(','); } out.append("decompile"); }
+    if (caps & ZW_CAP_CALLERS) == 0 { if out.len > 0 { out.push(','); } out.append("callers"); }
+    if (caps & ZW_CAP_CALLEES) == 0 { if out.len > 0 { out.push(','); } out.append("callees"); }
+    if (caps & ZW_CAP_XREFS) == 0 { if out.len > 0 { out.push(','); } out.append("xrefs"); }
+    if (caps & ZW_CAP_FIND_STRING) == 0 { if out.len > 0 { out.push(','); } out.append("find-string"); }
+    if (caps & ZW_CAP_FIND_FUNCTION) == 0 { if out.len > 0 { out.push(','); } out.append("find-function"); }
+    if (caps & ZW_CAP_FUNCTION_AT) == 0 { if out.len > 0 { out.push(','); } out.append("function-at"); }
+    if (caps & ZW_CAP_DIFF) == 0 { if out.len > 0 { out.push(','); } out.append("diff"); }
+}
+
+fn zword_info_load(info: ZWordInfo&, probe_timeout_ms: i64) {
+    if info.checked { return; }
+    var pto = probe_timeout_ms;
+    if pto <= 0 { pto = 1000; }
+    if pto > 60000 { pto = 60000; }
+    let t0 = clock_ns();
+    let store = zword_store_dir();
+    gs_set_str(info.store, store);
+    info.available = false;
+    info.compatible = false;
+    info.caps = 0;
+    var bin: u8[>..] = [];
+    if env("ZWORD_BIN", bin) && bin.len > 0 {
+        gs_set_str(info.binary, bin);
+        gs_set_str(info.discovered_via, "ZWORD_BIN");
+    } else {
+        gs_set_str(info.binary, "zword");
+        gs_set_str(info.discovered_via, "PATH");
+    }
+
+    var vc = ZWCmd { .. };
+    zw_cmd_start(vc, "--version");
+    var vr = ZWordRun { .. };
+    zw_exec_cmd(info.binary, vc, pto, 16384, 4096, vr);
+    if !graph_slice_eq(vr.status, "ok") {
+        gs_set_str(info.status, vr.status);
+        gs_set_str(info.reason, vr.reason);
+        info.available = false;
+        info.compatible = false;
+        info.checked = true;
+        info.probe_ms = ((clock_ns() - t0) as f64) / 1000000.0;
+        return;
+    }
+    info.available = true;
+    info.caps_probed = false;
+    var ver: u8[>..] = [];
+    var mj: i64 = 0;
+    var mn: i64 = 0;
+    var pt: i64 = 0;
+    let vok = zw_version_parse(vr.stdout, ver, mj, mn, pt);
+    if !vok {
+        gs_set_str(info.status, "zword_incompatible");
+        gs_set_str(info.reason, "unrecognized zword version output; requires zword 0.2.x >= 0.2.6");
+        info.checked = true;
+        info.probe_ms = ((clock_ns() - t0) as f64) / 1000000.0;
+        return;
+    }
+    gs_set_str(info.version, ver);
+    info.version_major = mj;
+    info.version_minor = mn;
+    info.version_patch = pt;
+    if !(mj == 0 && mn == 2 && pt >= 6) {
+        var rsn: u8[>..] = [];
+        rsn.append("requires zword 0.2.x >= 0.2.6; found ");
+        rsn.append(ver);
+        gs_set_str(info.reason, rsn);
+        gs_set_str(info.status, "zword_incompatible");
+        info.checked = true;
+        info.probe_ms = ((clock_ns() - t0) as f64) / 1000000.0;
+        return;
+    }
+
+    var hc = ZWCmd { .. };
+    zw_cmd_start(hc, "--help");
+    var hr = ZWordRun { .. };
+    zw_exec_cmd(info.binary, hc, pto, ZWORD_MAX_STDOUT,
+                ZWORD_MAX_STDERR, hr);
+    if !graph_slice_eq(hr.status, "ok") {
+        gs_set_str(info.status, hr.status);
+        gs_set_str(info.reason, hr.reason);
+        info.compatible = false;
+        info.checked = true;
+        info.probe_ms = ((clock_ns() - t0) as f64) / 1000000.0;
+        return;
+    }
+    var caps: i64 = 0;
+    if zw_help_has_command(hr.stdout, "import") { caps = caps | ZW_CAP_IMPORT; }
+    if zw_help_has_command(hr.stdout, "functions") { caps = caps | ZW_CAP_FUNCTIONS; }
+    if zw_help_has_command(hr.stdout, "decompile") { caps = caps | ZW_CAP_DECOMPILE; }
+    if zw_help_has_command(hr.stdout, "callers") { caps = caps | ZW_CAP_CALLERS; }
+    if zw_help_has_command(hr.stdout, "callees") { caps = caps | ZW_CAP_CALLEES; }
+    if zw_help_has_command(hr.stdout, "xrefs") { caps = caps | ZW_CAP_XREFS; }
+    if zw_help_has_command(hr.stdout, "find-string") { caps = caps | ZW_CAP_FIND_STRING; }
+    if zw_help_has_command(hr.stdout, "find-function") { caps = caps | ZW_CAP_FIND_FUNCTION; }
+    if zw_help_has_command(hr.stdout, "function-at") { caps = caps | ZW_CAP_FUNCTION_AT; }
+    if zw_help_has_command(hr.stdout, "diff") { caps = caps | ZW_CAP_DIFF; }
+    if zw_help_has_command(hr.stdout, "source-import") { caps = caps | ZW_CAP_SOURCE_IMPORT; }
+    if zw_help_has_command(hr.stdout, "source-inventory") { caps = caps | ZW_CAP_SOURCE_INVENTORY; }
+    if zw_help_has_command(hr.stdout, "source-search") { caps = caps | ZW_CAP_SOURCE_SEARCH; }
+    if zw_help_has_command(hr.stdout, "source-read") { caps = caps | ZW_CAP_SOURCE_READ; }
+    if zw_help_has_command(hr.stdout, "source-build-symbols") { caps = caps | ZW_CAP_SOURCE_BUILD_SYMBOLS; }
+    if zw_help_has_command(hr.stdout, "source-symbols") { caps = caps | ZW_CAP_SOURCE_SYMBOLS; }
+    info.caps = caps;
+    info.caps_probed = true;
+    if (caps & ZW_CAP_REQUIRED_MASK) != ZW_CAP_REQUIRED_MASK {
+        var missing: u8[>..] = [];
+        zw_append_missing_caps(missing, caps);
+        var rsn: u8[>..] = [];
+        rsn.append("missing required zword CLI capabilities: ");
+        rsn.append(missing);
+        gs_set_str(info.reason, rsn);
+        gs_set_str(info.status, "zword_incompatible");
+        info.compatible = false;
+        info.checked = true;
+        info.probe_ms = ((clock_ns() - t0) as f64) / 1000000.0;
+        return;
+    }
+    info.compatible = true;
+    gs_set_str(info.status, "ready");
+    gs_set_str(info.reason, "");
+    info.checked = true;
+    info.probe_ms = ((clock_ns() - t0) as f64) / 1000000.0;
+}
+
+fn zw_parse_response(run: ZWordRun&) {
+    if !graph_slice_eq(run.status, "ok") { return; }
+    var doc: json::Node[>..] = [];
+    var dec: u8[>..] = [];
+    let root, perr = json::parse(run.stdout, doc, dec);
+    if !root {
+        gs_set_str(run.status, "zword_invalid_json");
+        gs_set_str(run.reason, "zword returned non-JSON output");
+        run.has_json = false;
+        return;
+    }
+    run.has_json = true;
+    let st, sok = json::as_string(json::member(root, "status"));
+    if sok && st.len > 0 {
+        var stv: u8[>..] = [];
+        zw_copy_trimmed_cap(stv, st, 256);
+        gs_set_str(run.engine_status, stv);
+    } else {
+        gs_set_str(run.engine_status, "unspecified");
+    }
+}
+
+fn zw_bridge_run(info: ZWordInfo&, c: ZWCmd&, timeout_ms: i64, run: ZWordRun&) {
+    zw_reset_run(run);
+    if !info.checked {
+        var probe_to = timeout_ms;
+        if probe_to > ZWORD_PROBE_TIMEOUT_MS { probe_to = ZWORD_PROBE_TIMEOUT_MS; }
+        zword_info_load(info, probe_to);
+    }
+    if !graph_slice_eq(info.status, "ready") || !info.compatible || !info.available {
+        if info.status.len > 0 { gs_set_str(run.status, info.status); }
+        else { gs_set_str(run.status, "zword_unavailable"); }
+        gs_set_str(run.reason, info.reason);
+        run.proc_rc = 2;
+        return;
+    }
+    if !c.ok || c.blob.len == 0 {
+        gs_set_str(run.status, "zword_failed");
+        gs_set_str(run.reason, "invalid zword command or argument");
+        run.proc_rc = 2;
+        return;
+    }
+    var end = 0;
+    while end < c.blob.len && c.blob[end] != 0 { end++; }
+    let cname = c.blob[0..end];
+    if !zw_command_allowed(cname) {
+        gs_set_str(run.status, "zword_command_denied");
+        gs_set_str(run.reason, "command is not in gprobe's read-only zword allowlist");
+        run.proc_rc = 2;
+        return;
+    }
+    if zw_blob_has_store_override(c.blob) {
+        gs_set_str(run.status, "zword_command_denied");
+        gs_set_str(run.reason, "zword --store override is not allowed; gprobe owns the isolated store");
+        run.proc_rc = 2;
+        return;
+    }
+    let cap_bit = zw_command_bit(cname);
+    if cap_bit == 0 || (info.caps & cap_bit) == 0 {
+        var rsn: u8[>..] = [];
+        rsn.append("zword does not report the CLI capability required for ");
+        rsn.append(cname);
+        gs_set_str(run.reason, rsn);
+        gs_set_str(run.status, "zword_capability_unavailable");
+        run.proc_rc = 2;
+        return;
+    }
+    zw_cmd_push(c, "--store");
+    zw_cmd_push(c, info.store);
+    if !c.ok {
+        gs_set_str(run.status, "zword_failed");
+        gs_set_str(run.reason, "zword arguments exceed bridge limits");
+        run.proc_rc = 2;
+        return;
+    }
+    zword_ensure_store();
+    if !is_dir(info.store) {
+        gs_set_str(run.status, "zword_failed");
+        gs_set_str(run.reason, "could not create isolated zword store");
+        run.proc_rc = 2;
+        return;
+    }
+    zw_exec_cmd(info.binary, c, timeout_ms, ZWORD_MAX_STDOUT, ZWORD_MAX_STDERR, run);
+    gs_set_str(run.command, cname);
+    if graph_slice_eq(run.status, "ok") { zw_parse_response(run); }
+}
+
+fn zword_error(code: const u8[:], msg: const u8[:]) {
+    var out: u8[>..] = [];
+    var w = json::Writer { out: out, .. };
+    w.write_object() {
+        w.write_key("schema"); w.write_string(ZWORD_SCHEMA);
+        w.write_key("ok"); w.write_bool(false);
+        w.write_key("error"); w.write_object() {
+            w.write_key("code"); w.write_string(code);
+            w.write_key("message"); w.write_string(msg);
+        };
+    };
+    out.push('\n');
+    write_stdout(out);
+    exit(2);
+}
+
+fn zw_write_caps_obj(w: json::Writer&, caps: i64) {
+    w.write_key("import"); w.write_bool((caps & ZW_CAP_IMPORT) != 0);
+    w.write_key("functions"); w.write_bool((caps & ZW_CAP_FUNCTIONS) != 0);
+    w.write_key("decompile"); w.write_bool((caps & ZW_CAP_DECOMPILE) != 0);
+    w.write_key("callers"); w.write_bool((caps & ZW_CAP_CALLERS) != 0);
+    w.write_key("callees"); w.write_bool((caps & ZW_CAP_CALLEES) != 0);
+    w.write_key("xrefs"); w.write_bool((caps & ZW_CAP_XREFS) != 0);
+    w.write_key("find-string"); w.write_bool((caps & ZW_CAP_FIND_STRING) != 0);
+    w.write_key("find-function"); w.write_bool((caps & ZW_CAP_FIND_FUNCTION) != 0);
+    w.write_key("function-at"); w.write_bool((caps & ZW_CAP_FUNCTION_AT) != 0);
+    w.write_key("diff"); w.write_bool((caps & ZW_CAP_DIFF) != 0);
+    w.write_key("source-import"); w.write_bool((caps & ZW_CAP_SOURCE_IMPORT) != 0);
+    w.write_key("source-inventory"); w.write_bool((caps & ZW_CAP_SOURCE_INVENTORY) != 0);
+    w.write_key("source-search"); w.write_bool((caps & ZW_CAP_SOURCE_SEARCH) != 0);
+    w.write_key("source-read"); w.write_bool((caps & ZW_CAP_SOURCE_READ) != 0);
+    w.write_key("source-build-symbols"); w.write_bool((caps & ZW_CAP_SOURCE_BUILD_SYMBOLS) != 0);
+    w.write_key("source-symbols"); w.write_bool((caps & ZW_CAP_SOURCE_SYMBOLS) != 0);
+}
+
+fn zw_write_allowed_commands(w: json::Writer&) {
+    w.write_array() {
+        w.write_string("import");
+        w.write_string("functions");
+        w.write_string("decompile");
+        w.write_string("callers");
+        w.write_string("callees");
+        w.write_string("xrefs");
+        w.write_string("find-string");
+        w.write_string("find-function");
+        w.write_string("function-at");
+        w.write_string("diff");
+        w.write_string("source-import");
+        w.write_string("source-inventory");
+        w.write_string("source-search");
+        w.write_string("source-read");
+        w.write_string("source-build-symbols");
+        w.write_string("source-symbols");
+    };
+}
+
+fn zword_emit_status(info: const ZWordInfo&) {
+    let ready = info.checked && info.available && info.compatible &&
+                graph_slice_eq(info.status, "ready");
+    var out: u8[>..] = [];
+    var w = json::Writer { out: out, .. };
+    w.write_object() {
+        w.write_key("schema"); w.write_string(ZWORD_SCHEMA);
+        w.write_key("ok"); w.write_bool(true);
+        w.write_key("action"); w.write_string("status");
+        w.write_key("engine"); w.write_string("zword");
+        w.write_key("status");
+        if info.status.len > 0 { w.write_string(info.status); }
+        else { w.write_string("zword_unavailable"); }
+        w.write_key("ready"); w.write_bool(ready);
+        w.write_key("available"); w.write_bool(info.available);
+        w.write_key("compatible"); w.write_bool(info.compatible);
+        if info.reason.len > 0 {
+            w.write_key("reason"); w.write_string(info.reason);
+        }
+        w.write_key("binary"); w.write_string(info.binary);
+        w.write_key("discovered_via"); w.write_string(info.discovered_via);
+        if info.version.len > 0 {
+            w.write_key("version"); w.write_string(info.version);
+        }
+        w.write_key("min_version"); w.write_string(ZWORD_MIN_VERSION);
+        w.write_key("version_range"); w.write_string("0.2.x >= 0.2.6");
+        w.write_key("store"); w.write_string(info.store);
+        w.write_key("isolated_store"); w.write_bool(true);
+        w.write_key("store_exists"); w.write_bool(is_dir(info.store));
+        w.write_key("read_only"); w.write_bool(true);
+        w.write_key("shell"); w.write_bool(false);
+        w.write_key("probe_ms"); w.write_number(round4(info.probe_ms));
+        w.write_key("capabilities_probed"); w.write_bool(info.caps_probed);
+        w.write_key("capabilities"); w.write_object() {
+            zw_write_caps_obj(w, info.caps);
+        };
+        w.write_key("required_capabilities"); w.write_array() {
+            w.write_string("import"); w.write_string("functions");
+            w.write_string("decompile"); w.write_string("callers");
+            w.write_string("callees"); w.write_string("xrefs");
+            w.write_string("find-string"); w.write_string("find-function");
+            w.write_string("function-at"); w.write_string("diff");
+        };
+        w.write_key("missing_capabilities"); w.write_array() {
+            if info.caps_probed {
+                if (info.caps & ZW_CAP_IMPORT) == 0 { w.write_string("import"); }
+                if (info.caps & ZW_CAP_FUNCTIONS) == 0 { w.write_string("functions"); }
+                if (info.caps & ZW_CAP_DECOMPILE) == 0 { w.write_string("decompile"); }
+                if (info.caps & ZW_CAP_CALLERS) == 0 { w.write_string("callers"); }
+                if (info.caps & ZW_CAP_CALLEES) == 0 { w.write_string("callees"); }
+                if (info.caps & ZW_CAP_XREFS) == 0 { w.write_string("xrefs"); }
+                if (info.caps & ZW_CAP_FIND_STRING) == 0 { w.write_string("find-string"); }
+                if (info.caps & ZW_CAP_FIND_FUNCTION) == 0 { w.write_string("find-function"); }
+                if (info.caps & ZW_CAP_FUNCTION_AT) == 0 { w.write_string("function-at"); }
+                if (info.caps & ZW_CAP_DIFF) == 0 { w.write_string("diff"); }
+            }
+        };
+        w.write_key("allowed_commands"); zw_write_allowed_commands(w);
+        w.write_key("denied_command_classes"); w.write_array() {
+            w.write_string("debugger");
+            w.write_string("emulation");
+            w.write_string("patch_write");
+            w.write_string("annotation_mutation");
+            w.write_string("type_mutation");
+            w.write_string("materialization");
+            w.write_string("firmware_decryption");
+        };
+        w.write_key("negative_evidence_policy");
+        w.write_string("bridge responses never become graph no_evidence; partial/preparing/unsupported/failed/busy are non-negative states");
+    };
+    out.push('\n');
+    write_stdout(out);
+}
+
+fn zword_emit_call(info: const ZWordInfo&, run: const ZWordRun&) {
+    let st = run.engine_status;
+    let complete = graph_slice_eq(st, "complete") || graph_slice_eq(st, "ok");
+    let retry = graph_slice_eq(st, "preparing") || graph_slice_eq(st, "busy");
+    let a, b = zw_trim_bounds(run.stdout);
+    var out: u8[>..] = [];
+    out.append("{\"schema\":"); graph_json_str(out, ZWORD_SCHEMA);
+    out.append(",\"ok\":true,\"action\":\"call\",\"engine\":\"zword\",\"engine_version\":");
+    graph_json_str(out, info.version);
+    out.append(",\"command\":"); graph_json_str(out, run.command);
+    out.append(",\"store\":"); graph_json_str(out, info.store);
+    out.append(",\"transport_status\":\"ok\",\"engine_status\":");
+    if st.len > 0 { graph_json_str(out, st); }
+    else { graph_json_str(out, "unspecified"); }
+    out.append(",\"retryable\":");
+    if retry { out.append("true"); } else { out.append("false"); }
+    out.append(",\"analysis_complete\":");
+    if complete { out.append("true"); } else { out.append("false"); }
+    out.append(",\"negative_evidence_eligible\":false");
+    out.append(",\"negative_evidence_recorded\":false");
+    out.append(",\"exit_code\":"); append_dec(out, run.exit_code);
+    out.append(",\"response\":");
+    for i in a..b { out.push(run.stdout[i]); }
+    out.append("}\n");
+    write_stdout(out);
+}
+
+fn zword_main(a: u8[:][>..]) {
+    if a.len < 3 {
+        zword_error("usage", "missing zword action; expected status or call");
+    }
+    let action = a[2];
+    if graph_slice_eq(action, "status") {
+        var timeout_ms = ZWORD_PROBE_TIMEOUT_MS;
+        var i = 3;
+        while i < a.len {
+            let arg = a[i];
+            if arg == "--timeout-ms" && i + 1 < a.len {
+                let n, ok = parse_int(a[i + 1]);
+                if !ok || n < 1 || n > 60000 {
+                    zword_error("usage", "--timeout-ms expects 1..60000");
+                }
+                timeout_ms = n;
+                i += 2;
+            } else if arg == "--timeout-ms" {
+                zword_error("usage", "option requires a value");
+            } else if arg.len > 0 && arg[0] == '-' {
+                zword_error("usage", "unknown option");
+            } else {
+                zword_error("usage", "unexpected positional argument");
+            }
+        }
+        var info = ZWordInfo { .. };
+        zword_info_load(info, timeout_ms);
+        zword_emit_status(info);
+        return;
+    }
+    if graph_slice_eq(action, "call") {
+        var timeout_ms = ZWORD_CALL_TIMEOUT_MS;
+        var i = 3;
+        while i < a.len {
+            let arg = a[i];
+            if arg == "--timeout-ms" && i + 1 < a.len {
+                let n, ok = parse_int(a[i + 1]);
+                if !ok || n < 1 || n > 60000 {
+                    zword_error("usage", "--timeout-ms expects 1..60000");
+                }
+                timeout_ms = n;
+                i += 2;
+            } else if arg == "--timeout-ms" {
+                zword_error("usage", "option requires a value");
+            } else if arg.len > 0 && arg[0] == '-' {
+                zword_error("usage", "unknown option before command");
+            } else {
+                break;
+            }
+        }
+        if i >= a.len {
+            zword_error("usage", "zword call requires a read-only command name");
+        }
+        let cmdname = a[i];
+        i++;
+        if !zw_command_allowed(cmdname) {
+            zword_error("zword_command_denied",
+                        "command is not in gprobe's read-only zword allowlist");
+        }
+        var c = ZWCmd { .. };
+        zw_cmd_start(c, cmdname);
+        while i < a.len {
+            let arg = a[i];
+            if zw_arg_is_store_override(arg) {
+                zword_error("zword_command_denied",
+                            "zword --store override is not allowed; gprobe owns the isolated store");
+            }
+            zw_cmd_push(c, arg);
+            if !c.ok {
+                zword_error("usage", "zword call arguments exceed the bridge limits");
+            }
+            i++;
+        }
+        var info = ZWordInfo { .. };
+        var probe_to = timeout_ms;
+        if probe_to > ZWORD_PROBE_TIMEOUT_MS { probe_to = ZWORD_PROBE_TIMEOUT_MS; }
+        zword_info_load(info, probe_to);
+        if !graph_slice_eq(info.status, "ready") || !info.compatible || !info.available {
+            var msg: u8[>..] = [];
+            if info.reason.len > 0 {
+                for b in info.reason { msg.push(b); }
+            } else {
+                msg.append("zword is unavailable or incompatible");
+            }
+            if info.status.len > 0 { zword_error(info.status, msg); }
+            zword_error("zword_unavailable", msg);
+        }
+        var run = ZWordRun { .. };
+        zw_bridge_run(info, c, timeout_ms, run);
+        if !graph_slice_eq(run.status, "ok") {
+            var msg: u8[>..] = [];
+            if run.reason.len > 0 {
+                for b in run.reason { msg.push(b); }
+            } else {
+                msg.append("zword bridge call failed");
+            }
+            if run.status.len > 0 { zword_error(run.status, msg); }
+            zword_error("zword_failed", msg);
+        }
+        zword_emit_call(info, run);
+        return;
+    }
+    zword_error("usage", "unknown zword action; expected status or call");
+}
+
+// ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
 
@@ -7852,15 +8625,19 @@ fn main() {
     if a.len < 2 { emit_error("usage", "usage: gprobe index|query|patch <root> ..."); }
     let cmd = a[1];
     if cmd == "version" {
-        print("gprobe 1.9 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, fix-sibling patch search, explainable drift diff, cross-language role shapes, agent context and receipts, delta index sidecar, headless evidence graph gprobe.graph.v1, advisory bloom prefilter)");
+        print("gprobe 1.10 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, fix-sibling patch search, explainable drift diff, cross-language role shapes, agent context and receipts, delta index sidecar, headless evidence graph gprobe.graph.v1, advisory bloom prefilter, optional zword bridge)");
         return;
     }
     if cmd == "graph" {
         graph_main(copy(a));
         return;
     }
+    if cmd == "zword" {
+        zword_main(copy(a));
+        return;
+    }
     if cmd != "index" && cmd != "query" && cmd != "patch" {
-        emit_error("usage", "unknown command; expected index, query, patch, graph, or version");
+        emit_error("usage", "unknown command; expected index, query, patch, graph, zword, or version");
     }
 
     var kw = dictionary<const u8[:], u32> {};

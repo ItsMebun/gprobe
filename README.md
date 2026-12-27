@@ -97,6 +97,7 @@ See [Prior art and scope](#prior-art-and-scope) for an honest discussion of what
 - **Incremental updates** — `gprobe index` defaults to a metadata diff; queries detect directory changes and update incrementally, while `--incremental` forces a per-file metadata diff even without directory mtime changes. A no-op incremental run with unchanged files/directories and a valid bloom sidecar returns `mode: "unchanged"` without rewriting the index or bloom. `--full`/`--refresh` force full rebuilds.
 - **Opt-in delta index sidecar (v1.8)** — `gprobe index ... --delta` leaves the base `GPIDX003` file byte-identical and writes a bounded sidecar at `cache + ".delta"` (`GPDLT001`: base cache hash, directory overlay, up to 256 sequential upsert/delete ops, 1 MiB cap, FNV-1a 64-bit footer). Queries auto-detect and apply a valid matching sidecar; corrupt, mismatched-base, or over-limit deltas are ignored. Directory-layout changes, overflow, or sidecar write failure fall back to a canonical index rewrite and remove the stale sidecar. This is a CLI-only option (the plugin/MCP do not expose it).
 - **Agent context and receipts (v1.8)** — structural queries can add `--context 0..20` to include the matched span line range and surrounding source lines (`span`, `context` with line numbers, text truncated to ~240 bytes, and a `matched` flag), and queries/patches can add `--receipt` for a deterministic audit block (`deterministic`, ordering, index format/version/snapshot/bytes/files/dirs, prefilter strategy/candidates/verified/skipped). Both are additive and gated; receipts combine base and delta hashes when a delta is active and are rejected with ANSI output.
+- **Optional zword binary-lens bridge (v1.10)** — `gprobe zword status` and `gprobe zword call` discover an external `zword` (`ZWORD_BIN`/`PATH`), verify the `0.2.x >= 0.2.6` version and required read-only CLI capabilities, use an isolated store under the gprobe cache, and invoke an allowlisted command through a bounded argv-only process adapter (no shell, timeout with process-group kill, stdout/stderr caps). The bridge returns raw engine status/response with explicit non-negative-evidence flags and never turns `preparing`/`partial`/`unsupported`/`failed`/`busy` into graph negatives. gprobe remains fully functional without zword.
 - **Thin MCP stdio wrapper** — `mcp/gprobe_mcp.py` exposes `gprobe_search` over newline-delimited JSON-RPC 2.0 (`initialize`, `ping`, `tools/list`, `tools/call`) using the same input schema as the OpenCode plugin, invoking the compiled binary as a subprocess (`GPROBE_BIN` or `~/.local/bin/gprobe`) with no network access.
 - **Rare-fingerprint filtering** — only fingerprints appearing in at most 128 indexed files are kept as index keys/postings.
 - **Exact verification** — KMP full normalized containment, else longest-common-substring DP over normalized tokens; raw-token agreement contributes to score and classification.
@@ -489,6 +490,7 @@ Semantic mode is deterministic and fast on small trees but has a live-scan cost 
 - **Python 3:** for the test suite and benchmark helper scripts.
 - **OpenCode:** v2.6.6 tested for the V2 plugin. Optional.
 - **Benchmarking (optional):** `hyperfine`, `ripgrep`.
+- **zword (optional):** an external `zword` CLI (`0.2.x >= 0.2.6`, Apache-2.0, <https://github.com/sai2fast/zword>) only when using `gprobe zword`; it is not vendored, and `gprobe` source features work without it. No Rust toolchain is needed to build or use `gprobe`.
 
 ---
 
@@ -523,7 +525,7 @@ goose build gprobe.goose
 Current version output:
 
 ```text
-gprobe 1.8 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, fix-sibling patch search, explainable drift diff, cross-language role shapes, agent context and receipts, delta index sidecar, MCP stdio, advisory bloom prefilter)
+gprobe 1.10 (Goose structural retrieval engine: clone search, relational shape patterns, lexical-semantic mode, fix-sibling patch search, explainable drift diff, cross-language role shapes, agent context and receipts, delta index sidecar, headless evidence graph gprobe.graph.v1, advisory bloom prefilter, optional zword bridge)
 ```
 
 `goose build` reads `gprobe.build`:
@@ -596,6 +598,8 @@ gprobe graph <stats|entities|nodes|expand|path|connect|explain|contradictions|di
                     [--depth N] [--max-hops N] [--since <epoch>] [--limit N]
                     [--format json|jsonl|mermaid]
                     [--record-negative --complete --ttl <seconds>]
+gprobe zword status [--timeout-ms N]
+gprobe zword call [--timeout-ms N] <read-only-command> [args...]
 gprobe version
 ```
 
@@ -654,6 +658,24 @@ GPROBE_CACHE_DIR=.cache gprobe graph connect --space myproj --from query:<key> -
 - Actions: `stats`, `entities`/`nodes` (filters: `--type`, `--relations`, `--since`, `--limit`), `expand` (`--node`, `--depth 0..5`), `path` (`--from`, `--to`, `--max-hops 1..8`), `connect` (local-first; zero engine calls on a graph hit; missing evidence reports typed `retrieval.status: "zword_unavailable"` when the optional binary lens is not configured), `explain` (`--edge <id>`), `contradictions`, `diff` (`--since`), `export` (`json`, `jsonl`, `mermaid`), and `forget` (deletes the space log). Results use `schema: "gprobe.graph.v1"`; errors use the same schema.
 - Staleness is recomputed from source content hashes: if a referenced source file changed or disappeared, dependent edges report `stale: true` in graph views and `graph diff` (`stale_edges`), and new queries append fresh evidence alongside the stale edges. `no_evidence` events expire after their TTL and are never written unless an explicit complete analysis records them (`graph connect --record-negative --complete`). Contradictions surface explicit `contradicts` edges, live `no_evidence` vs positive relations, and conflicting functional `same_as` claims, always with the underlying receipts.
 - The graph command uses the **same trust boundary as the index cache**: it is local cache data, not a cryptographic proof system or a remote service. `forget` removes one space log only.
+
+### Optional zword binary lens (`gprobe.zword.v1`)
+
+`zword` is an optional external reverse-engineering engine, discovered at `ZWORD_BIN` or as `zword` on `PATH`. It is never vendored, `gprobe` does not invoke a shell, and the source index/query/patch/graph core works unchanged when `zword` is absent.
+
+```sh
+gprobe zword status
+ZWORD_BIN=/opt/zword/bin/zword gprobe zword call decompile bin-demo check
+```
+
+- **Compatibility contract.** `gprobe` runs `zword --version`, requires `0.2.x` with patch `>= 0.2.6`, then probes `zword --help` for the required CLI capabilities (`import`, `functions`, `decompile`, `callers`, `callees`, `xrefs`, `find-string`, `find-function`, `function-at`, `diff`). Optional `source-*` capabilities are reported separately and only block those calls. Missing executables, older/newer-incompatible versions, missing commands, malformed version output and probe failures fail closed with typed statuses/errors (`zword_unavailable`, `zword_incompatible`, `zword_failed`); a future zword change must keep this contract or be rejected rather than silently mis-ingested.
+- **Isolated store.** Every call is given `--store $GPROBE_CACHE_DIR/zword` (fallback `$HOME/.cache/gprobe/zword`, `/tmp/gprobe-cache/zword`); the directory is created on first call. A caller-supplied `--store`/`--store=...` is refused with `zword_command_denied` (or `usage` before the command name), so zword never reads or writes `.zword` in the current directory.
+- **Read-only allowlist.** Only analysis/read commands are callable: `import`, `functions`, `decompile`, `callers`, `callees`, `xrefs`, `find-string`, `find-function`, `function-at`, `diff`, and optional `source-import`, `source-inventory`, `source-search`, `source-read`, `source-build-symbols`, `source-symbols`. Debugger, emulation/execution, `patch_write`, annotation/type mutation, materialization and decryption commands are denied before launch.
+- **Bounded process adapter.** `sys.c` forks and calls `execvp` directly with an argv array (no shell), closes stdin unless input is supplied, caps arguments (64 args, 4096 bytes/arg, 64 KiB total), stdout (256 KiB) and stderr (8 KiB), enforces a whole-call timeout (default 30 s, CLI `--timeout-ms 1..60000`) and kills the process group on timeout. Errors distinguish `zword_timeout`, `zword_output_capped`, `zword_invalid_json` and `zword_failed`.
+- **No negative evidence from uncertain engine states.** `gprobe zword call` wraps the engine's JSON as `schema: "gprobe.zword.v1"` with `transport_status`, verbatim `engine_status`, `retryable` (`preparing`/`busy`), `analysis_complete` (`complete`/`ok`), and explicit `negative_evidence_eligible: false` / `negative_evidence_recorded: false`. `preparing`, `partial`, `unsupported`, `failed`, `busy`, `dirty` and unknown states never become graph `no_evidence`; this bridge layer does not itself append any graph edges. Engine output fields are returned as the engine's JSON (`response`), with source/binary provenance kept separate from gprobe heuristic scores.
+- **Status schema.** `gprobe zword status` returns `schema: "gprobe.zword.v1"`, `ok: true`, `status` (`ready`, `zword_unavailable`, `zword_incompatible`, `zword_timeout`, `zword_output_capped`, `zword_failed`), `ready`/`available`/`compatible`, discovery source, parsed `version`, version range, isolated store path, `capabilities_probed`, per-command `capabilities`, `required_capabilities`, `missing_capabilities`, `allowed_commands`, denied command classes, and the negative-evidence policy. Status probing does not create the store or graph log.
+- **Exit codes.** Usage and bridge failures print a `gprobe.zword.v1` error object with exit code 2 and a structured `code` (for example `zword_command_denied`, `zword_capability_unavailable`, `zword_timeout`, `zword_output_capped`, `zword_invalid_json`, `zword_unavailable`, `zword_incompatible`, `zword_failed`).
+- **Scope.** This bridge exposes and policy-checks the optional engine; the actual cross-domain graph linking, source↔binary candidates, binary diff-to-patch-impact workflows and plugin/MCP graph fields are layered on top in later phases. zword's own `inferred` pseudocode remains inferred and must never be labelled observed source or proven equivalence.
 
 ### Fresh captured examples
 
@@ -1244,7 +1266,7 @@ Bloom false positives only cost an extra live read; false negatives cannot occur
 - **MCP wrapper scope** — the stdio wrapper is a thin local adapter with one tool (`gprobe_search`), stdio newline-delimited JSON-RPC only (no HTTP/SSE, resources, prompts, or server-initiated requests), and a 600-second subprocess timeout per call. It trusts the local `GPROBE_BIN` path and inherits the CLI's cache/security model; it has no authentication or sandboxing of its own. Live MCP client interoperability beyond the in-repo stdio test is not claimed.
 - **Benchmark provenance** — the 30,000-file fixture numbers in this repo were captured on the earlier `GPIDX001` build and were not re-run; treat them as historical baselines, not current measurements. The v1.4 real-repository comparison and v1.8 scaling benchmark are current for the listed commits/environment but are not general performance guarantees. `bench/scaling_gates.json` contains sandbox-specific regression ceilings, not portable speed targets.
 - **Advisory bloom sidecar** — the sidecar is optional and advisory; missing/unreadable/corrupt/stale sidecars fall back to live scans. Its FNV-1a checksum detects accidental corruption only, not tampering. A maliciously crafted valid sidecar could cause false-negative skips (it is local cache data under the same trust model as the index); rebuild with `--full`/`--refresh` for a clean cache. Sidecar generation adds index-build work and disk space (~5.4 MB for the 4,950-file Django tree vs 6.45 MB index). `stats.scanned` means files actually re-read/tokenized after preflight, not all indexed files.
-- **Headless evidence graph is advisory evidence, not proof** — `gprobe.graph.v1` records deterministic observations and candidate heuristic links; it does not prove source/binary equivalence and performs no binary analysis by itself. JSONL logs are capped and compacted by rewriting under the append lock (concurrent readers/compaction are not a transaction); corrupt or truncated lines are skipped and counted in `corrupt_lines`. Staleness uses FNV-1a file/quote hashes, which detect accidental changes but are not cryptographic authentication. Negative `no_evidence` records are only written by explicit complete-analysis calls, expire by TTL, and never treat partial/unsupported/failed/busy engine states as negative evidence. The graph core works without `zword`; binary-lens actions remain typed `zword_unavailable` until an optional compatible engine is configured.
+- **Headless evidence graph is advisory evidence, not proof** — `gprobe.graph.v1` records deterministic observations and candidate heuristic links; it does not prove source/binary equivalence and performs no binary analysis by itself. JSONL logs are capped and compacted by rewriting under the append lock (concurrent readers/compaction are not a transaction); corrupt or truncated lines are skipped and counted in `corrupt_lines`. Staleness uses FNV-1a file/quote hashes, which detect accidental changes but are not cryptographic authentication. Negative `no_evidence` records are only written by explicit complete-analysis calls, expire by TTL, and never treat partial/unsupported/failed/busy engine states as negative evidence. The graph core works without `zword`; binary-lens actions remain typed `zword_unavailable` until an optional compatible engine is configured. The v1.10 `gprobe zword` bridge is a bounded, read-only process adapter with an interaction allowlist, not a sandbox: it trusts the configured zword executable and its output within the caps, does not yet itself publish binary graph edges, and does not prove source/binary equivalence. zword is optional, external, and not bundled; compatibility is enforced only for the declared `0.2.x >= 0.2.6` CLI/capability contract, not for arbitrary zword or MCP APIs.
 
 ---
 
@@ -1273,14 +1295,15 @@ A non-exhaustive public search on 2026-12-22 (GitHub repository search, Sourcegr
 ├── THIRD_PARTY_NOTICES.md
 ├── .gitignore
 ├── gprobe.goose              # All search/indexing logic in Goose
-├── sys.c                     # Minimal POSIX directory/stat adapter
+├── sys.c                     # POSIX directory/stat, locked graph append, bounded argv-only process adapter
 ├── gprobe.build              # Goose build manifest
 ├── opencode-plugin/
 │   └── index.ts              # OpenCode V2 typed `gprobe_search` tool
 ├── mcp/
 │   └── gprobe_mcp.py         # Thin MCP stdio JSON-RPC wrapper (stdlib only)
 ├── tests/
-│   ├── run_tests.py          # 51 correctness tests
+│   ├── run_tests.py          # 57 correctness tests
+│   ├── fake_zword.py         # Deterministic zword CLI fixture for Phase 2 tests
 │   └── ref_impl.py           # Independent brute-force structural + pattern + semantic reference
 ├── bench/
 │   ├── gen_fixture.py        # Synthetic 30k-file corpus generator

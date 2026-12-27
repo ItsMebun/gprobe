@@ -3062,8 +3062,8 @@ def test_phase1_graph_query_ingest_receipts_and_actions():
         assert set(r) == {"tool", "tool_version", "engine", "engine_version",
                           "status", "confidence", "evidence_class", "source",
                           "binary", "scores", "timestamp"}
-        assert r["tool"] == "gprobe" and r["tool_version"] == "1.9"
-        assert r["engine"] == "gprobe" and r["engine_version"] == "1.9"
+        assert r["tool"] == "gprobe" and r["tool_version"] == "1.10"
+        assert r["engine"] == "gprobe" and r["engine_version"] == "1.10"
         assert r["status"] and r["confidence"] and r["evidence_class"]
         assert r["timestamp"] > 0
         src = r["source"]
@@ -3329,6 +3329,411 @@ def test_phase1_graph_caps_compaction_corruption_lock_and_forget():
     return "byte-cap compaction, corrupt-line tolerance, locked concurrent append, forget"
 
 
+# ---------------------------------------------------------------------------
+# Phase 2: optional zword binary-lens bridge
+# ---------------------------------------------------------------------------
+
+FAKE_ZWORD = os.path.join(HERE, "fake_zword.py")
+ZW_KNOWN_ENV = ("ZWORD_BIN", "FAKE_ZWORD_MODE", "FAKE_ZWORD_VERSION",
+                "FAKE_ZWORD_LOG", "FAKE_ZWORD_RESPONSE",
+                "FAKE_ZWORD_RESPONSE_FILE", "FAKE_ZWORD_PIDFILE",
+                "FAKE_ZWORD_ENV", "FAKE_ZWORD_STDIN_OK")
+
+
+def zword_invoke(args, cache_dir, mode="good", set_bin=True, extra_env=None,
+                 timeout=30):
+    env = dict(os.environ)
+    for k in ZW_KNOWN_ENV:
+        env.pop(k, None)
+    env["GPROBE_CACHE_DIR"] = cache_dir
+    if set_bin:
+        env["ZWORD_BIN"] = FAKE_ZWORD
+    env["FAKE_ZWORD_MODE"] = mode
+    if extra_env:
+        env.update(extra_env)
+    p = subprocess.run([GPROBE, "zword"] + args, capture_output=True,
+                       text=True, env=env, timeout=timeout)
+    try:
+        doc = json.loads(p.stdout)
+    except Exception:
+        raise AssertionError(
+            f"non-JSON stdout (rc={p.returncode}): {p.stdout!r} stderr={p.stderr!r}")
+    return doc, p.returncode
+
+
+def zword_log_read(path):
+    if not os.path.exists(path):
+        return []
+    with open(path, "r", encoding="utf-8") as f:
+        return [json.loads(l) for l in f if l.strip()]
+
+
+def test_phase2_zword_status_discovery_compat_and_isolation():
+    tmp = tempfile.mkdtemp(prefix="gprobe-zw-status-")
+    cache_dir = os.path.join(tmp, "cache")
+    store = os.path.join(cache_dir, "zword")
+    graph_dir = os.path.join(cache_dir, "graph")
+
+    # Explicit ZWORD_BIN: complete compatibility handshake, no store creation
+    # and no graph side effect during a read-only probe.
+    doc, rc = zword_invoke(["status"], cache_dir)
+    assert rc == 0 and doc["ok"] is True, doc
+    assert set(doc) == {"schema", "ok", "action", "engine", "status", "ready",
+                        "available", "compatible", "binary", "discovered_via",
+                        "version", "min_version", "version_range", "store",
+                        "isolated_store", "store_exists", "read_only", "shell",
+                        "probe_ms", "capabilities_probed", "capabilities",
+                        "required_capabilities",
+                        "missing_capabilities", "allowed_commands",
+                        "denied_command_classes",
+                        "negative_evidence_policy"}, doc
+    assert doc["schema"] == "gprobe.zword.v1"
+    assert doc["action"] == "status" and doc["engine"] == "zword"
+    assert doc["status"] == "ready" and doc["ready"] is True
+    assert doc["available"] is True and doc["compatible"] is True
+    assert doc["binary"] == FAKE_ZWORD and doc["discovered_via"] == "ZWORD_BIN"
+    assert doc["version"] == "0.2.6" and doc["min_version"] == "0.2.6"
+    assert doc["version_range"] == "0.2.x >= 0.2.6"
+    assert doc["store"] == store and doc["isolated_store"] is True
+    assert doc["store_exists"] is False
+    assert doc["read_only"] is True and doc["shell"] is False
+    assert isinstance(doc["probe_ms"], (int, float)) and doc["probe_ms"] >= 0
+    assert doc["capabilities_probed"] is True
+    caps = doc["capabilities"]
+    assert set(caps) == {"import", "functions", "decompile", "callers",
+                         "callees", "xrefs", "find-string", "find-function",
+                         "function-at", "diff", "source-import",
+                         "source-inventory", "source-search", "source-read",
+                         "source-build-symbols", "source-symbols"}
+    assert all(caps.values())
+    assert doc["required_capabilities"] == [
+        "import", "functions", "decompile", "callers", "callees", "xrefs",
+        "find-string", "find-function", "function-at", "diff"]
+    assert doc["missing_capabilities"] == []
+    assert doc["allowed_commands"] == [
+        "import", "functions", "decompile", "callers", "callees", "xrefs",
+        "find-string", "find-function", "function-at", "diff",
+        "source-import", "source-inventory", "source-search", "source-read",
+        "source-build-symbols", "source-symbols"]
+    denied = set(doc["denied_command_classes"])
+    assert {"debugger", "emulation", "patch_write"} <= denied
+    assert "no_evidence" in doc["negative_evidence_policy"] and \
+        "non-negative" in doc["negative_evidence_policy"]
+    assert not os.path.exists(store) and not os.path.exists(graph_dir)
+
+    # Version window: patch >= 6 within 0.2.x is accepted.
+    doc, rc = zword_invoke(["status"], cache_dir, "good",
+                           extra_env={"FAKE_ZWORD_VERSION": "zword 0.2.10"})
+    assert rc == 0 and doc["status"] == "ready" and doc["compatible"] is True
+    assert doc["version"] == "0.2.10"
+
+    # PATH discovery when ZWORD_BIN is absent.
+    bindir = os.path.join(tmp, "bin")
+    os.makedirs(bindir)
+    os.symlink(FAKE_ZWORD, os.path.join(bindir, "zword"))
+    old_path = os.environ.get("PATH", "")
+    doc, rc = zword_invoke(["status"], cache_dir, set_bin=False,
+                           extra_env={"PATH": bindir + ":" + old_path})
+    assert rc == 0 and doc["status"] == "ready"
+    assert doc["binary"] == "zword" and doc["discovered_via"] == "PATH"
+
+    # Older, newer-major, pre-release and malformed version outputs fail closed.
+    for ver, expect_ver in [("zword 0.2.5", "0.2.5"), ("0.3.0", "0.3.0"),
+                            ("zword 0.2.6-rc1", None), ("garbage", None)]:
+        doc, rc = zword_invoke(["status"], cache_dir, "good",
+                               extra_env={"FAKE_ZWORD_VERSION": ver})
+        assert rc == 0 and doc["ok"] is True, doc
+        assert doc["status"] == "zword_incompatible", doc
+        assert doc["available"] is True and doc["compatible"] is False
+        assert doc["ready"] is False and doc["capabilities_probed"] is False
+        assert doc["missing_capabilities"] == []
+        assert "zword" in doc["reason"] or "requires" in doc["reason"]
+        if expect_ver:
+            assert doc["version"] == expect_ver and expect_ver in doc["reason"]
+        else:
+            assert "version" not in doc
+
+    # Capability gating: missing CLI commands produce a typed incompatibility
+    # rather than silently ingesting a partial interface.
+    doc, rc = zword_invoke(["status"], cache_dir, "missing_caps")
+    assert rc == 0 and doc["status"] == "zword_incompatible"
+    assert doc["available"] is True and doc["compatible"] is False
+    assert doc["capabilities_probed"] is True
+    assert doc["missing_capabilities"] == ["find-function", "function-at", "diff"]
+    assert doc["capabilities"]["find-function"] is False
+    assert doc["capabilities"]["source-symbols"] is False
+    assert "missing required zword CLI capabilities" in doc["reason"]
+
+    # Optional source-* capabilities are reported but not required for the
+    # core binary lens; their absence only blocks those commands.
+    doc, rc = zword_invoke(["status"], cache_dir, "no_source_caps")
+    assert rc == 0 and doc["status"] == "ready" and doc["compatible"] is True
+    assert doc["capabilities_probed"] is True
+    assert doc["missing_capabilities"] == []
+    assert doc["capabilities"]["source-import"] is False
+    assert doc["capabilities"]["source-symbols"] is False
+
+    # Probe failures stay typed and unavailable/incompatible as appropriate.
+    for mode, status, available in [("unavailable", "zword_unavailable", False),
+                                    ("version_fail", "zword_failed", False),
+                                    ("help_fail", "zword_failed", True)]:
+        doc, rc = zword_invoke(["status"], cache_dir, mode)
+        assert rc == 0 and doc["ok"] is True
+        assert doc["status"] == status and doc["ready"] is False, doc
+        assert doc["available"] is available and doc["compatible"] is False
+
+    # Missing executable and shell-metacharacter executable names never fall
+    # back to a shell.
+    marker = os.path.join(tmp, "shell-marker")
+    for bad_bin in [os.path.join(tmp, "does-not-exist"),
+                    f"{FAKE_ZWORD};touch {marker}",
+                    f"{FAKE_ZWORD} --version"]:
+        doc, rc = zword_invoke(["status"], cache_dir,
+                               extra_env={"ZWORD_BIN": bad_bin})
+        assert rc == 0 and doc["status"] == "zword_unavailable", doc
+        assert doc["ready"] is False and doc["available"] is False
+        assert doc["missing_capabilities"] == []
+    assert not os.path.exists(marker)
+    assert not os.path.exists(graph_dir)
+
+    # Usage validation for the status action.
+    doc, rc = zword_invoke(["status", "--timeout-ms", "0"], cache_dir)
+    assert rc == 2 and doc["ok"] is False and doc["error"]["code"] == "usage"
+    doc, rc = zword_invoke(["status", "--bogus"], cache_dir)
+    assert rc == 2 and doc["error"]["code"] == "usage"
+    doc, rc = zword_invoke(["status", "extra"], cache_dir)
+    assert rc == 2 and doc["error"]["code"] == "usage"
+    return "explicit/PATH discovery, version and capability gates, isolated store, typed failures, no shell"
+
+
+def test_phase2_zword_call_allowlist_store_and_status_mapping():
+    tmp = tempfile.mkdtemp(prefix="gprobe-zw-call-")
+    cache_dir = os.path.join(tmp, "cache")
+    store = os.path.join(cache_dir, "zword")
+    log = os.path.join(tmp, "invocations.jsonl")
+    graph_dir = os.path.join(cache_dir, "graph")
+    env = {"FAKE_ZWORD_LOG": log, "FAKE_ZWORD_ENV": "bridge-env"}
+
+    # import: argv is passed literally, isolated store appended by gprobe,
+    # and the engine response is returned under gprobe.zword.v1.
+    doc, rc = zword_invoke(["call", "import", "/tmp/sample;name.bin"],
+                           cache_dir, extra_env=env)
+    assert rc == 0 and doc["ok"] is True, doc
+    assert set(doc) == {"schema", "ok", "action", "engine", "engine_version",
+                        "command", "store", "transport_status",
+                        "engine_status", "retryable", "analysis_complete",
+                        "negative_evidence_eligible", "negative_evidence_recorded",
+                        "exit_code", "response"}, doc
+    assert doc["schema"] == "gprobe.zword.v1" and doc["action"] == "call"
+    assert doc["engine"] == "zword" and doc["engine_version"] == "0.2.6"
+    assert doc["command"] == "import" and doc["store"] == store
+    assert doc["transport_status"] == "ok" and doc["engine_status"] == "ok"
+    assert doc["retryable"] is False and doc["analysis_complete"] is True
+    assert doc["negative_evidence_eligible"] is False
+    assert doc["negative_evidence_recorded"] is False and doc["exit_code"] == 0
+    assert doc["response"] == {"status": "ok", "binary_id": "bin-demo",
+                               "path": "/tmp/sample;name.bin"}
+    assert os.path.isdir(store)
+    assert not os.path.exists(graph_dir)
+
+    invocations = zword_log_read(log)
+    calls = [e for e in invocations if e["argv"] and e["argv"][0] == "import"]
+    assert len(calls) == 1
+    assert calls[0]["argv"] == ["import", "/tmp/sample;name.bin",
+                                "--store", store], calls[0]
+    assert calls[0]["marker"] == "bridge-env"
+
+    # decompile passes through the complete engine response and receipt flags.
+    doc, rc = zword_invoke(["call", "--timeout-ms", "5000", "decompile",
+                            "bin-demo", "check"], cache_dir, extra_env=env)
+    assert rc == 0 and doc["ok"] is True and doc["command"] == "decompile"
+    assert doc["engine_status"] == "complete"
+    assert doc["analysis_complete"] is True and doc["retryable"] is False
+    assert doc["response"]["function"] == "check"
+    assert doc["response"]["lines"] == []
+    last = [e for e in zword_log_read(log) if e["argv"][0] == "decompile"][-1]
+    assert last["argv"] == ["decompile", "bin-demo", "check", "--store", store]
+    assert "--timeout-ms" not in last["argv"]
+
+    # Non-complete engine states are surfaced verbatim and never become
+    # negative evidence or graph events.
+    for est, retry, complete in [
+            ("preparing", True, False), ("busy", True, False),
+            ("partial", False, False), ("unsupported", False, False),
+            ("failed", False, False), ("dirty", False, False),
+            ("complete", False, True), ("ok", False, True)]:
+        response = json.dumps({"status": est, "binary_id": "bin-demo",
+                               "sweep_id": "s1", "offset": 0, "total": 0,
+                               "functions": []})
+        doc, rc = zword_invoke(["call", "functions", "bin-demo"],
+                               cache_dir,
+                               extra_env={"FAKE_ZWORD_LOG": log,
+                                          "FAKE_ZWORD_RESPONSE": response})
+        assert rc == 0 and doc["ok"] is True, (est, doc)
+        assert doc["engine_status"] == est, doc
+        assert doc["retryable"] is retry and doc["analysis_complete"] is complete
+        assert doc["negative_evidence_eligible"] is False
+        assert doc["negative_evidence_recorded"] is False
+        assert doc["response"]["status"] == est
+    assert not os.path.exists(graph_dir)
+
+    # Read-only allowlist denies mutation/debug/emulation commands before any
+    # process launch for that command.
+    denied_before = len(zword_log_read(log))
+    for bad in ["debug", "emulate", "emulate-until", "patch", "patch-write",
+                "annotate", "define-function", "types-apply", "materialize",
+                "decrypt", "sweep-run", "shell", "../import"]:
+        doc, rc = zword_invoke(["call", bad, "bin-demo"], cache_dir,
+                               extra_env={"FAKE_ZWORD_LOG": log})
+        assert rc == 2 and doc["ok"] is False, (bad, doc)
+        assert doc["schema"] == "gprobe.zword.v1"
+        assert doc["error"]["code"] == "zword_command_denied", (bad, doc)
+    after_denied = zword_log_read(log)
+    assert all(e["argv"][0] in ("--version", "--help")
+               for e in after_denied[denied_before:])
+
+    # Store override is refused both as a flag and as a trailing value.
+    for args, code in [
+            (["call", "import", "x", "--store", "/tmp/evil"],
+             "zword_command_denied"),
+            (["call", "import", "x", "--store=/tmp/evil"],
+             "zword_command_denied"),
+            (["call", "--store", "/tmp/evil", "import", "x"], "usage"),
+            (["call", "import", "x", "--store"], "zword_command_denied")]:
+        doc, rc = zword_invoke(args, cache_dir)
+        assert rc == 2 and doc["ok"] is False and doc["error"]["code"] == code, doc
+    assert not os.path.exists("/tmp/evil")
+
+    # No shell interpolation: metacharacters and substitutions stay a single
+    # literal argv element and no side-effect file appears.
+    marker = os.path.join(tmp, "injected")
+    payloads = [f"needle;touch {marker}", f"$(touch {marker})",
+                f"`touch {marker}`", f"a && touch {marker}"]
+    for payload in payloads:
+        doc, rc = zword_invoke(["call", "find-string", "bin-demo", payload],
+                               cache_dir, extra_env=env)
+        assert rc == 0 and doc["ok"] is True, doc
+        logged = [e for e in zword_log_read(log)
+                  if e["argv"][0] == "find-string"][-1]["argv"]
+        assert logged == ["find-string", "bin-demo", payload, "--store", store]
+    assert not os.path.exists(marker)
+
+    # Optional source commands fail typed when this zword build lacks them,
+    # before the command is launched.
+    log_src = os.path.join(tmp, "log-source.jsonl")
+    doc, rc = zword_invoke(["call", "source-symbols", "snap", "idx", "name"],
+                           cache_dir, "no_source_caps",
+                           extra_env={"FAKE_ZWORD_LOG": log_src})
+    assert rc == 2 and doc["ok"] is False, doc
+    assert doc["error"]["code"] == "zword_capability_unavailable", doc
+    assert all(e["argv"][0] in ("--version", "--help")
+               for e in zword_log_read(log_src))
+    doc, rc = zword_invoke(["call", "source-import", "/some/src"], cache_dir,
+                           "good", extra_env={"FAKE_ZWORD_LOG": log_src})
+    assert rc == 0 and doc["ok"] is True and doc["command"] == "source-import", doc
+    assert [e for e in zword_log_read(log_src)
+            if e["argv"][0] == "source-import"][-1]["argv"] == [
+                "source-import", "/some/src", "--store", store]
+
+    # Unavailable and incompatible engines fail closed with typed errors and
+    # never launch the requested command.
+    for mode, code in [("unavailable", "zword_unavailable"),
+                       ("missing_caps", "zword_incompatible"),
+                       ("version_fail", "zword_failed")]:
+        log2 = os.path.join(tmp, f"log-{mode}.jsonl")
+        doc, rc = zword_invoke(["call", "import", "/bin/x"], cache_dir, mode,
+                               extra_env={"FAKE_ZWORD_LOG": log2})
+        assert rc == 2 and doc["ok"] is False and doc["error"]["code"] == code, doc
+        assert all(e["argv"][0] in ("--version", "--help")
+                   for e in zword_log_read(log2))
+
+    # Bridge argument bounds and malformed call syntax.
+    doc, rc = zword_invoke(["call"], cache_dir)
+    assert rc == 2 and doc["error"]["code"] == "usage"
+    doc, rc = zword_invoke(["call", "import"] + ["a"] * 70, cache_dir)
+    assert rc == 2 and doc["error"]["code"] == "usage"
+    doc, rc = zword_invoke(["call", "import", ""], cache_dir)
+    assert rc == 2 and doc["error"]["code"] == "usage"
+    doc, rc = zword_invoke(["call", "import", "a" * 5000], cache_dir)
+    assert rc == 2 and doc["error"]["code"] == "usage"
+    doc, rc = zword_invoke(["call", "--bogus", "import", "x"], cache_dir)
+    assert rc == 2 and doc["error"]["code"] == "usage"
+    doc, rc = zword_invoke(["bogus"], cache_dir)
+    assert rc == 2 and doc["error"]["code"] == "usage"
+    return "argv-only calls, isolated store, read-only allowlist, non-negative status mapping, typed failures"
+
+
+def test_phase2_zword_bounds_timeout_output_and_process_cleanup():
+    tmp = tempfile.mkdtemp(prefix="gprobe-zw-bounds-")
+    cache_dir = os.path.join(tmp, "cache")
+    graph_dir = os.path.join(cache_dir, "graph")
+
+    # Probe timeout is bounded and yields a typed status rather than hanging.
+    t0 = time.monotonic()
+    doc, rc = zword_invoke(["status", "--timeout-ms", "200"], cache_dir,
+                           "hang_version", timeout=20)
+    elapsed = time.monotonic() - t0
+    assert rc == 0 and doc["status"] == "zword_timeout", doc
+    assert doc["ready"] is False and doc["available"] is False
+    assert doc["probe_ms"] >= 150 and elapsed < 4.0, (doc["probe_ms"], elapsed)
+
+    # A command timeout kills the whole process group, including grandchildren.
+    pidfile = os.path.join(tmp, "grandchild.pid")
+    t0 = time.monotonic()
+    doc, rc = zword_invoke(["status", "--timeout-ms", "1500"], cache_dir,
+                           "hang_child", extra_env={"FAKE_ZWORD_PIDFILE": pidfile},
+                           timeout=20)
+    elapsed = time.monotonic() - t0
+    assert rc == 0 and doc["status"] == "zword_timeout", doc
+    assert elapsed < 5.0 and doc["probe_ms"] >= 1000, (elapsed, doc["probe_ms"])
+    assert os.path.exists(pidfile)
+    child_pid = int(open(pidfile).read().strip())
+    dead = False
+    for _ in range(100):
+        try:
+            st = open(f"/proc/{child_pid}/stat").read()
+            state = st.rsplit(")", 1)[1].strip().split()[0]
+            if state == "Z":
+                dead = True
+                break
+        except FileNotFoundError:
+            dead = True
+            break
+        time.sleep(0.02)
+    assert dead, f"grandchild {child_pid} survived process-group kill"
+
+    # Per-command timeout after a successful probe handshake.
+    t0 = time.monotonic()
+    doc, rc = zword_invoke(["call", "--timeout-ms", "250", "import", "/bin/x"],
+                           cache_dir, "hang_command", timeout=20)
+    elapsed = time.monotonic() - t0
+    assert rc == 2 and doc["ok"] is False and doc["error"]["code"] == "zword_timeout", doc
+    assert elapsed < 4.0, elapsed
+
+    # Output cap, malformed JSON and command failures are typed and do not
+    # write graph events.
+    for mode, code, needle in [
+            ("oversize", "zword_output_capped", "cap"),
+            ("invalid_json", "zword_invalid_json", "JSON"),
+            ("command_fail", "zword_failed", "simulated zword command failure"),
+            ("exit_127", "zword_unavailable", "zword")]:
+        doc, rc = zword_invoke(["call", "import", "/bin/x"], cache_dir, mode)
+        assert rc == 2 and doc["ok"] is False, (mode, doc)
+        assert doc["error"]["code"] == code, (mode, doc)
+        assert needle.lower() in doc["error"]["message"].lower(), (mode, doc)
+    assert not os.path.exists(graph_dir)
+
+    # stdin is closed promptly so a child reading it sees EOF, not a timeout.
+    t0 = time.monotonic()
+    doc, rc = zword_invoke(["call", "--timeout-ms", "2000", "import", "/bin/x"],
+                           cache_dir, "good",
+                           extra_env={"FAKE_ZWORD_STDIN_OK": "1"})
+    elapsed = time.monotonic() - t0
+    assert rc == 0 and doc["ok"] is True and doc["engine_status"] == "ok", doc
+    assert elapsed < 1.8, elapsed
+    return "probe/command timeouts, process-group kill, output cap, invalid JSON, stdin EOF, no graph writes"
+
+
 TESTS = [
     test_empty_dir,
     test_no_match,
@@ -3384,6 +3789,9 @@ TESTS = [
     test_phase1_graph_query_ingest_receipts_and_actions,
     test_phase1_graph_connect_negative_staleness_and_contradictions,
     test_phase1_graph_caps_compaction_corruption_lock_and_forget,
+    test_phase2_zword_status_discovery_compat_and_isolation,
+    test_phase2_zword_call_allowlist_store_and_status_mapping,
+    test_phase2_zword_bounds_timeout_output_and_process_cleanup,
 ]
 
 
