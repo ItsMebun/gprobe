@@ -37,6 +37,48 @@ static int copy_path(sl_u8 p, char *buf, size_t cap) {
     return 1;
 }
 
+int32_t gs_env_set(sl_u8 name, sl_u8 value) {
+    char nb[256];
+    char vb[4096];
+    if (name.len <= 0 || (size_t)name.len >= sizeof nb || !name.data) return 0;
+    memcpy(nb, name.data, (size_t)name.len);
+    nb[name.len] = 0;
+    if (value.len > 0) {
+        if ((size_t)value.len >= sizeof vb || !value.data) return 0;
+        memcpy(vb, value.data, (size_t)value.len);
+        vb[value.len] = 0;
+        return setenv(nb, vb, 1) == 0 ? 1 : 0;
+    }
+    return setenv(nb, "", 1) == 0 ? 1 : 0;
+}
+
+uint64_t gs_file_hash(sl_u8 path) {
+    char buf[4096];
+    if (!copy_path(path, buf, sizeof buf)) return 0;
+    int fd = open(buf, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    uint64_t h = 0xcbf29ce484222325ULL;
+    unsigned char tmp[65536];
+    int ok = 1;
+    for (;;) {
+        ssize_t n = read(fd, tmp, sizeof tmp);
+        if (n > 0) {
+            for (ssize_t i = 0; i < n; i++) {
+                h ^= (uint64_t)tmp[i];
+                h *= 0x100000001b3ULL;
+            }
+            continue;
+        }
+        if (n == 0) break;
+        if (errno == EINTR) continue;
+        ok = 0;
+        break;
+    }
+    close(fd);
+    if (!ok) return 0;
+    return h ? h : 1;
+}
+
 uint64_t gs_dir_open(sl_u8 path) {
     char buf[4096];
     if (!copy_path(path, buf, sizeof buf)) return 0;

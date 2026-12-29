@@ -2843,18 +2843,32 @@ def test_phase4_mcp_stdio_wrapper():
     assert init["serverInfo"]["name"] == "gprobe-mcp"
     assert "tools" in init["capabilities"]
     tools = by_id[2]["result"]["tools"]
-    assert [t["name"] for t in tools] == ["gprobe_search"], tools
+    assert [t["name"] for t in tools] == ["gprobe_search", "gprobe_graph"], tools
     schema = tools[0]["inputSchema"]
     assert schema["additionalProperties"] is False
     for prop in ("root", "query_path", "snippet", "diff_path", "before_path",
                  "after_path", "mode", "refresh", "full", "incremental",
                  "trust_index", "top", "min_shape", "min_score", "explain",
                  "diff", "per_file", "cross_language", "context", "receipt",
-                 "format"):
+                 "format", "graph", "graph_space", "binary_path",
+                 "bounded_engine", "max_functions", "offset"):
         assert prop in schema["properties"], prop
     assert schema["properties"]["context"]["minimum"] == 0
     assert schema["properties"]["context"]["maximum"] == 20
     assert schema["properties"]["receipt"]["type"] == "boolean"
+    gschema = tools[1]["inputSchema"]
+    assert gschema["additionalProperties"] is False
+    assert gschema["required"] == ["action"]
+    for prop in ("action", "space", "root", "query_path", "snippet",
+                 "binary_path", "binary_old", "binary_new", "cache_dir",
+                 "node", "from", "to", "edge", "type", "relations", "depth",
+                 "max_hops", "limit", "since", "ttl", "record_negative",
+                 "complete", "bounded_engine", "max_functions", "offset",
+                 "format", "export_format"):
+        assert prop in gschema["properties"], prop
+    for act in ("stats", "entities", "nodes", "expand", "path", "connect",
+                "explain", "contradictions", "diff", "export", "forget"):
+        assert act in gschema["properties"]["action"]["enum"], act
 
     r3 = by_id[3]["result"]
     assert not r3.get("isError"), r3
@@ -3333,11 +3347,11 @@ def test_phase1_graph_caps_compaction_corruption_lock_and_forget():
 # Phase 2: optional zword binary-lens bridge
 # ---------------------------------------------------------------------------
 
-FAKE_ZWORD = os.path.join(HERE, "fake_zword.py")
-ZW_KNOWN_ENV = ("ZWORD_BIN", "FAKE_ZWORD_MODE", "FAKE_ZWORD_VERSION",
-                "FAKE_ZWORD_LOG", "FAKE_ZWORD_RESPONSE",
-                "FAKE_ZWORD_RESPONSE_FILE", "FAKE_ZWORD_PIDFILE",
-                "FAKE_ZWORD_ENV", "FAKE_ZWORD_STDIN_OK")
+ZWORD_DOUBLE = os.path.join(HERE, "zword_contract_double.py")
+ZW_KNOWN_ENV = ("ZWORD_BIN", "ZWORD_DOUBLE_MODE", "ZWORD_DOUBLE_VERSION",
+                "ZWORD_DOUBLE_LOG", "ZWORD_DOUBLE_RESPONSE",
+                "ZWORD_DOUBLE_RESPONSE_FILE", "ZWORD_DOUBLE_PIDFILE",
+                "ZWORD_DOUBLE_ENV", "ZWORD_DOUBLE_STDIN_OK")
 
 
 def zword_invoke(args, cache_dir, mode="good", set_bin=True, extra_env=None,
@@ -3347,8 +3361,8 @@ def zword_invoke(args, cache_dir, mode="good", set_bin=True, extra_env=None,
         env.pop(k, None)
     env["GPROBE_CACHE_DIR"] = cache_dir
     if set_bin:
-        env["ZWORD_BIN"] = FAKE_ZWORD
-    env["FAKE_ZWORD_MODE"] = mode
+        env["ZWORD_BIN"] = ZWORD_DOUBLE
+    env["ZWORD_DOUBLE_MODE"] = mode
     if extra_env:
         env.update(extra_env)
     p = subprocess.run([GPROBE, "zword"] + args, capture_output=True,
@@ -3391,7 +3405,7 @@ def test_phase2_zword_status_discovery_compat_and_isolation():
     assert doc["action"] == "status" and doc["engine"] == "zword"
     assert doc["status"] == "ready" and doc["ready"] is True
     assert doc["available"] is True and doc["compatible"] is True
-    assert doc["binary"] == FAKE_ZWORD and doc["discovered_via"] == "ZWORD_BIN"
+    assert doc["binary"] == ZWORD_DOUBLE and doc["discovered_via"] == "ZWORD_BIN"
     assert doc["version"] == "0.2.6" and doc["min_version"] == "0.2.6"
     assert doc["version_range"] == "0.2.x >= 0.2.6"
     assert doc["store"] == store and doc["isolated_store"] is True
@@ -3423,14 +3437,14 @@ def test_phase2_zword_status_discovery_compat_and_isolation():
 
     # Version window: patch >= 6 within 0.2.x is accepted.
     doc, rc = zword_invoke(["status"], cache_dir, "good",
-                           extra_env={"FAKE_ZWORD_VERSION": "zword 0.2.10"})
+                           extra_env={"ZWORD_DOUBLE_VERSION": "zword 0.2.10"})
     assert rc == 0 and doc["status"] == "ready" and doc["compatible"] is True
     assert doc["version"] == "0.2.10"
 
     # PATH discovery when ZWORD_BIN is absent.
     bindir = os.path.join(tmp, "bin")
     os.makedirs(bindir)
-    os.symlink(FAKE_ZWORD, os.path.join(bindir, "zword"))
+    os.symlink(ZWORD_DOUBLE, os.path.join(bindir, "zword"))
     old_path = os.environ.get("PATH", "")
     doc, rc = zword_invoke(["status"], cache_dir, set_bin=False,
                            extra_env={"PATH": bindir + ":" + old_path})
@@ -3441,7 +3455,7 @@ def test_phase2_zword_status_discovery_compat_and_isolation():
     for ver, expect_ver in [("zword 0.2.5", "0.2.5"), ("0.3.0", "0.3.0"),
                             ("zword 0.2.6-rc1", None), ("garbage", None)]:
         doc, rc = zword_invoke(["status"], cache_dir, "good",
-                               extra_env={"FAKE_ZWORD_VERSION": ver})
+                               extra_env={"ZWORD_DOUBLE_VERSION": ver})
         assert rc == 0 and doc["ok"] is True, doc
         assert doc["status"] == "zword_incompatible", doc
         assert doc["available"] is True and doc["compatible"] is False
@@ -3486,8 +3500,8 @@ def test_phase2_zword_status_discovery_compat_and_isolation():
     # back to a shell.
     marker = os.path.join(tmp, "shell-marker")
     for bad_bin in [os.path.join(tmp, "does-not-exist"),
-                    f"{FAKE_ZWORD};touch {marker}",
-                    f"{FAKE_ZWORD} --version"]:
+                    f"{ZWORD_DOUBLE};touch {marker}",
+                    f"{ZWORD_DOUBLE} --version"]:
         doc, rc = zword_invoke(["status"], cache_dir,
                                extra_env={"ZWORD_BIN": bad_bin})
         assert rc == 0 and doc["status"] == "zword_unavailable", doc
@@ -3512,7 +3526,7 @@ def test_phase2_zword_call_allowlist_store_and_status_mapping():
     store = os.path.join(cache_dir, "zword")
     log = os.path.join(tmp, "invocations.jsonl")
     graph_dir = os.path.join(cache_dir, "graph")
-    env = {"FAKE_ZWORD_LOG": log, "FAKE_ZWORD_ENV": "bridge-env"}
+    env = {"ZWORD_DOUBLE_LOG": log, "ZWORD_DOUBLE_ENV": "bridge-env"}
 
     # import: argv is passed literally, isolated store appended by gprobe,
     # and the engine response is returned under gprobe.zword.v1.
@@ -3567,8 +3581,8 @@ def test_phase2_zword_call_allowlist_store_and_status_mapping():
                                "functions": []})
         doc, rc = zword_invoke(["call", "functions", "bin-demo"],
                                cache_dir,
-                               extra_env={"FAKE_ZWORD_LOG": log,
-                                          "FAKE_ZWORD_RESPONSE": response})
+                               extra_env={"ZWORD_DOUBLE_LOG": log,
+                                          "ZWORD_DOUBLE_RESPONSE": response})
         assert rc == 0 and doc["ok"] is True, (est, doc)
         assert doc["engine_status"] == est, doc
         assert doc["retryable"] is retry and doc["analysis_complete"] is complete
@@ -3584,7 +3598,7 @@ def test_phase2_zword_call_allowlist_store_and_status_mapping():
                 "annotate", "define-function", "types-apply", "materialize",
                 "decrypt", "sweep-run", "shell", "../import"]:
         doc, rc = zword_invoke(["call", bad, "bin-demo"], cache_dir,
-                               extra_env={"FAKE_ZWORD_LOG": log})
+                               extra_env={"ZWORD_DOUBLE_LOG": log})
         assert rc == 2 and doc["ok"] is False, (bad, doc)
         assert doc["schema"] == "gprobe.zword.v1"
         assert doc["error"]["code"] == "zword_command_denied", (bad, doc)
@@ -3623,13 +3637,13 @@ def test_phase2_zword_call_allowlist_store_and_status_mapping():
     log_src = os.path.join(tmp, "log-source.jsonl")
     doc, rc = zword_invoke(["call", "source-symbols", "snap", "idx", "name"],
                            cache_dir, "no_source_caps",
-                           extra_env={"FAKE_ZWORD_LOG": log_src})
+                           extra_env={"ZWORD_DOUBLE_LOG": log_src})
     assert rc == 2 and doc["ok"] is False, doc
     assert doc["error"]["code"] == "zword_capability_unavailable", doc
     assert all(e["argv"][0] in ("--version", "--help")
                for e in zword_log_read(log_src))
     doc, rc = zword_invoke(["call", "source-import", "/some/src"], cache_dir,
-                           "good", extra_env={"FAKE_ZWORD_LOG": log_src})
+                           "good", extra_env={"ZWORD_DOUBLE_LOG": log_src})
     assert rc == 0 and doc["ok"] is True and doc["command"] == "source-import", doc
     assert [e for e in zword_log_read(log_src)
             if e["argv"][0] == "source-import"][-1]["argv"] == [
@@ -3642,7 +3656,7 @@ def test_phase2_zword_call_allowlist_store_and_status_mapping():
                        ("version_fail", "zword_failed")]:
         log2 = os.path.join(tmp, f"log-{mode}.jsonl")
         doc, rc = zword_invoke(["call", "import", "/bin/x"], cache_dir, mode,
-                               extra_env={"FAKE_ZWORD_LOG": log2})
+                               extra_env={"ZWORD_DOUBLE_LOG": log2})
         assert rc == 2 and doc["ok"] is False and doc["error"]["code"] == code, doc
         assert all(e["argv"][0] in ("--version", "--help")
                    for e in zword_log_read(log2))
@@ -3681,7 +3695,7 @@ def test_phase2_zword_bounds_timeout_output_and_process_cleanup():
     pidfile = os.path.join(tmp, "grandchild.pid")
     t0 = time.monotonic()
     doc, rc = zword_invoke(["status", "--timeout-ms", "1500"], cache_dir,
-                           "hang_child", extra_env={"FAKE_ZWORD_PIDFILE": pidfile},
+                           "hang_child", extra_env={"ZWORD_DOUBLE_PIDFILE": pidfile},
                            timeout=20)
     elapsed = time.monotonic() - t0
     assert rc == 0 and doc["status"] == "zword_timeout", doc
@@ -3727,12 +3741,950 @@ def test_phase2_zword_bounds_timeout_output_and_process_cleanup():
     t0 = time.monotonic()
     doc, rc = zword_invoke(["call", "--timeout-ms", "2000", "import", "/bin/x"],
                            cache_dir, "good",
-                           extra_env={"FAKE_ZWORD_STDIN_OK": "1"})
+                           extra_env={"ZWORD_DOUBLE_STDIN_OK": "1"})
     elapsed = time.monotonic() - t0
     assert rc == 0 and doc["ok"] is True and doc["engine_status"] == "ok", doc
     assert elapsed < 1.8, elapsed
     return "probe/command timeouts, process-group kill, output cap, invalid JSON, stdin EOF, no graph writes"
 
+
+# ---------------------------------------------------------------------------
+# Phase 3: cross-domain retrieval, binary lens, graph connect/diff, agent tools
+# ---------------------------------------------------------------------------
+
+P3_CHECK_TS = '''function check_token(value) {
+  if (value > 0) {
+    return value * 2;
+  }
+  return 0;
+}
+function other_token(x) { return x + 1; }
+'''
+
+P3_VERIFY_TS = '''function verify_token(token) {
+  if (token < 0) {
+    return 0;
+  }
+  return token > 10;
+}
+'''
+
+P3_HELPER_C = '''int helper_value(int x) {
+    return x + 1;
+}
+'''
+
+P3_UNRELATED = '''zebra quantum volcano matrix
+nimbus orbit lantern compass
+'''
+
+
+def p3_fixture():
+    base = tempfile.mkdtemp(prefix="gprobe-p3-")
+    root = os.path.join(base, "root")
+    write(os.path.join(root, "src/a.ts"), P3_CHECK_TS)
+    write(os.path.join(root, "src/c.ts"), P3_CHECK_TS)
+    write(os.path.join(root, "src/b.ts"), P3_VERIFY_TS)
+    write(os.path.join(root, "src/h.ts"), P3_HELPER_C)
+    q = os.path.join(base, "check.js")
+    write(q, P3_CHECK_TS)
+    qh = os.path.join(base, "helper.js")
+    write(qh, P3_HELPER_C)
+    qu = os.path.join(base, "unrelated.js")
+    write(qu, P3_UNRELATED)
+    old_bin = os.path.join(base, "old.elf")
+    new_bin = os.path.join(base, "new.elf")
+    write(old_bin, b"oldbinary-v1-payload\n", mode="wb")
+    write(new_bin, b"newbinary-v2-payload\n", mode="wb")
+    cache_dir = os.path.join(base, "gcache")
+    idx = os.path.join(base, "index.gpb")
+    return base, root, q, qh, qu, old_bin, new_bin, cache_dir, idx
+
+
+def p3_run(args, cache_dir, mode="good", extra_env=None, expect_ok=True,
+           timeout=180):
+    env = dict(os.environ)
+    for k in ZW_KNOWN_ENV:
+        env.pop(k, None)
+    env.pop("GPROBE_GRAPH_SPACE", None)
+    env.pop("GPROBE_GRAPH", None)
+    env["GPROBE_CACHE_DIR"] = cache_dir
+    env["ZWORD_BIN"] = ZWORD_DOUBLE
+    env["ZWORD_DOUBLE_MODE"] = mode
+    if extra_env:
+        env.update(extra_env)
+    p = subprocess.run([GPROBE] + args, capture_output=True, text=True,
+                       env=env, timeout=timeout)
+    try:
+        doc = json.loads(p.stdout)
+    except Exception:
+        raise AssertionError(
+            f"non-JSON stdout (rc={p.returncode}): {p.stdout!r} stderr={p.stderr!r}")
+    if expect_ok:
+        assert p.returncode == 0, (p.returncode, doc, p.stderr)
+        assert doc.get("ok") is True, doc
+    return doc, p.returncode
+
+
+def p3_events(cache_dir, space):
+    path = os.path.join(cache_dir, "graph", space, "events.jsonl")
+    if not os.path.exists(path):
+        return []
+    return [json.loads(l) for l in open(path, encoding="utf-8").read().splitlines() if l.strip()]
+
+
+def p3_assert_receipt(r, candidate=False, observed=False):
+    assert set(r) == {"tool", "tool_version", "engine", "engine_version",
+                      "status", "confidence", "evidence_class", "source",
+                      "binary", "scores", "timestamp"}, r
+    assert r["tool"] == "gprobe" and r["tool_version"] == "1.10"
+    assert r["engine"] in ("gprobe", "zword"), r
+    if r["engine"] == "zword":
+        assert r["engine_version"] == "0.2.6", r
+    else:
+        assert r["engine_version"] == "1.10", r
+    assert r["timestamp"] > 0
+    src = r["source"]
+    assert set(src) == {"root", "path", "snapshot", "root_hash", "file_hash",
+                        "span", "quote_hash"}, src
+    sp = src["span"]
+    assert set(sp) == {"start_line", "end_line"}
+    b = r["binary"]
+    base_bkeys = {"binary_id", "path", "artifact_id", "function",
+                  "address", "pseudocode_line", "instruction_address",
+                  "instruction_bytes"}
+    assert base_bkeys <= set(b), b
+    assert set(b) <= base_bkeys | {"binary_file_hash", "evidence_hash"}, b
+    if r["engine"] == "zword":
+        assert b["binary_id"] == "bin-demo"
+    else:
+        assert b["binary_id"] == ""
+    assert set(r["scores"]) == {"score", "shape", "exact"}
+    if candidate:
+        assert r["engine"] == "zword"
+        assert r["status"] == "candidate" and r["confidence"] == "candidate"
+        assert r["evidence_class"] == "inferred"
+        assert b["binary_file_hash"].startswith("fnv64:")
+        assert b["evidence_hash"].startswith("fnv64:")
+    else:
+        for k in ("binary_file_hash", "evidence_hash"):
+            if k in b:
+                assert b[k].startswith("fnv64:")
+    if observed:
+        assert r["evidence_class"] == "observed"
+
+
+def test_phase3_binary_lens_and_link_workflows():
+    base, root, q, qh, qu, old_bin, new_bin, cache_dir, idx = p3_fixture()
+    log = os.path.join(base, "zw.log")
+
+    base_doc, _ = p3_run(["query", root, "--query", q, "--cache", idx, "--top", "20"], cache_dir)
+    assert "binary_lens" not in base_doc and "graph" not in base_doc
+    base_keys = set(base_doc.keys())
+
+    doc, _ = p3_run(["query", root, "--query", q, "--cache", idx, "--top", "20",
+                     "--binary", old_bin, "--bounded-engine", "--max-functions", "2",
+                     "--offset", "0", "--graph", "on", "--graph-space", "lens"],
+                    cache_dir, extra_env={"ZWORD_DOUBLE_LOG": log})
+    assert set(doc.keys()) == base_keys | {"binary_lens", "graph"}, set(doc.keys())
+    assert doc["matches"] == base_doc["matches"]
+    lens = doc["binary_lens"]
+    assert lens["schema"] == "gprobe.binary_lens.v1"
+    assert lens["engine"] == "zword" and lens["candidate"] is True
+    assert lens["confidence"] == "candidate" and lens["evidence_class"] == "inferred"
+    assert "not general binary-to-source proof" in lens["uniqueness"]
+    assert lens["status"] == "incomplete"
+    assert lens["available"] is True and lens["ready"] is True
+    assert lens["analysis_complete"] is False
+    assert lens["negative_evidence_recorded"] is False
+    assert lens["negative_evidence_eligible"] is False
+    assert lens["bounded"] is True and lens["max_functions"] == 2 and lens["offset"] == 0
+    assert lens["engine_version"] == "0.2.6" and lens["engine_calls"] > 0
+    assert lens["binary"]["binary_id"] == "bin-demo"
+    assert lens["binary"]["file_hash"].startswith("fnv64:")
+    assert lens["binary"]["import_status"] == "ok"
+    assert lens["functions"] == {
+        "total": 3, "seen": 2, "returned": 2, "next_offset": 2,
+        "sweep_id": "sweep-1", "sweep_status": "complete", "complete": False,
+    }, lens["functions"]
+    assert lens["decompiles"] == {"attempted": 2, "incomplete": 0}
+    assert lens["link_total"] == 2 and lens["returned"] == 2 and lens["truncated"] is False
+    assert lens["caps"]["max_functions"] == 256
+    assert lens["caps"]["max_functions_default"] == 25
+    assert lens["caps"]["decompile_max_bytes"] == 65536
+    assert lens["caps"]["links"] == 20
+    assert len(lens["links"]) == 2
+    for l in lens["links"]:
+        assert l["candidate"] is True and l["confidence"] == "candidate"
+        assert l["evidence_class"] == "inferred"
+        assert l["status"] == "complete" and l["analysis_complete"] is True
+        assert l["evidence_hash"].startswith("fnv64:")
+        assert l["artifact_id"].startswith("art-")
+        assert l["instruction_address"] == "0x401004" and l["instruction_bytes"] == "4889d0"
+        assert isinstance(l["symbol_name_evidence"], bool)
+        assert l["source"]["path"].startswith("src/")
+        assert 1 <= l["source"]["span"]["start_line"] <= l["source"]["span"]["end_line"]
+    # Source result must remain gated to JSON output for the binary lens too.
+    err, rc = p3_run(["query", root, "--query", q, "--cache", idx, "--binary", old_bin,
+                      "--ansi"], cache_dir, expect_ok=False)
+    assert rc == 2 and err["error"]["code"] == "usage"
+    err, rc = p3_run(["query", root, "--query", q, "--cache", idx,
+                      "--bounded-engine"], cache_dir, expect_ok=False)
+    assert rc == 2 and err["error"]["code"] == "usage"
+
+    gs = doc["graph"]
+    assert gs["schema"] == "gprobe.graph.v1" and gs["ok"] is True
+    assert gs["space"] == "lens" and gs["events_added"] > 0
+    assert gs["matches_ingested"] == len(doc["matches"])
+    events = p3_events(cache_dir, "lens")
+    assert len(events) == gs["events_total"]
+    rels = {}
+    corr = []
+    for e in events:
+        assert set(e) == {"schema", "id", "obs", "kind", "relation",
+                          "subject", "subject_key", "subject_type",
+                          "object", "object_key", "object_type", "receipt",
+                          "observed_at", "expires_at"}
+        assert e["kind"] == "relation"
+        rels[e["relation"]] = rels.get(e["relation"], 0) + 1
+        if e["relation"] == "corresponds_to":
+            corr.append(e)
+            p3_assert_receipt(e["receipt"], candidate=True)
+            assert e["receipt"]["source"]["root"] == root
+            assert e["receipt"]["binary"]["binary_file_hash"] == lens["binary"]["file_hash"]
+            assert e["subject_type"] == "source_region"
+            assert e["object_type"] == "binary_function"
+        elif e["relation"] == "contained_in":
+            p3_assert_receipt(e["receipt"], observed=True)
+        else:
+            p3_assert_receipt(e["receipt"])
+    assert rels.get("matches") == len(doc["matches"])
+    assert rels.get("corresponds_to") == 2
+    assert len(corr) == 2
+    assert any(e["relation"] == "contained_in" and
+               e["receipt"]["evidence_class"] == "observed" and
+               e["object_type"] in ("binary", "binary_function", "artifact")
+               for e in events)
+    # zword invocations are argv-only read/analysis commands with isolated store.
+    entries = zword_log_read(log)
+    cmds = [e["argv"][0] for e in entries]
+    assert "--version" in cmds and "--help" in cmds
+    allowed = {"--version", "--help", "import", "functions", "decompile",
+               "callers", "callees", "xrefs", "find-string", "find-function",
+               "function-at", "diff", "source-import", "source-inventory",
+               "source-search", "source-read", "source-build-symbols",
+               "source-symbols"}
+    assert set(cmds) <= allowed, set(cmds) - allowed
+    for e in entries:
+        av = e["argv"]
+        if av[0] in allowed - {"--version", "--help"}:
+            assert "--store" in av, av
+            st = av[av.index("--store") + 1]
+            assert st == os.path.join(cache_dir, "zword"), st
+        if av[0] == "functions":
+            assert av[1] == "bin-demo" and "--offset" in av and "--limit" in av
+
+    prev_total = gs["events_total"]
+    doc2, _ = p3_run(["query", root, "--query", q, "--cache", idx, "--top", "20",
+                      "--binary", old_bin, "--bounded-engine", "--max-functions", "2",
+                      "--offset", "2", "--graph", "on", "--graph-space", "lens"],
+                     cache_dir, extra_env={"ZWORD_DOUBLE_LOG": log})
+    l2 = doc2["binary_lens"]
+    assert l2["status"] == "complete" and l2["analysis_complete"] is True
+    assert l2["bounded"] is True and l2["offset"] == 2
+    assert l2["functions"]["total"] == 3 and l2["functions"]["seen"] == 1
+    assert l2["functions"]["returned"] == 1 and l2["functions"]["next_offset"] == -1
+    assert l2["functions"]["complete"] is True
+    assert l2["returned"] == 1 and l2["links"][0]["function"] == "helper_value"
+    assert l2["links"][0]["candidate"] is True and l2["links"][0]["evidence_class"] == "inferred"
+    assert doc2["graph"]["events_total"] > prev_total
+
+    doc_full, _ = p3_run(["query", root, "--query", q, "--cache", idx, "--top", "20",
+                          "--binary", old_bin], cache_dir,
+                         extra_env={"ZWORD_DOUBLE_LOG": log})
+    lf = doc_full["binary_lens"]
+    assert lf["status"] == "complete" and lf["analysis_complete"] is True
+    assert lf["bounded"] is False and lf["max_functions"] == 25 and lf["offset"] == 0
+    assert lf["functions"]["total"] == 3 and lf["functions"]["seen"] == 3
+    assert lf["functions"]["returned"] == 3 and lf["functions"]["complete"] is True
+    assert lf["functions"]["next_offset"] == -1
+    assert lf["link_total"] >= 2 and lf["returned"] == len(lf["links"])
+
+    # patch --binary produces the same gated additive surface.
+    before = os.path.join(base, "before.js")
+    after = os.path.join(base, "after.js")
+    write(before, P3_CHECK_TS)
+    write(after, P3_CHECK_TS.replace("value * 2", "value * 3"))
+    patch_base, _ = p3_run(["patch", root, "--before", before, "--after", after,
+                            "--cache", idx, "--top", "20"], cache_dir)
+    patch_doc, _ = p3_run(["patch", root, "--before", before, "--after", after,
+                           "--cache", idx, "--top", "20", "--binary", old_bin,
+                           "--graph", "on", "--graph-space", "lens"],
+                          cache_dir, extra_env={"ZWORD_DOUBLE_LOG": log})
+    assert set(patch_doc.keys()) == set(patch_base.keys()) | {"binary_lens", "graph"}
+    assert patch_doc["matches"] == patch_base["matches"]
+    pl = patch_doc["binary_lens"]
+    assert pl["schema"] == "gprobe.binary_lens.v1" and pl["candidate"] is True
+    assert pl["status"] == "complete" and pl["analysis_complete"] is True
+    assert pl["negative_evidence_recorded"] is False
+    assert all(l["candidate"] is True and l["evidence_class"] == "inferred"
+               for l in pl["links"])
+
+    # Explicit source -> binary link emits gprobe.graph.v1 with receipts.
+    lk, _ = p3_run(["link", "--root", root, "--binary", old_bin, "--query", q,
+                    "--space", "lens", "--cache", idx], cache_dir,
+                   extra_env={"ZWORD_DOUBLE_LOG": log})
+    assert lk["schema"] == "gprobe.graph.v1" and lk["ok"] is True
+    assert lk["action"] == "link" and lk["mode"] == "source_to_binary"
+    assert lk["candidate"] is True and lk["confidence"] == "candidate"
+    assert lk["evidence_class"] == "inferred"
+    assert "candidate correspondences" in lk["uniqueness"]
+    assert "proof of equivalence" in lk["uniqueness"]
+    assert lk["root"] == root and lk["binary_path"] == old_bin
+    assert lk["query_path"] == q
+    rt = lk["retrieval"]
+    assert rt["engine"] == "zword" and rt["status"] == "complete"
+    assert rt["available"] is True and rt["ready"] is True
+    assert rt["analysis_complete"] is True
+    assert rt["negative_evidence_recorded"] is False
+    assert rt["bounded"] is False and rt["max_functions"] == 25 and rt["offset"] == 0
+    assert rt["binary_id"] == "bin-demo"
+    assert rt["binary_file_hash"] == lf["binary"]["file_hash"]
+    assert rt["decompile_status"] == "not_started"
+    assert rt["functions_total"] == 3 and rt["functions_returned"] == 3
+    assert rt["next_offset"] == -1 and rt["sweep_status"] == "complete"
+    assert lk["link_total"] >= 2 and lk["returned"] == len(lk["links"])
+    assert lk["truncated"] is False
+    for l in lk["links"]:
+        assert l["candidate"] is True and l["confidence"] == "candidate"
+        assert l["evidence_class"] == "inferred"
+        assert l["status"] == "complete" and l["analysis_complete"] is True
+    assert lk["graph"]["ok"] is True and lk["graph"]["events_added"] == 0
+    assert lk["graph"]["events_total"] >= 12
+    assert lk["edges"] and len(lk["edges"]) <= 50
+    assert lk["edges_truncated"] is False
+    assert lk["caps"] == {"max_nodes": 25, "max_edges": 50, "max_bytes": 16384}
+    for e in lk["edges"]:
+        assert "receipt" in e and e["relation"] in {
+            "contained_in", "matches", "clone_of", "corresponds_to"}
+        if e["relation"] == "corresponds_to":
+            p3_assert_receipt(e["receipt"], candidate=True)
+        else:
+            p3_assert_receipt(e["receipt"])
+
+    # Explicit binary function -> source link resolves and decompiles one function.
+    lkf, _ = p3_run(["link", "--root", root, "--binary", old_bin,
+                     "--function", "check_token", "--space", "lens",
+                     "--cache", idx], cache_dir,
+                    extra_env={"ZWORD_DOUBLE_LOG": log})
+    assert lkf["mode"] == "binary_function_to_source" and lkf["function"] == "check_token"
+    assert lkf["candidate"] is True and lkf["evidence_class"] == "inferred"
+    rtf = lkf["retrieval"]
+    assert rtf["status"] == "complete" and rtf["analysis_complete"] is True
+    assert rtf["decompile_status"] == "complete"
+    assert rtf["negative_evidence_recorded"] is False
+    assert lkf["link_total"] >= 1 and lkf["returned"] >= 1
+    assert all(l["candidate"] is True and l["evidence_class"] == "inferred"
+               for l in lkf["links"])
+    assert lkf["graph"]["events_added"] >= 1
+    assert any(e["relation"] == "corresponds_to" for e in lkf["edges"])
+
+    # Validation errors keep gprobe.graph.v1 schema and exit code 2.
+    for bad_args, code in [
+        (["link", "--root", root, "--binary", old_bin], "usage"),
+        (["link", "--binary", old_bin, "--query", q], "usage"),
+        (["link", "--root", root, "--query", q], "usage"),
+        (["link", "--root", root, "--binary", old_bin, "--query", q,
+          "--function", "check_token"], "usage"),
+        (["link", "--root", root, "--binary", old_bin, "--query", q,
+          "--max-functions", "0"], "usage"),
+        (["link", "--root", root, "--binary", old_bin, "--query", q,
+          "--format", "ansi"], "usage"),
+    ]:
+        err, rc = p3_run(bad_args, cache_dir, expect_ok=False)
+        assert rc == 2 and err["schema"] == "gprobe.graph.v1", err
+        assert err["ok"] is False and err["error"]["code"] == code, err
+
+    # Uncertainty states never become negative evidence or correspondences.
+    for mode, want_status, expect_links in [
+            ("unavailable", "zword_unavailable", False),
+            ("preparing", "preparing", False),
+            ("sweep_not_prepared", "sweep_not_prepared", False),
+            ("decompile_partial", "incomplete", True)]:
+        sp = "unc_" + mode
+        udoc, _ = p3_run(["query", root, "--query", q, "--cache", idx, "--top", "20",
+                          "--binary", old_bin, "--graph", "on", "--graph-space", sp],
+                         cache_dir, mode=mode)
+        assert udoc["matches"] == base_doc["matches"]
+        ul = udoc["binary_lens"]
+        assert ul["status"] == want_status, (mode, ul["status"], ul["reason"])
+        assert ul["analysis_complete"] is False
+        assert ul["negative_evidence_recorded"] is False
+        assert ul["negative_evidence_eligible"] is False
+        if mode == "unavailable":
+            assert ul["available"] is False and ul["ready"] is False
+            assert ul["engine_calls"] == 0 and ul["links"] == []
+        if not expect_links:
+            assert ul["links"] == []
+        else:
+            assert ul["links"]
+            for l in ul["links"]:
+                assert l["status"] == "partial" and l["analysis_complete"] is False
+                assert l["candidate"] is True and l["evidence_class"] == "inferred"
+        uevents = p3_events(cache_dir, sp)
+        assert all(e["kind"] != "no_evidence" for e in uevents)
+        if mode != "decompile_partial":
+            assert all(e["relation"] != "corresponds_to" for e in uevents)
+
+        lk_u, _ = p3_run(["link", "--root", root, "--binary", old_bin,
+                          "--query", q, "--space", sp, "--cache", idx],
+                         cache_dir, mode=mode)
+        assert lk_u["schema"] == "gprobe.graph.v1" and lk_u["ok"] is True
+        assert lk_u["candidate"] is True
+        assert lk_u["retrieval"]["analysis_complete"] is False
+        assert lk_u["retrieval"]["negative_evidence_recorded"] is False
+        if mode == "unavailable":
+            assert lk_u["links"] == [] and lk_u["link_total"] == 0
+            assert lk_u["retrieval"]["status"] == "zword_unavailable"
+            assert lk_u["retrieval"]["available"] is False
+            assert lk_u["graph"]["events_added"] == 0
+        if mode == "preparing":
+            assert lk_u["retrieval"]["status"] == "preparing"
+            assert lk_u["links"] == []
+        assert all(e["kind"] != "no_evidence" for e in p3_events(cache_dir, sp))
+    return "binary lens bounds/paging, patch lens, link source/function, receipts, zword gating and uncertainty"
+
+
+def test_phase3_graph_connect_binary_diff_replay_staleness_and_contradictions():
+    base, root, q, qh, qu, old_bin, new_bin, cache_dir, idx = p3_fixture()
+    log = os.path.join(base, "zw.log")
+    lenv = {"ZWORD_DOUBLE_LOG": log}
+
+    # Populate a graph space with candidate source<->binary links.
+    link_doc, _ = p3_run(["link", "--root", root, "--binary", old_bin,
+                          "--query", q, "--space", "base", "--cache", idx],
+                         cache_dir, extra_env=lenv)
+    assert link_doc["graph"]["events_added"] > 0
+    # Repeating identical ingestion is deduplicated.
+    link_again, _ = p3_run(["link", "--root", root, "--binary", old_bin,
+                            "--query", q, "--space", "base", "--cache", idx],
+                           cache_dir, extra_env=lenv)
+    assert link_again["graph"]["events_added"] == 0
+    assert link_again["graph"]["events_total"] == link_doc["graph"]["events_total"]
+
+    nodes_doc, _ = p3_run(["graph", "nodes", "--space", "base", "--limit", "100"], cache_dir)
+    regions = [n for n in nodes_doc["nodes"] if n["type"] == "source_region"]
+    bfs = [n for n in nodes_doc["nodes"] if n["type"] == "binary_function"]
+    assert regions and len(bfs) >= 2
+    # Choose a source region matched by the helper query later.
+    lk_h, _ = p3_run(["link", "--root", root, "--binary", old_bin,
+                      "--query", qh, "--space", "base", "--cache", idx],
+                     cache_dir, extra_env=lenv)
+    assert lk_h["links"] and any(l["function"] == "helper_value" for l in lk_h["links"])
+    nodes2, _ = p3_run(["graph", "nodes", "--space", "base", "--limit", "100"], cache_dir)
+    h_events = [e for e in p3_events(cache_dir, "base")
+                if e["relation"] == "corresponds_to" and
+                e["receipt"]["binary"]["function"] == "helper_value"]
+    assert h_events, "expected helper_value correspondence"
+    region_h = h_events[0]["subject_key"]
+    bf_helper = h_events[0]["object_key"]
+    bf_check = next(n["key"] for n in bfs if "check_token@0x401000" in n["label"])
+
+    # Local-first replay uses zero zword invocations and needs no zword binary.
+    n_log = len(zword_log_read(log))
+    replay, _ = p3_run(["graph", "connect", "--space", "base", "--from", region_h,
+                        "--to", bf_helper], cache_dir,
+                       extra_env={"ZWORD_BIN": os.path.join(base, "missing-zword")})
+    assert replay["status"] == "evidence_found" and replay["connected"] is True
+    assert replay["local_first"] is True and replay["engine_calls"] == 0
+    assert replay["edges"] and all("receipt" in e for e in replay["edges"])
+    assert any(e["relation"] == "corresponds_to" and e["stale"] is False
+               for e in replay["edges"])
+    assert len(zword_log_read(log)) == n_log
+
+    # GPROBE_GRAPH_SPACE supplies the default graph subcommand space.
+    st_env, _ = p3_run(["graph", "stats"], cache_dir,
+                       extra_env={"GPROBE_GRAPH_SPACE": "base"})
+    st_explicit, _ = p3_run(["graph", "stats", "--space", "base"], cache_dir)
+    assert st_env["space"] == "base" and st_env["events"] == st_explicit["events"]
+    st_override, _ = p3_run(["graph", "stats", "--space", "lens_alias"],
+                            cache_dir,
+                            extra_env={"GPROBE_GRAPH_SPACE": "base"})
+    assert st_override["space"] == "lens_alias" and st_override["events"] == 0
+
+    # Cache miss with --binary retrieves through zword and ingests candidate edges.
+    override_cache = os.path.join(base, "override-cache")
+    miss, _ = p3_run(["graph", "connect", "--space", "miss", "--root", root,
+                      "--cache-dir", override_cache, "--binary", old_bin,
+                      "--query", q, "--from", region_h, "--to", bf_helper],
+                     cache_dir, extra_env=lenv)
+    assert miss["schema"] == "gprobe.graph.v1" and miss["ok"] is True
+    assert miss["connected"] is True and miss["status"] == "evidence_found"
+    assert miss["local_first"] is True and miss["engine_calls"] > 0
+    assert miss["candidate"] is True and miss["confidence"] == "candidate"
+    assert miss["evidence_class"] == "inferred"
+    assert "not proof of equivalence" in miss["uniqueness"]
+    assert miss["retrieval_mode"] == "source_query_to_binary"
+    assert miss["retrieval"]["status"] == "complete"
+    assert miss["retrieval"]["available"] is True and miss["retrieval"]["ready"] is True
+    assert miss["retrieval"]["analysis_complete"] is True
+    assert miss["retrieval"]["negative_evidence_recorded"] is False
+    assert miss["retrieval"]["binary_id"] == "bin-demo"
+    assert miss["retrieval"]["engine_version"] == "0.2.6"
+    assert miss["links"] and all(l["candidate"] is True and l["evidence_class"] == "inferred"
+                                 for l in miss["links"])
+    assert miss["graph"]["space"] == "miss" and miss["graph"]["events_added"] > 0
+    assert miss["edges"] and all("receipt" in e for e in miss["edges"])
+    assert miss["node_total"] >= 1 and miss["edge_total"] >= 1
+    assert miss["caps"] == {"max_nodes": 25, "max_edges": 50, "max_bytes": 16384}
+    assert os.path.exists(os.path.join(override_cache, "graph", "miss", "events.jsonl"))
+    assert not os.path.exists(os.path.join(cache_dir, "graph", "miss", "events.jsonl"))
+
+    # Function -> source mode on a local miss.
+    missf, _ = p3_run(["graph", "connect", "--space", "missfn", "--root", root,
+                       "--cache", idx, "--binary", old_bin, "--to", "check_token"],
+                      cache_dir, extra_env=lenv)
+    assert missf["retrieval_mode"] == "binary_function_to_source"
+    assert missf["connected"] is True and missf["status"] == "evidence_found"
+    assert missf["engine_calls"] > 0
+    assert missf["retrieval"]["status"] == "complete"
+    assert missf["retrieval"]["decompile_status"] == "complete"
+    assert missf["retrieval"]["analysis_complete"] is True
+    assert missf["links"] and missf["graph"]["events_added"] > 0
+    assert any(e["relation"] == "corresponds_to" for e in missf["edges"])
+    missf_bad, _ = p3_run(["graph", "connect", "--space", "missbad", "--root", root,
+                           "--cache", idx, "--binary", old_bin, "--to", "no_such_fn",
+                           "--record-negative", "--complete", "--ttl", "30"],
+                          cache_dir, extra_env=lenv)
+    assert missf_bad["connected"] is False and missf_bad["status"] == "no_evidence"
+    assert missf_bad["retrieval"]["status"] == "function_not_found"
+    assert missf_bad["retrieval"]["analysis_complete"] is False
+    assert missf_bad["negative_evidence_recorded"] is False
+    assert missf_bad["links"] == []
+    assert all(e["kind"] != "no_evidence" for e in p3_events(cache_dir, "missbad"))
+
+    # Sweep-only mode imports and pages functions without inventing links.
+    sweep, _ = p3_run(["graph", "connect", "--space", "sweep", "--binary", old_bin,
+                       "--max-functions", "2"], cache_dir, extra_env=lenv)
+    assert sweep["retrieval_mode"] == "binary_sweep_only"
+    assert sweep["connected"] is False and sweep["status"] == "no_evidence"
+    assert sweep["links"] == [] and sweep["link_total"] == 0
+    assert sweep["retrieval"]["bounded"] is True
+    assert sweep["retrieval"]["max_functions"] == 2 and sweep["retrieval"]["offset"] == 0
+    assert sweep["retrieval"]["functions_total"] == 3
+    assert sweep["retrieval"]["functions_returned"] == 2
+    assert sweep["retrieval"]["next_offset"] == 2
+    assert sweep["retrieval"]["analysis_complete"] is False
+    assert sweep["retrieval"]["negative_evidence_recorded"] is False
+    assert sweep["graph"]["events_added"] == 0
+    assert sweep["edges"] == []
+
+    # Bounded and incomplete analyses are never negative evidence.
+    qn = os.path.join(base, "unrelated_query.js")
+    write(qn, P3_UNRELATED)
+    before_neg_events = len(p3_events(cache_dir, "base"))
+    bounded_neg, _ = p3_run(
+        ["graph", "connect", "--space", "base", "--root", root, "--cache", idx,
+         "--binary", old_bin, "--query", qn, "--from", region_h, "--to", bf_check,
+         "--relations", "corresponds_to", "--bounded-engine", "--max-functions", "2",
+         "--record-negative", "--complete", "--ttl", "30"],
+        cache_dir, extra_env=lenv)
+    assert bounded_neg["status"] == "no_evidence" and bounded_neg["connected"] is False
+    assert bounded_neg["negative_evidence_recorded"] is False
+    assert all(e["kind"] != "no_evidence"
+               for e in p3_events(cache_dir, "base"))
+    prep_neg, _ = p3_run(
+        ["graph", "connect", "--space", "base", "--root", root, "--cache", idx,
+         "--binary", old_bin, "--query", qn, "--from", region_h, "--to", bf_check,
+         "--relations", "corresponds_to", "--record-negative", "--complete",
+         "--ttl", "30"], cache_dir, mode="preparing", extra_env=lenv)
+    assert prep_neg["retrieval"]["status"] == "preparing"
+    assert prep_neg["retrieval"]["analysis_complete"] is False
+    assert prep_neg["negative_evidence_recorded"] is False
+    assert all(e["kind"] != "no_evidence"
+               for e in p3_events(cache_dir, "base"))
+    err, rc = p3_run(
+        ["graph", "connect", "--space", "base", "--root", root, "--cache", idx,
+         "--binary", old_bin, "--query", qn, "--from", region_h, "--to", bf_check,
+         "--relations", "corresponds_to", "--record-negative"],
+        cache_dir, expect_ok=False, extra_env=lenv)
+    assert rc == 2 and err["schema"] == "gprobe.graph.v1"
+    assert err["error"]["code"] == "analysis_incomplete"
+
+    # Explicit complete negative is recorded with TTL and then expires.
+    neg_ev_before = len([e for e in p3_events(cache_dir, "base")
+                         if e["kind"] == "no_evidence"])
+    neg_rec, _ = p3_run(
+        ["graph", "connect", "--space", "base", "--from", region_h, "--to", bf_helper,
+         "--relations", "matches", "--record-negative", "--complete", "--ttl", "60"],
+        cache_dir)
+    assert neg_rec["status"] == "no_evidence_recorded" and neg_rec["recorded"] is True
+    ne = neg_rec["negative_evidence"]
+    assert ne["kind"] == "no_evidence" and ne["relation"] == "no_evidence"
+    assert ne["subject_key"] == region_h and ne["object_key"] == bf_helper
+    assert ne["expires_at"] > ne["observed_at"]
+    assert len([e for e in p3_events(cache_dir, "base")
+                if e["kind"] == "no_evidence"]) == neg_ev_before + 1
+    con, _ = p3_run(["graph", "contradictions", "--space", "base"], cache_dir)
+    conflict = next((c for c in con["contradictions"]
+                     if c["rule"] == "no_evidence_conflict"), None)
+    assert conflict is not None and len(conflict["evidence"]) == 2
+    assert {e["kind"] for e in conflict["evidence"]} == {"no_evidence", "relation"}
+    assert all("receipt" in e for e in conflict["evidence"])
+    assert any(e["relation"] == "corresponds_to" for e in conflict["evidence"])
+    # Age the negative evidence past TTL: contradiction clears and stats count expired.
+    log_path = os.path.join(cache_dir, "graph", "base", "events.jsonl")
+    now = int(time.time())
+    aged = []
+    for e in p3_events(cache_dir, "base"):
+        if e["kind"] == "no_evidence":
+            e["observed_at"] = now - 200
+            e["expires_at"] = now - 100
+            e["receipt"]["timestamp"] = now - 200
+        aged.append(json.dumps(e, separators=(",", ":")))
+    write(log_path, "\n".join(aged) + "\n")
+    stats_exp, _ = p3_run(["graph", "stats", "--space", "base"], cache_dir)
+    assert stats_exp["no_evidence_expired"] >= 1
+    assert stats_exp["no_evidence_active"] == 0
+    con2, _ = p3_run(["graph", "contradictions", "--space", "base"], cache_dir)
+    assert all(c["rule"] != "no_evidence_conflict" for c in con2["contradictions"])
+
+    # Binary diff impact: changed function -> source candidates -> patch siblings.
+    ddiff, _ = p3_run(["graph", "diff", "--space", "diffspace", "--root", root,
+                       "--cache", idx, "--binary-old", old_bin,
+                       "--binary-new", new_bin], cache_dir, extra_env=lenv)
+    assert ddiff["schema"] == "gprobe.graph.v1" and ddiff["ok"] is True
+    assert ddiff["action"] == "diff" and ddiff["binary_diff"] is True
+    assert ddiff["root"] == root and ddiff["engine"] == "zword"
+    assert ddiff["candidate"] is True and ddiff["confidence"] == "candidate"
+    assert ddiff["evidence_class"] == "inferred"
+    assert "not proof of equivalence" in ddiff["uniqueness"]
+    dr = ddiff["retrieval"]
+    assert dr["status"] == "complete" and dr["available"] is True
+    assert dr["ready"] is True and dr["analysis_complete"] is True
+    assert dr["engine_calls"] > 0 and dr["negative_evidence_recorded"] is False
+    assert dr["negative_evidence_eligible"] is False
+    assert dr["engine_version"] == "0.2.6"
+    assert ddiff["old"]["path"] == old_bin and ddiff["new"]["path"] == new_bin
+    assert ddiff["old"]["binary_id"] == "bin-demo" and ddiff["new"]["binary_id"] == "bin-demo"
+    assert ddiff["old"]["file_hash"].startswith("fnv64:")
+    assert ddiff["new"]["file_hash"].startswith("fnv64:")
+    assert ddiff["old"]["file_hash"] != ddiff["new"]["file_hash"]
+    assert ddiff["old"]["import_status"] == "ok" and ddiff["new"]["import_status"] == "ok"
+    assert ddiff["summary"]["status"] == "complete"
+    assert ddiff["summary"]["changed_count"] == 2
+    assert ddiff["summary"]["identical_count"] == 1
+    assert ddiff["changed_total"] == 2 and ddiff["returned"] == 2
+    assert ddiff["next_offset"] == -1 and ddiff["complete"] is True
+    assert ddiff["truncated"] is False and ddiff["negative_evidence_recorded"] is False
+    cfs = ddiff["changed_functions"]
+    assert [f["function"] for f in cfs] == ["check_token", "helper_value"]
+    for f in cfs:
+        assert f["change"] == "modified"
+        assert f["old_address"].startswith("0x") and f["new_address"].startswith("0x")
+        assert f["decompile_old"] == "complete" and f["decompile_new"] == "complete"
+        assert f["source_candidate_total"] == len(f["source_candidates"])
+        for sc in f["source_candidates"]:
+            assert sc["candidate"] is True and sc["evidence_class"] == "inferred"
+            assert sc["path"].startswith("src/")
+            assert sc["span"]["start_line"] <= sc["span"]["end_line"]
+            assert sc["score"] > 0.0
+        pi = f["patch_impact"]
+        assert pi["patch_search_complete"] is True
+        assert pi["fix_sibling_total"] == len(pi["fix_siblings"])
+        for sib in pi["fix_siblings"]:
+            assert sib["kind"] == "patch_sibling" and sib["candidate"] is True
+            assert sib["evidence_class"] == "inferred"
+            assert "manual review" in sib["explanation"]
+    assert ddiff["caps"] == {"max_nodes": 25, "max_edges": 50, "max_bytes": 16384,
+                             "changed_functions": 100,
+                             "source_candidates_per_function": 5,
+                             "fix_siblings_per_function": 10}
+    assert ddiff["graph"]["space"] == "diffspace"
+    assert ddiff["graph"]["events_added"] > 0 and ddiff["edges"]
+    drels = set()
+    for e in ddiff["edges"]:
+        assert "receipt" in e
+        drels.add(e["relation"])
+        if e["relation"] == "corresponds_to":
+            p3_assert_receipt(e["receipt"], candidate=True)
+        else:
+            p3_assert_receipt(e["receipt"], observed=True)
+    assert "changed_in" in drels and "contained_in" in drels
+    # Diff paging returns next_offset and marks analysis incomplete when truncated.
+    dpage, _ = p3_run(["graph", "diff", "--space", "diffspace2", "--root", root,
+                       "--cache", idx, "--binary-old", old_bin,
+                       "--binary-new", new_bin, "--offset", "0", "--limit", "1"],
+                      cache_dir, extra_env=lenv)
+    assert len(dpage["changed_functions"]) == 1
+    assert dpage["changed_total"] == 2 and dpage["next_offset"] == 1
+    assert dpage["complete"] is False and dpage["truncated"] is True
+    assert dpage["retrieval"]["analysis_complete"] is False
+    assert dpage["retrieval"]["status"] == "incomplete"
+    dpage2, _ = p3_run(["graph", "diff", "--space", "diffspace3", "--root", root,
+                        "--cache", idx, "--binary-old", old_bin,
+                        "--binary-new", new_bin, "--offset", "1", "--limit", "1"],
+                       cache_dir, extra_env=lenv)
+    assert [f["function"] for f in dpage2["changed_functions"]] == ["helper_value"]
+    assert dpage2["next_offset"] == -1 and dpage2["complete"] is True
+    assert dpage2["truncated"] is False
+    # Partial diff summary never becomes complete or negative evidence.
+    dpart, _ = p3_run(["graph", "diff", "--space", "diffpartial", "--root", root,
+                       "--cache", idx, "--binary-old", old_bin,
+                       "--binary-new", new_bin], cache_dir, mode="diff_partial",
+                      extra_env=lenv)
+    assert dpart["retrieval"]["status"] == "partial"
+    assert dpart["retrieval"]["analysis_complete"] is False
+    assert dpart["complete"] is False
+    assert dpart["negative_evidence_recorded"] is False
+    assert dpart["changed_functions"] == []
+    assert all(e["kind"] != "no_evidence" for e in p3_events(cache_dir, "diffpartial"))
+
+    # Staleness from changed source content and changed binary bytes.
+    stale_query, _ = p3_run(["query", root, "--query", q, "--cache", idx, "--top", "20",
+                             "--binary", old_bin, "--graph", "on",
+                             "--graph-space", "stale"], cache_dir, extra_env=lenv)
+    assert stale_query["graph"]["events_added"] > 0
+    stale_events = p3_events(cache_dir, "stale")
+    corr_ev = next(e for e in stale_events if e["relation"] == "corresponds_to")
+    st0, _ = p3_run(["graph", "stats", "--space", "stale"], cache_dir)
+    assert st0["stale_edges"] == 0
+    # edit source file matched by the query
+    write(os.path.join(root, "src/a.ts"), P3_CHECK_TS.replace("value * 2", "value * 5"))
+    st1, _ = p3_run(["graph", "stats", "--space", "stale"], cache_dir)
+    assert st1["stale_edges"] >= 1
+    ex1, _ = p3_run(["graph", "explain", "--space", "stale", "--edge", corr_ev["id"]], cache_dir)
+    assert ex1["edge"]["stale"] is True
+    sd, _ = p3_run(["graph", "diff", "--space", "stale"], cache_dir)
+    assert sd["stale_count"] >= 1
+    assert any(e["relation"] == "corresponds_to" and e["stale"] is True
+               for e in sd["stale_edges"])
+    assert any(e["receipt"]["source"]["path"] == "src/a.ts"
+               for e in sd["stale_edges"] if e["relation"] == "corresponds_to")
+    # restore source, then change binary bytes
+    write(os.path.join(root, "src/a.ts"), P3_CHECK_TS)
+    st2, _ = p3_run(["graph", "stats", "--space", "stale"], cache_dir)
+    assert st2["stale_edges"] == 0
+    write(old_bin, b"oldbinary-CHANGED-payload\n", mode="wb")
+    st3, _ = p3_run(["graph", "stats", "--space", "stale"], cache_dir)
+    assert st3["stale_edges"] >= 1
+    ex3, _ = p3_run(["graph", "explain", "--space", "stale", "--edge", corr_ev["id"]], cache_dir)
+    assert ex3["edge"]["stale"] is True
+    sd3, _ = p3_run(["graph", "diff", "--space", "stale"], cache_dir)
+    assert any(e["relation"] == "corresponds_to" and e["stale"] is True
+               for e in sd3["stale_edges"])
+    # query --binary with graph on does not mark stale edges fresh until re-query
+    return "local-first replay, graph env/cache-dir, binary connect modes, negative gating/TTL, diff impact paging, staleness, contradictions"
+
+
+def test_phase3_mcp_graph_tools_caps_and_plugin_contract():
+    base, root, q, qh, qu, old_bin, new_bin, cache_dir, idx = p3_fixture()
+    log = os.path.join(base, "zw.log")
+    # Populate a real space so MCP calls exercise the compiled CLI end to end.
+    lk, _ = p3_run(["link", "--root", root, "--binary", old_bin, "--query", q,
+                    "--space", "mcp", "--cache", idx], cache_dir)
+    assert lk["graph"]["events_added"] > 0
+    nodes, _ = p3_run(["graph", "nodes", "--space", "mcp", "--limit", "100"], cache_dir)
+    reg = next(n for n in nodes["nodes"] if n["type"] == "source_region")
+    bf = next(n for n in nodes["nodes"] if n["type"] == "binary_function")
+
+    # Build a large valid graph space directly from a real event to exercise caps.
+    sample = p3_events(cache_dir, "mcp")[0]
+    big_space_dir = os.path.join(cache_dir, "graph", "bigcap")
+    os.makedirs(big_space_dir, exist_ok=True)
+    hub_key = "query:cap-hub"
+    hub_label = "cap-hub"
+    big_lines = []
+    for i in range(60):
+        e = json.loads(json.dumps(sample))
+        e["id"] = "e_cap_%040d" % i
+        e["obs"] = "obs_cap_%040d" % i
+        e["relation"] = "matches"
+        e["subject"] = hub_label
+        e["subject_key"] = hub_key
+        e["subject_type"] = "query"
+        e["object"] = "src/cap_%02d.ts:1-1" % i
+        e["object_key"] = "region:cap_%02d" % i
+        e["object_type"] = "source_region"
+        e["receipt"]["source"]["path"] = "src/cap_%02d.ts" % i
+        e["observed_at"] = int(time.time())
+        e["expires_at"] = 0
+        big_lines.append(json.dumps(e, separators=(",", ":")))
+    write(os.path.join(big_space_dir, "events.jsonl"), "\n".join(big_lines) + "\n")
+
+    wrapper = os.path.join(HERE, "..", "mcp", "gprobe_mcp.py")
+    cenv = dict(os.environ)
+    for k in ZW_KNOWN_ENV:
+        cenv.pop(k, None)
+    cenv["GPROBE_BIN"] = GPROBE
+    cenv["GPROBE_CACHE_DIR"] = cache_dir
+    cenv["ZWORD_BIN"] = ZWORD_DOUBLE
+    cenv["ZWORD_DOUBLE_MODE"] = "good"
+    cenv["ZWORD_DOUBLE_LOG"] = log
+
+    requests = [
+        {"jsonrpc": "2.0", "id": "init", "method": "initialize",
+         "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                    "clientInfo": {"name": "test", "version": "1"}}},
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+         "params": {"name": "gprobe_graph", "arguments": {
+             "action": "stats", "space": "mcp"}}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+         "params": {"name": "gprobe_graph", "arguments": {
+             "action": "nodes", "space": "mcp", "type": "source_region"}}},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+         "params": {"name": "gprobe_graph", "arguments": {
+             "action": "connect", "space": "mcp",
+             "from": reg["key"], "to": bf["key"]}}},
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+         "params": {"name": "gprobe_graph", "arguments": {
+             "action": "connect", "space": "mcp",
+             "from": reg["key"], "to": bf["key"], "format": "markdown"}}},
+        {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+         "params": {"name": "gprobe_graph", "arguments": {
+             "action": "diff", "space": "mcpdiff", "root": root,
+             "cache_dir": cache_dir, "binary_old": old_bin,
+             "binary_new": new_bin}}},
+        {"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+         "params": {"name": "gprobe_graph", "arguments": {
+             "action": "expand", "space": "bigcap",
+             "node": hub_key, "depth": 1, "limit": 1000}}},
+        {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+         "params": {"name": "gprobe_graph", "arguments": {
+             "action": "expand", "space": "bigcap",
+             "node": hub_key, "depth": 1, "limit": 1000, "format": "markdown"}}},
+        {"jsonrpc": "2.0", "id": 8, "method": "tools/call",
+         "params": {"name": "gprobe_graph", "arguments": {
+             "action": "export", "space": "bigcap", "export_format": "jsonl"}}},
+        {"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+         "params": {"name": "gprobe_search", "arguments": {
+             "root": root, "query_path": q, "top": 5,
+             "binary_path": old_bin, "graph": True, "graph_space": "mcpsearch",
+             "bounded_engine": True, "max_functions": 2}}},
+        {"jsonrpc": "2.0", "id": 10, "method": "tools/call",
+         "params": {"name": "gprobe_graph", "arguments": {
+             "action": "bogus"}}},
+        {"jsonrpc": "2.0", "id": 11, "method": "tools/call",
+         "params": {"name": "gprobe_graph", "arguments": {
+             "action": "diff", "root": root, "binary_old": old_bin}}},
+        {"jsonrpc": "2.0", "id": 12, "method": "tools/call",
+         "params": {"name": "gprobe_graph", "arguments": {
+             "action": "stats", "bogus_option": 1}}},
+        {"jsonrpc": "2.0", "id": 13, "method": "tools/call",
+         "params": {"name": "gprobe_graph", "arguments": {
+             "action": "stats", "space": "mcp", "format": "markdown"}}},
+    ]
+    payload = "\n".join(json.dumps(r) for r in requests) + "\n"
+    p = subprocess.run([sys.executable, wrapper], input=payload, capture_output=True,
+                       text=True, env=cenv, cwd=base, timeout=180)
+    assert p.returncode == 0, (p.returncode, p.stderr)
+    lines = [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
+    assert len(lines) == len(requests), (len(lines), p.stdout[:1000], p.stderr)
+    by_id = {r["id"]: r for r in lines}
+
+    r1 = by_id[1]["result"]
+    assert not r1.get("isError"), r1
+    gstats = json.loads(r1["content"][0]["text"])
+    assert gstats["schema"] == "gprobe.graph.v1" and gstats["action"] == "stats"
+    assert gstats["caps"] == {"max_nodes": 25, "max_edges": 50, "max_bytes": 16384}
+    assert gstats["output_truncated"] is False
+
+    r2 = by_id[2]["result"]
+    gnodes = json.loads(r2["content"][0]["text"])
+    assert gnodes["action"] == "nodes" and gnodes["nodes"]
+    assert len(gnodes["nodes"]) <= 25
+    assert gnodes["caps"]["max_nodes"] == 25
+
+    r3 = by_id[3]["result"]
+    assert not r3.get("isError"), r3
+    gcon = json.loads(r3["content"][0]["text"])
+    assert gcon["action"] == "connect" and gcon["connected"] is True
+    assert gcon["local_first"] is True and gcon["engine_calls"] == 0
+    assert gcon["edges"] and all("receipt" in e for e in gcon["edges"])
+    assert gcon["caps"]["max_edges"] == 50 and len(gcon["edges"]) <= 50
+
+    r4 = by_id[4]["result"]
+    assert not r4.get("isError"), r4
+    md = r4["content"][0]["text"]
+    assert md.startswith("# gprobe graph connect"), md[:120]
+    assert "Path:" in md and "Evidence edges" in md and "[receipt:" in md
+    assert "confidence=candidate" in md and "evidence_class=inferred" in md, md
+    assert len(md.encode("utf-8")) <= 16384
+
+    r5 = by_id[5]["result"]
+    assert not r5.get("isError"), r5
+    gdiff = json.loads(r5["content"][0]["text"])
+    assert gdiff["binary_diff"] is True and gdiff["action"] == "diff"
+    assert gdiff["changed_functions"] and gdiff["complete"] is True
+    assert gdiff["caps"]["changed_functions"] == 100
+    assert gdiff["retrieval"]["analysis_complete"] is True
+    assert len(json.dumps(gdiff, separators=(",", ":")).encode("utf-8")) <= 16384
+
+    r6 = by_id[6]["result"]
+    assert not r6.get("isError"), r6
+    big = json.loads(r6["content"][0]["text"])
+    assert big["action"] == "expand"
+    assert big["caps"] == {"max_nodes": 25, "max_edges": 50, "max_bytes": 16384}
+    assert big["truncated"] is True and big["output_truncated"] is True
+    assert len(big["nodes"]) <= 25 and big["nodes_returned"] == len(big["nodes"])
+    assert len(big["edges"]) <= 50 and big["edges_returned"] == len(big["edges"])
+    assert big["edges_truncated"] is True
+    assert big["nodes_truncated"] is True
+    assert len(r6["content"][0]["text"].encode("utf-8")) <= 16384
+    assert all("receipt" in e for e in big["edges"])
+    assert big["node_total"] == 61 and big["edge_total"] == 60
+
+    r7 = by_id[7]["result"]
+    assert not r7.get("isError"), r7
+    bigmd = r7["content"][0]["text"]
+    assert bigmd.startswith("# gprobe graph expand")
+    assert "Output capped: nodes<=25, edges<=50, bytes<=16384 (truncated=true)" in bigmd, bigmd[:400]
+    assert len(bigmd.encode("utf-8")) <= 16384
+
+    r8 = by_id[8]["result"]
+    assert not r8.get("isError"), r8
+    exp = json.loads(r8["content"][0]["text"])
+    assert exp["action"] == "export" and exp["format"] == "jsonl"
+    assert exp["truncated"] is True and exp["output_truncated"] is True
+    assert exp["caps"]["max_bytes"] == 16384
+    assert len(exp["text"].encode("utf-8")) <= 16384
+    assert len(r8["content"][0]["text"].encode("utf-8")) <= 16384
+
+    r9 = by_id[9]["result"]
+    assert not r9.get("isError"), r9
+    sdoc = json.loads(r9["content"][0]["text"])
+    assert sdoc["schema"] == "gprobe.result.v1" and sdoc["ok"] is True
+    assert sdoc["binary_lens"]["candidate"] is True
+    assert sdoc["binary_lens"]["bounded"] is True
+    assert sdoc["binary_lens"]["max_functions"] == 2
+    assert sdoc["graph"]["space"] == "mcpsearch"
+    assert sdoc["graph"]["events_added"] > 0
+
+    r10 = by_id[10]["result"]
+    assert r10["isError"] is True
+    e10 = json.loads(r10["content"][0]["text"])
+    assert e10["schema"] == "gprobe.graph.v1" and e10["error"]["code"] == "invalid_action"
+    r11 = by_id[11]["result"]
+    assert r11["isError"] is True
+    assert json.loads(r11["content"][0]["text"])["error"]["code"] == "invalid_options"
+    r12 = by_id[12]["result"]
+    assert r12["isError"] is True
+    assert json.loads(r12["content"][0]["text"])["error"]["code"] == "invalid_options"
+    r13 = by_id[13]["result"]
+    md13 = r13["content"][0]["text"]
+    assert md13.startswith("# gprobe graph stats") and "Status:" not in md13
+    assert "gprobe.graph.v1" not in md13
+
+    plugin_src = open(os.path.join(HERE, "..", "opencode-plugin", "index.ts"),
+                      encoding="utf-8").read()
+    for needle in ("gprobe_graph", "GRAPH_ACTIONS", "GRAPH_MAX_NODES = 25",
+                   "GRAPH_MAX_EDGES = 50", "GRAPH_MAX_BYTES = 16384",
+                   "capGraphDocument", "renderGraphMarkdown", "output_truncated",
+                   "nodes_truncated", "edges_truncated", "--cache-dir",
+                   "binary_old", "binary_new", "bounded_engine", "max_functions",
+                   "source<->binary"):
+        assert needle in plugin_src, needle
+    return "MCP gprobe_graph actions/caps/truncation/Markdown, MCP binary search, validation, plugin contract"
 
 TESTS = [
     test_empty_dir,
@@ -3792,6 +4744,9 @@ TESTS = [
     test_phase2_zword_status_discovery_compat_and_isolation,
     test_phase2_zword_call_allowlist_store_and_status_mapping,
     test_phase2_zword_bounds_timeout_output_and_process_cleanup,
+    test_phase3_binary_lens_and_link_workflows,
+    test_phase3_graph_connect_binary_diff_replay_staleness_and_contradictions,
+    test_phase3_mcp_graph_tools_caps_and_plugin_contract,
 ]
 
 

@@ -38,6 +38,18 @@ vendored in this repository:
   If you install or redistribute zword, follow zword's own Apache-2.0 license
   and notices.
 
+## zword contract test double (test-only)
+
+- File: `tests/zword_contract_double.py`
+- Relationship: a deterministic, in-repository executable test double that
+  implements the documented zword CLI contract (version/help probing, candidate
+  read/analysis commands, uncertainty modes, and optional `source-*` commands)
+  so contract and regression tests can run offline without a live zword binary
+  or reverse-engineering engine. It is not zword, does not contain zword source
+  code, is not installed, and is never used by the compiled `gprobe` binary at
+  runtime. It exists only to validate argv, capability, parsing, paging, and
+  failure-handling behavior against the declared contract.
+
 ## Tools and systems cited for comparison
 
 `ripgrep`, GNU `grep`, `find`, Zoekt, ast-grep, Comby, Siamese, PMD CPD,

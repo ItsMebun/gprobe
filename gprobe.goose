@@ -34,6 +34,8 @@ extern fn gs_lstat(path: const u8[:], size_out: i64&, mtime_out: i64&,
                    ctime_out: i64&, kind_out: i32&, err_out: i32&) -> i32;
 extern fn gs_graph_append(path: const u8[:], line: const u8[:], max_bytes: i64) -> i32;
 extern fn gs_graph_write(path: const u8[:], data: const u8[:]) -> i32;
+extern fn gs_file_hash(path: const u8[:]) -> u64;
+extern fn gs_env_set(name: const u8[:], value: const u8[:]) -> i32;
 extern fn gs_proc_run(argv: const u8[:], input: const u8[:], timeout_ms: i64,
                       max_out: i64, max_err: i64,
                       out: u8[>..]&, err: u8[>..]&,
@@ -73,6 +75,12 @@ let ZW_CAP_SOURCE_BUILD_SYMBOLS = 16384;
 let ZW_CAP_SOURCE_SYMBOLS = 32768;
 let ZW_CAP_REQUIRED_MASK = 1023;
 let ZW_CAP_SOURCE_MASK = 64512;
+let ZWORD_DEFAULT_MAX_FUNCTIONS = 25;
+let ZWORD_MAX_FUNCTIONS = 256;
+let ZWORD_DECOMPILE_MAX_BYTES = 65536;
+let GRAPH_AGENT_MAX_NODES = 25;
+let GRAPH_AGENT_MAX_EDGES = 50;
+let GRAPH_AGENT_MAX_BYTES = 16384;
 
 let KGRAM = 5;
 let WINNOW = 10;
@@ -5776,6 +5784,8 @@ root struct GInput {
     pseudocode_line: i64 = 0,
     instruction_address: u8[>..] = [],
     instruction_bytes: u8[>..] = [],
+    binary_file_hash: u8[>..] = [],
+    evidence_hash: u8[>..] = [],
     score: f64 = 0.0,
     shape: f64 = 0.0,
     exact: f64 = 0.0,
@@ -5822,6 +5832,8 @@ struct GEvent {
     addr_o: i32, addr_l: i32,
     iaddr_o: i32, iaddr_l: i32,
     ibytes_o: i32, ibytes_l: i32,
+    bfh_o: i32, bfh_l: i32,
+    evh_o: i32, evh_l: i32,
 }
 
 root struct Graph {
@@ -5960,6 +5972,14 @@ fn graph_receipt_json(g: Graph&, ev: GEvent, out: u8[>..]&) {
     graph_json_str(out, gblob_get(g, ev.iaddr_o, ev.iaddr_l));
     out.append(",\"instruction_bytes\":");
     graph_json_str(out, gblob_get(g, ev.ibytes_o, ev.ibytes_l));
+    if ev.bfh_l > 0 {
+        out.append(",\"binary_file_hash\":");
+        graph_json_str(out, gblob_get(g, ev.bfh_o, ev.bfh_l));
+    }
+    if ev.evh_l > 0 {
+        out.append(",\"evidence_hash\":");
+        graph_json_str(out, gblob_get(g, ev.evh_o, ev.evh_l));
+    }
     out.append("},\"scores\":{\"score\":");
     append_fixed4(out, ev.score);
     out.append(",\"shape\":");
@@ -6090,6 +6110,8 @@ fn graph_parse_line(g: Graph&, lv: const u8[:]) -> bool {
     let addr_o, addr_l = gtake(g, bin, "address", 32);
     let iaddr_o, iaddr_l = gtake(g, bin, "instruction_address", 32);
     let ibytes_o, ibytes_l = gtake(g, bin, "instruction_bytes", 80);
+    let bfh_o, bfh_l = gtake(g, bin, "binary_file_hash", 80);
+    let evh_o, evh_l = gtake(g, bin, "evidence_hash", 80);
     g.events.push(GEvent {
         kind: kind, observed_at: observed_at, expires_at: expires_at,
         span_start: span_s, span_end: span_e, pseudocode_line: pl,
@@ -6111,6 +6133,7 @@ fn graph_parse_line(g: Graph&, lv: const u8[:]) -> bool {
         art_o: art_o, art_l: art_l, func_o: func_o, func_l: func_l,
         addr_o: addr_o, addr_l: addr_l, iaddr_o: iaddr_o, iaddr_l: iaddr_l,
         ibytes_o: ibytes_o, ibytes_l: ibytes_l,
+        bfh_o: bfh_o, bfh_l: bfh_l, evh_o: evh_o, evh_l: evh_l,
     });
     return true;
 }
@@ -6170,6 +6193,7 @@ fn graph_compact(g: Graph&) {
 
 fn graph_append_raw(g: Graph&, line: const u8[:]) -> bool {
     if g.path.len == 0 || line.len == 0 { return false; }
+    if g.space.len > 0 { graph_ensure_dirs(g.space[0..g.space.len]); }
     if g.events.len >= GRAPH_MAX_EVENTS { graph_compact(g); }
     var rc = gs_graph_append(g.path, line, GRAPH_MAX_BYTES);
     if rc == 1 {
@@ -6238,6 +6262,10 @@ fn graph_add_event(g: Graph&, inp: GInput&) -> bool {
     for x in inp.address { ob.push(x); } ob.push(31);
     for x in inp.instruction_address { ob.push(x); } ob.push(31);
     for x in inp.instruction_bytes { ob.push(x); } ob.push(31);
+    for x in inp.binary_file_hash { ob.push(x); } ob.push(31);
+    for x in inp.evidence_hash { ob.push(x); } ob.push(31);
+    for x in inp.binary_path { ob.push(x); } ob.push(31);
+    for x in inp.artifact_id { ob.push(x); } ob.push(31);
     var num: u8[>..] = [];
     format_int(num, inp.span_start); ob.append(num); ob.push(31);
     num.clear(); format_int(num, inp.span_end); ob.append(num); ob.push(31);
@@ -6292,6 +6320,8 @@ fn graph_add_event(g: Graph&, inp: GInput&) -> bool {
     let addr_o, addr_l = gblob_put(g, inp.address, 32);
     let iaddr_o, iaddr_l = gblob_put(g, inp.instruction_address, 32);
     let ibytes_o, ibytes_l = gblob_put(g, inp.instruction_bytes, 80);
+    let bfh_o, bfh_l = gblob_put(g, inp.binary_file_hash, 80);
+    let evh_o, evh_l = gblob_put(g, inp.evidence_hash, 80);
     var ev = GEvent {
         kind: kind, observed_at: now, expires_at: inp.expires_at,
         span_start: inp.span_start, span_end: inp.span_end,
@@ -6320,6 +6350,7 @@ fn graph_add_event(g: Graph&, inp: GInput&) -> bool {
         addr_o: addr_o, addr_l: addr_l,
         iaddr_o: iaddr_o, iaddr_l: iaddr_l,
         ibytes_o: ibytes_o, ibytes_l: ibytes_l,
+        bfh_o: bfh_o, bfh_l: bfh_l, evh_o: evh_o, evh_l: evh_l,
     };
     var line: u8[>..] = [];
     graph_ev_json(g, ev, line);
@@ -6559,12 +6590,24 @@ fn graph_event_live(ev: GEvent, now: i64) -> bool {
 fn graph_event_stale(g: Graph&, ev: GEvent) -> bool {
     let spath = gblob_get(g, ev.spath_o, ev.spath_l);
     let fhash = gblob_get(g, ev.fhash_o, ev.fhash_l);
-    if spath.len == 0 || fhash.len == 0 { return false; }
-    let sroot = gblob_get(g, ev.sroot_o, ev.sroot_l);
-    var si = SrcInfo { .. };
-    graph_source_info(sroot, spath, ev.span_start, ev.span_end, si);
-    if !si.ok { return true; }
-    return !graph_blobs_eq(g, si.file_hash, fhash);
+    if spath.len > 0 && fhash.len > 0 {
+        let sroot = gblob_get(g, ev.sroot_o, ev.sroot_l);
+        var si = SrcInfo { .. };
+        graph_source_info(sroot, spath, ev.span_start, ev.span_end, si);
+        if !si.ok { return true; }
+        if !graph_blobs_eq(g, si.file_hash, fhash) { return true; }
+    }
+    let bpath = gblob_get(g, ev.bpath_o, ev.bpath_l);
+    let bfh = gblob_get(g, ev.bfh_o, ev.bfh_l);
+    if bpath.len > 0 && bfh.len > 0 {
+        if !file_exists(bpath) { return true; }
+        let h = gs_file_hash(bpath);
+        if h == 0 { return true; }
+        var hb: u8[>..] = [];
+        graph_hash_str(hb, h);
+        if !graph_blobs_eq(g, hb[0..hb.len], bfh) { return true; }
+    }
+    return false;
 }
 
 fn graph_path_bytes(path: const u8[:]) -> i64 {
@@ -6715,6 +6758,14 @@ fn graph_write_receipt(w: json::Writer&, g: Graph&, ev: GEvent) {
         w.write_string(gblob_get(g, ev.iaddr_o, ev.iaddr_l));
         w.write_key("instruction_bytes");
         w.write_string(gblob_get(g, ev.ibytes_o, ev.ibytes_l));
+        if ev.bfh_l > 0 {
+            w.write_key("binary_file_hash");
+            w.write_string(gblob_get(g, ev.bfh_o, ev.bfh_l));
+        }
+        if ev.evh_l > 0 {
+            w.write_key("evidence_hash");
+            w.write_string(gblob_get(g, ev.evh_o, ev.evh_l));
+        }
     };
     w.write_key("scores"); w.write_object() {
         w.write_key("score"); w.write_number(round4(ev.score));
@@ -6735,11 +6786,15 @@ fn graph_write_event(w: json::Writer&, g: Graph&, ev: GEvent, stale: bool) {
             w.write_key("type"); w.write_string(gblob_get(g, ev.stype_o, ev.stype_l));
             w.write_key("label"); w.write_string(gblob_get(g, ev.subj_o, ev.subj_l));
         };
+        w.write_key("subject_key"); w.write_string(gblob_get(g, ev.skey_o, ev.skey_l));
+        w.write_key("subject_type"); w.write_string(gblob_get(g, ev.stype_o, ev.stype_l));
         w.write_key("object"); w.write_object() {
             w.write_key("key"); w.write_string(gblob_get(g, ev.okey_o, ev.okey_l));
             w.write_key("type"); w.write_string(gblob_get(g, ev.otype_o, ev.otype_l));
             w.write_key("label"); w.write_string(gblob_get(g, ev.obj_o, ev.obj_l));
         };
+        w.write_key("object_key"); w.write_string(gblob_get(g, ev.okey_o, ev.okey_l));
+        w.write_key("object_type"); w.write_string(gblob_get(g, ev.otype_o, ev.otype_l));
         w.write_key("receipt"); w.write_object() {
             graph_write_receipt(w, g, ev);
         };
@@ -6883,780 +6938,6 @@ fn graph_count_relation(g: Graph&, rel_name: const u8[:], now: i64) -> i64 {
         if graph_slice_eq(gblob_get(g, ev.rel_o, ev.rel_l), rel_name) { n++; }
     }
     return n;
-}
-
-fn graph_main(a: u8[:][>..]) {
-    if a.len < 3 { graph_error("usage", "missing graph action; expected stats, entities, nodes, expand, path, connect, explain, contradictions, diff, export, or forget"); }
-    let action = a[2];
-    let valid = graph_slice_eq(action, "stats") ||
-                graph_slice_eq(action, "entities") ||
-                graph_slice_eq(action, "nodes") ||
-                graph_slice_eq(action, "expand") ||
-                graph_slice_eq(action, "path") ||
-                graph_slice_eq(action, "connect") ||
-                graph_slice_eq(action, "explain") ||
-                graph_slice_eq(action, "contradictions") ||
-                graph_slice_eq(action, "diff") ||
-                graph_slice_eq(action, "export") ||
-                graph_slice_eq(action, "forget");
-    if !valid { graph_error("usage", "unknown graph action"); }
-
-    var space: const u8[:] = "";
-    var node_arg: const u8[:] = "";
-    var from_arg: const u8[:] = "";
-    var to_arg: const u8[:] = "";
-    var edge_arg: const u8[:] = "";
-    var type_filter: const u8[:] = "";
-    var rel_filter: const u8[:] = "";
-    var fmt_arg: const u8[:] = "json";
-    var depth: i64 = 1;
-    var max_hops: i64 = 3;
-    var limit: i64 = 100;
-    var since: i64 = 0;
-    var use_since = false;
-    var ttl: i64 = GRAPH_DEFAULT_NEG_TTL;
-    var record_negative = false;
-    var analysis_complete = false;
-    var pos1: const u8[:] = "";
-    var pos2: const u8[:] = "";
-    var posn: i64 = 0;
-    var i: i64 = 3;
-    while i < a.len {
-        let arg = a[i];
-        if (arg == "--space" || arg == "--graph-space") && i + 1 < a.len {
-            space = a[i + 1]; i += 2;
-        } else if arg == "--cache-dir" && i + 1 < a.len {
-            i += 2;
-        } else if arg == "--node" && i + 1 < a.len {
-            node_arg = a[i + 1]; i += 2;
-        } else if arg == "--from" && i + 1 < a.len {
-            from_arg = a[i + 1]; i += 2;
-        } else if arg == "--to" && i + 1 < a.len {
-            to_arg = a[i + 1]; i += 2;
-        } else if arg == "--edge" && i + 1 < a.len {
-            edge_arg = a[i + 1]; i += 2;
-        } else if arg == "--type" && i + 1 < a.len {
-            type_filter = a[i + 1]; i += 2;
-        } else if arg == "--relations" && i + 1 < a.len {
-            rel_filter = a[i + 1]; i += 2;
-        } else if arg == "--format" && i + 1 < a.len {
-            fmt_arg = a[i + 1]; i += 2;
-        } else if arg == "--depth" && i + 1 < a.len {
-            let n, ok = parse_int(a[i + 1]);
-            if !ok || n < 0 || n > 5 { graph_error("usage", "--depth expects 0..5"); }
-            depth = n; i += 2;
-        } else if arg == "--max-hops" && i + 1 < a.len {
-            let n, ok = parse_int(a[i + 1]);
-            if !ok || n < 1 || n > 8 { graph_error("usage", "--max-hops expects 1..8"); }
-            max_hops = n; i += 2;
-        } else if arg == "--limit" && i + 1 < a.len {
-            let n, ok = parse_int(a[i + 1]);
-            if !ok || n < 1 || n > 1000 { graph_error("usage", "--limit expects 1..1000"); }
-            limit = n; i += 2;
-        } else if arg == "--since" && i + 1 < a.len {
-            let n, ok = parse_int(a[i + 1]);
-            if !ok || n < 0 { graph_error("usage", "--since expects a non-negative timestamp"); }
-            since = n; use_since = true; i += 2;
-        } else if arg == "--ttl" && i + 1 < a.len {
-            let n, ok = parse_int(a[i + 1]);
-            if !ok || n < 1 || n > 2592000 { graph_error("usage", "--ttl expects 1..2592000 seconds"); }
-            ttl = n; i += 2;
-        } else if arg == "--record-negative" {
-            record_negative = true; i++;
-        } else if arg == "--complete" {
-            analysis_complete = true; i++;
-        } else if arg == "--space" || arg == "--graph-space" || arg == "--cache-dir" ||
-                  arg == "--node" || arg == "--from" || arg == "--to" ||
-                  arg == "--edge" || arg == "--type" || arg == "--relations" ||
-                  arg == "--format" || arg == "--depth" || arg == "--max-hops" ||
-                  arg == "--limit" || arg == "--since" || arg == "--ttl" {
-            graph_error("usage", "option requires a value");
-        } else if arg.len > 0 && arg[0] == '-' {
-            graph_error("usage", "unknown option");
-        } else {
-            if posn == 0 { pos1 = arg; } else if posn == 1 { pos2 = arg; }
-            else { graph_error("usage", "too many positional arguments"); }
-            posn++; i++;
-        }
-    }
-    if space.len == 0 { space = "default"; }
-    if !graph_space_valid(space) {
-        graph_error("invalid_space", "graph space must be 1..32 chars from letters, digits, dot, underscore or hyphen");
-    }
-    if pos1.len > 0 && node_arg.len == 0 { node_arg = pos1; }
-    if pos1.len > 0 && from_arg.len == 0 { from_arg = pos1; }
-    if pos2.len > 0 && to_arg.len == 0 { to_arg = pos2; }
-    if pos1.len > 0 && edge_arg.len == 0 { edge_arg = pos1; }
-
-    if graph_slice_eq(action, "forget") {
-        let p = graph_file_path(space);
-        var existed = file_exists(p);
-        var n: i64 = 0;
-        if existed {
-            var g = Graph { .. };
-            graph_load(g, space);
-            n = g.events.len;
-            let ok = delete_file(p);
-            if !ok { graph_error("forget_failed", "could not delete graph log"); }
-        }
-        graph_emit_action(action, space) { w =>
-            w.write_key("path"); w.write_string(p);
-            w.write_key("existed"); w.write_bool(existed);
-            w.write_key("removed"); w.write_bool(existed);
-            w.write_key("events_forgotten"); w.write_int(n);
-        };
-        return;
-    }
-
-    var g = Graph { .. };
-    graph_load(g, space);
-    let now = time() as i64;
-
-    if graph_slice_eq(action, "stats") {
-        var nodes = GNodeList { .. };
-        graph_collect_nodes(g, now, "", "", false, 0, nodes);
-        var edges_n: i64 = 0;
-        var neg_active: i64 = 0;
-        var neg_expired: i64 = 0;
-        var stale_n: i64 = 0;
-        var latest: i64 = 0;
-        for i in 0..g.events.len {
-            let ev = g.events[i];
-            if ev.observed_at > latest { latest = ev.observed_at; }
-            if ev.kind == 1 {
-                if graph_event_live(ev, now) { neg_active++; } else { neg_expired++; }
-            } else {
-                edges_n++;
-                if graph_event_stale(g, ev) { stale_n++; }
-            }
-        }
-        let bytes = graph_path_bytes(g.path);
-        graph_emit_action(action, space) { w =>
-            w.write_key("path"); w.write_string(g.path[0..g.path.len]);
-            w.write_key("file_bytes"); w.write_int(bytes);
-            w.write_key("events"); w.write_int(g.events.len);
-            w.write_key("edges"); w.write_int(edges_n);
-            w.write_key("nodes"); w.write_int(nodes.nodes.len);
-            w.write_key("no_evidence_active"); w.write_int(neg_active);
-            w.write_key("no_evidence_expired"); w.write_int(neg_expired);
-            w.write_key("stale_edges"); w.write_int(stale_n);
-            w.write_key("corrupt_lines"); w.write_int(g.corrupt);
-            w.write_key("latest_at"); w.write_int(latest);
-            w.write_key("max_events"); w.write_int(GRAPH_MAX_EVENTS);
-            w.write_key("max_bytes"); w.write_int(GRAPH_MAX_BYTES);
-            w.write_key("by_relation"); w.write_object() {
-                let rels = ["matches", "clone_of", "corresponds_to", "called_by",
-                            "calls", "references_string", "contained_in",
-                            "changed_in", "same_as", "supports", "contradicts",
-                            "stale"];
-                for r in rels {
-                    w.write_key(r); w.write_int(graph_count_relation(g, r, now));
-                }
-            };
-        };
-        return;
-    }
-
-    if graph_slice_eq(action, "entities") || graph_slice_eq(action, "nodes") {
-        var nodes = GNodeList { .. };
-        graph_collect_nodes(g, now, rel_filter, type_filter, use_since, since, nodes);
-        sort(nodes.nodes) { a, b =>
-            let da = a.indeg + a.outdeg;
-            let db = b.indeg + b.outdeg;
-            if da != db { da > db }
-            else { graph_slice_less(gnode_key(nodes, a), gnode_key(nodes, b)) }
-        };
-        let total = nodes.nodes.len;
-        let lim = min(limit, total);
-        graph_emit_action(action, space) { w =>
-            w.write_key("nodes"); w.write_array() {
-                for i in 0..lim {
-                    graph_write_node(w, nodes, nodes.nodes[i], false, 0);
-                }
-            };
-            w.write_key("total"); w.write_int(total);
-            w.write_key("returned"); w.write_int(lim);
-            w.write_key("truncated"); w.write_bool(total > lim);
-        };
-        return;
-    }
-
-    if graph_slice_eq(action, "explain") {
-        if edge_arg.len == 0 { graph_error("usage", "explain requires --edge <id>"); }
-        var found = false;
-        for i in 0..g.events.len {
-            let ev = g.events[i];
-            if graph_blobs_eq(g, gblob_get(g, ev.id_o, ev.id_l), edge_arg) {
-                found = true;
-                let stale = ev.kind == 0 && graph_event_stale(g, ev);
-                graph_emit_action(action, space) { w =>
-                    w.write_key("edge");
-                    graph_write_event(w, g, ev, stale);
-                };
-                return;
-            }
-        }
-        if !found { graph_error("edge_not_found", "no graph edge has that id"); }
-        return;
-    }
-
-    if graph_slice_eq(action, "expand") {
-        if node_arg.len == 0 { graph_error("usage", "expand requires --node <key-or-label>"); }
-        var nodes = GNodeList { .. };
-        graph_collect_nodes(g, now, "", "", false, 0, nodes);
-        let start = graph_node_find(nodes, node_arg);
-        if start < 0 { graph_error("node_not_found", "no graph node matches that key or label"); }
-        var visited = dictionary<i64, bool> {};
-        var selected = dictionary<i64, bool> {};
-        var frontier: i64[>..] = [];
-        visited.insert(start, true);
-        frontier.push(start);
-        var layer: i64 = 0;
-        while frontier.len > 0 && layer <= depth {
-            if layer == depth {
-                break;
-            }
-            var next: i64[>..] = [];
-            for ei in 0..g.events.len {
-                let ev = g.events[ei];
-                if ev.kind != 0 || !graph_event_live(ev, now) { continue; }
-                if !graph_csv_match(rel_filter, gblob_get(g, ev.rel_o, ev.rel_l)) { continue; }
-                let si = graph_nodes_find_key(nodes, gblob_get(g, ev.skey_o, ev.skey_l));
-                let oi = graph_nodes_find_key(nodes, gblob_get(g, ev.okey_o, ev.okey_l));
-                if si < 0 || oi < 0 { continue; }
-                var touch = false;
-                for fi in 0..frontier.len {
-                    if frontier[fi] == si || frontier[fi] == oi { touch = true; }
-                }
-                if !touch { continue; }
-                selected.insert(ei, true);
-                if !visited.contains(si) {
-                    visited.insert(si, true);
-                    next.push(si);
-                }
-                if !visited.contains(oi) {
-                    visited.insert(oi, true);
-                    next.push(oi);
-                }
-            }
-            frontier.clear(); for x in next { frontier.push(x); }
-            layer++;
-        }
-        var out_nodes: i64[>..] = [];
-        for ni in 0..nodes.nodes.len {
-            if visited.contains(ni) { out_nodes.push(ni); }
-        }
-        var out_edges: i64[>..] = [];
-        for ei in 0..g.events.len {
-            if selected.contains(ei) { out_edges.push(ei); }
-        }
-        let total_n = out_nodes.len;
-        let total_e = out_edges.len;
-        let lim_n = min(limit, total_n);
-        let lim_e = min(limit, total_e);
-        graph_emit_action(action, space) { w =>
-            w.write_key("start"); w.write_string(gnode_key(nodes, nodes.nodes[start]));
-            w.write_key("depth"); w.write_int(depth);
-            w.write_key("nodes"); w.write_array() {
-                for i in 0..lim_n { graph_write_node(w, nodes, nodes.nodes[out_nodes[i]], false, 0); }
-            };
-            w.write_key("edges"); w.write_array() {
-                for i in 0..lim_e {
-                    let ev = g.events[out_edges[i]];
-                    graph_write_event(w, g, ev, graph_event_stale(g, ev));
-                }
-            };
-            w.write_key("node_total"); w.write_int(total_n);
-            w.write_key("edge_total"); w.write_int(total_e);
-            w.write_key("truncated"); w.write_bool(total_n > lim_n || total_e > lim_e);
-        };
-        return;
-    }
-
-    if graph_slice_eq(action, "path") {
-        if from_arg.len == 0 || to_arg.len == 0 {
-            graph_error("usage", "path requires --from <key-or-label> --to <key-or-label>");
-        }
-        var nodes = GNodeList { .. };
-        graph_collect_nodes(g, now, "", "", false, 0, nodes);
-        let start = graph_node_find(nodes, from_arg);
-        if start < 0 { graph_error("node_not_found", "no graph node matches --from"); }
-        let target = graph_node_find(nodes, to_arg);
-        if target < 0 { graph_error("node_not_found", "no graph node matches --to"); }
-        var visited = dictionary<i64, bool> {};
-        var parent = dictionary<i64, i64> {};
-        var pedge = dictionary<i64, i64> {};
-        var frontier: i64[>..] = [];
-        visited.insert(start, true);
-        frontier.push(start);
-        var hops: i64 = 0;
-        var found = start == target;
-        while frontier.len > 0 && !found && hops < max_hops {
-            var next: i64[>..] = [];
-            for ei in 0..g.events.len {
-                let ev = g.events[ei];
-                if ev.kind != 0 || !graph_event_live(ev, now) { continue; }
-                if !graph_csv_match(rel_filter, gblob_get(g, ev.rel_o, ev.rel_l)) { continue; }
-                let si = graph_nodes_find_key(nodes, gblob_get(g, ev.skey_o, ev.skey_l));
-                let oi = graph_nodes_find_key(nodes, gblob_get(g, ev.okey_o, ev.okey_l));
-                if si < 0 || oi < 0 { continue; }
-                var touch = -1;
-                var other = -1;
-                for fi in 0..frontier.len {
-                    if frontier[fi] == si { touch = si; other = oi; }
-                    else if frontier[fi] == oi { touch = oi; other = si; }
-                }
-                if touch < 0 || visited.contains(other) { continue; }
-                visited.insert(other, true);
-                parent.insert(other, touch);
-                pedge.insert(other, ei);
-                next.push(other);
-                if other == target { found = true; }
-            }
-            frontier.clear(); for x in next { frontier.push(x); }
-            hops++;
-        }
-        if !found {
-            graph_emit_action(action, space) { w =>
-                w.write_key("from"); w.write_string(gnode_key(nodes, nodes.nodes[start]));
-                w.write_key("to"); w.write_string(gnode_key(nodes, nodes.nodes[target]));
-                w.write_key("found"); w.write_bool(false);
-                w.write_key("status"); w.write_string("no_evidence");
-                w.write_key("hops"); w.write_int(0);
-                w.write_key("nodes"); w.write_array() {};
-                w.write_key("edges"); w.write_array() {};
-                w.write_key("max_hops"); w.write_int(max_hops);
-            };
-            return;
-        }
-        var rnodes: i64[>..] = [];
-        var redges: i64[>..] = [];
-        var cur = target;
-        while true {
-            rnodes.push(cur);
-            if cur == start { break; }
-            let p = parent.get(cur);
-            let pe = pedge.get(cur);
-            if !p || !pe { break; }
-            redges.push(pe);
-            cur = p;
-        }
-        // reverse both
-        var rev_nodes: i64[>..] = [];
-        var k = rnodes.len - 1;
-        while k >= 0 { rev_nodes.push(rnodes[k]); k--; }
-        var rev_edges: i64[>..] = [];
-        k = redges.len - 1;
-        while k >= 0 { rev_edges.push(redges[k]); k--; }
-        graph_emit_action(action, space) { w =>
-            w.write_key("from"); w.write_string(gnode_key(nodes, nodes.nodes[start]));
-            w.write_key("to"); w.write_string(gnode_key(nodes, nodes.nodes[target]));
-            w.write_key("found"); w.write_bool(true);
-            w.write_key("status"); w.write_string("evidence_found");
-            w.write_key("hops"); w.write_int(rev_edges.len);
-            w.write_key("nodes"); w.write_array() {
-                for i in 0..rev_nodes.len {
-                    graph_write_node(w, nodes, nodes.nodes[rev_nodes[i]], false, 0);
-                }
-            };
-            w.write_key("edges"); w.write_array() {
-                for i in 0..rev_edges.len {
-                    let ev = g.events[rev_edges[i]];
-                    graph_write_event(w, g, ev, graph_event_stale(g, ev));
-                }
-            };
-            w.write_key("max_hops"); w.write_int(max_hops);
-        };
-        return;
-    }
-
-    if graph_slice_eq(action, "connect") {
-        if from_arg.len == 0 { from_arg = node_arg; }
-        if from_arg.len == 0 {
-            graph_error("usage", "connect requires --from <key-or-label> [--to <key-or-label>]");
-        }
-        var nodes = GNodeList { .. };
-        graph_collect_nodes(g, now, "", "", false, 0, nodes);
-        let start = graph_node_find(nodes, from_arg);
-        var target: i64 = -1;
-        if to_arg.len > 0 { target = graph_node_find(nodes, to_arg); }
-        var found = false;
-        var selected_nodes: i64[>..] = [];
-        var selected_edges: i64[>..] = [];
-        if start >= 0 {
-            if to_arg.len == 0 {
-                // local neighborhood up to max_hops
-                var visited = dictionary<i64, bool> {};
-                visited.insert(start, true);
-                var frontier: i64[>..] = [];
-                frontier.push(start);
-                var layer: i64 = 0;
-                let mdepth = min(max_hops, depth);
-                while frontier.len > 0 && layer < mdepth {
-                    var next: i64[>..] = [];
-                    for ei in 0..g.events.len {
-                        let ev = g.events[ei];
-                        if ev.kind != 0 || !graph_event_live(ev, now) { continue; }
-                        if !graph_csv_match(rel_filter, gblob_get(g, ev.rel_o, ev.rel_l)) { continue; }
-                        let si = graph_nodes_find_key(nodes, gblob_get(g, ev.skey_o, ev.skey_l));
-                        let oi = graph_nodes_find_key(nodes, gblob_get(g, ev.okey_o, ev.okey_l));
-                        if si < 0 || oi < 0 { continue; }
-                        var touch = false;
-                        for fi in 0..frontier.len {
-                            if frontier[fi] == si || frontier[fi] == oi { touch = true; }
-                        }
-                        if !touch { continue; }
-                        selected_edges.push(ei);
-                        if !visited.contains(si) { visited.insert(si, true); next.push(si); }
-                        if !visited.contains(oi) { visited.insert(oi, true); next.push(oi); }
-                    }
-                    frontier.clear(); for x in next { frontier.push(x); }
-                    layer++;
-                }
-                if selected_edges.len > 0 {
-                    found = true;
-                    for ni in 0..nodes.nodes.len {
-                        if visited.contains(ni) { selected_nodes.push(ni); }
-                    }
-                }
-            } else if target >= 0 {
-                var visited = dictionary<i64, bool> {};
-                var parent = dictionary<i64, i64> {};
-                var pedge = dictionary<i64, i64> {};
-                var frontier: i64[>..] = [];
-                visited.insert(start, true);
-                frontier.push(start);
-                var hops: i64 = 0;
-                found = start == target;
-                while frontier.len > 0 && !found && hops < max_hops {
-                    var next: i64[>..] = [];
-                    for ei in 0..g.events.len {
-                        let ev = g.events[ei];
-                        if ev.kind != 0 || !graph_event_live(ev, now) { continue; }
-                        if !graph_csv_match(rel_filter, gblob_get(g, ev.rel_o, ev.rel_l)) { continue; }
-                        let si = graph_nodes_find_key(nodes, gblob_get(g, ev.skey_o, ev.skey_l));
-                        let oi = graph_nodes_find_key(nodes, gblob_get(g, ev.okey_o, ev.okey_l));
-                        if si < 0 || oi < 0 { continue; }
-                        var touch = -1;
-                        var other = -1;
-                        for fi in 0..frontier.len {
-                            if frontier[fi] == si { touch = si; other = oi; }
-                            else if frontier[fi] == oi { touch = oi; other = si; }
-                        }
-                        if touch < 0 || visited.contains(other) { continue; }
-                        visited.insert(other, true);
-                        parent.insert(other, touch);
-                        pedge.insert(other, ei);
-                        next.push(other);
-                        if other == target { found = true; }
-                    }
-                    frontier.clear(); for x in next { frontier.push(x); }
-                    hops++;
-                }
-                if found {
-                    var cur = target;
-                    while true {
-                        selected_nodes.push(cur);
-                        if cur == start { break; }
-                        let p = parent.get(cur);
-                        let pe = pedge.get(cur);
-                        if !p || !pe { break; }
-                        selected_edges.push(pe);
-                        cur = p;
-                    }
-                    var rn: i64[>..] = [];
-                    var k = selected_nodes.len - 1;
-                    while k >= 0 { rn.push(selected_nodes[k]); k--; }
-                    selected_nodes.clear(); for x in rn { selected_nodes.push(x); }
-                    var re: i64[>..] = [];
-                    k = selected_edges.len - 1;
-                    while k >= 0 { re.push(selected_edges[k]); k--; }
-                    selected_edges.clear(); for x in re { selected_edges.push(x); }
-                }
-            }
-        }
-        if found {
-            graph_emit_action(action, space) { w =>
-                w.write_key("status"); w.write_string("evidence_found");
-                w.write_key("connected"); w.write_bool(true);
-                w.write_key("local_first"); w.write_bool(true);
-                w.write_key("engine_calls"); w.write_int(0);
-                w.write_key("from"); w.write_string(if start >= 0 { gnode_key(nodes, nodes.nodes[start]) } else { from_arg });
-                if to_arg.len > 0 { w.write_key("to"); w.write_string(to_arg); }
-                w.write_key("nodes"); w.write_array() {
-                    for i in 0..selected_nodes.len {
-                        graph_write_node(w, nodes, nodes.nodes[selected_nodes[i]], false, 0);
-                    }
-                };
-                w.write_key("edges"); w.write_array() {
-                    for i in 0..selected_edges.len {
-                        let ev = g.events[selected_edges[i]];
-                        graph_write_event(w, g, ev, graph_event_stale(g, ev));
-                    }
-                };
-            };
-            return;
-        }
-        // no local evidence: never infer a negative unless explicitly complete.
-        if record_negative {
-            if !analysis_complete {
-                graph_error("analysis_incomplete", "no_evidence is only recorded after complete analysis; pass --complete");
-            }
-            if start < 0 || target < 0 || to_arg.len == 0 {
-                graph_error("node_not_found", "recording no_evidence requires existing --from and --to nodes");
-            }
-            var inp = GInput { .. };
-            inp.kind = 1;
-            inp.rel.append("no_evidence");
-            gs_set_str(inp.subj, gnode_label(nodes, nodes.nodes[start]));
-            gs_set_str(inp.skey, gnode_key(nodes, nodes.nodes[start]));
-            gs_set_str(inp.stype, gnode_type(nodes, nodes.nodes[start]));
-            gs_set_str(inp.obj, gnode_label(nodes, nodes.nodes[target]));
-            gs_set_str(inp.okey, gnode_key(nodes, nodes.nodes[target]));
-            gs_set_str(inp.otype, gnode_type(nodes, nodes.nodes[target]));
-            gs_set_str(inp.source_root, "");
-            gs_set_str(inp.source_path, "");
-            inp.expires_at = now + ttl;
-            let before = g.events.len;
-            let ok = graph_add_event(g, inp);
-            var neg_id = "";
-            var neg_idx: i64 = -1;
-            if ok && g.events.len > before {
-                neg_idx = g.events.len - 1;
-                neg_id = "recorded";
-            }
-            graph_emit_action(action, space) { w =>
-                w.write_key("status"); w.write_string(if ok { "no_evidence_recorded" } else { "no_evidence" });
-                w.write_key("connected"); w.write_bool(false);
-                w.write_key("local_first"); w.write_bool(true);
-                w.write_key("engine_calls"); w.write_int(0);
-                w.write_key("from"); w.write_string(gnode_key(nodes, nodes.nodes[start]));
-                w.write_key("to"); w.write_string(gnode_key(nodes, nodes.nodes[target]));
-                w.write_key("recorded"); w.write_bool(ok);
-                w.write_key("negative_ttl"); w.write_int(ttl);
-                w.write_key("expires_at"); w.write_int(now + ttl);
-                if neg_idx >= 0 {
-                    w.write_key("negative_evidence");
-                    graph_write_event(w, g, g.events[neg_idx], false);
-                }
-                w.write_key("nodes"); w.write_array() {};
-                w.write_key("edges"); w.write_array() {};
-            };
-            return;
-        }
-        graph_emit_action(action, space) { w =>
-            w.write_key("status"); w.write_string("no_evidence");
-            w.write_key("connected"); w.write_bool(false);
-            w.write_key("local_first"); w.write_bool(true);
-            w.write_key("engine_calls"); w.write_int(0);
-            w.write_key("from"); w.write_string(if start >= 0 { gnode_key(nodes, nodes.nodes[start]) } else { from_arg });
-            if to_arg.len > 0 { w.write_key("to"); w.write_string(to_arg); }
-            w.write_key("retrieval"); w.write_object() {
-                w.write_key("engine"); w.write_string("zword");
-                w.write_key("status"); w.write_string("zword_unavailable");
-                w.write_key("available"); w.write_bool(false);
-                w.write_key("skipped"); w.write_bool(true);
-                w.write_key("reason"); w.write_string("binary lens not configured; no negative evidence recorded");
-            };
-            w.write_key("negative_evidence_recorded"); w.write_bool(false);
-            w.write_key("nodes"); w.write_array() {};
-            w.write_key("edges"); w.write_array() {};
-        };
-        return;
-    }
-
-    if graph_slice_eq(action, "contradictions") {
-        var count: i64 = 0;
-        var truncated = false;
-        // We need to stream items; build JSON string? Easier precompute pairs.
-        // Use arrays of (kind, ev1, ev2).
-        var c_rule: i32[>..] = [];
-        var c_a: i64[>..] = [];
-        var c_b: i64[>..] = [];
-        for i in 0..g.events.len {
-            let ev = g.events[i];
-            if ev.kind != 0 || !graph_event_live(ev, now) { continue; }
-            if graph_slice_eq(gblob_get(g, ev.rel_o, ev.rel_l), "contradicts") {
-                if c_rule.len < limit {
-                    c_rule.push(0); c_a.push(i); c_b.push(-1);
-                } else { truncated = true; }
-            }
-        }
-        // live no_evidence vs positive relation sharing endpoints (either order)
-        for i in 0..g.events.len {
-            let nev = g.events[i];
-            if nev.kind != 1 || !graph_event_live(nev, now) { continue; }
-            for j in 0..g.events.len {
-                let pev = g.events[j];
-                if pev.kind != 0 || !graph_event_live(pev, now) { continue; }
-                let pr = gblob_get(g, pev.rel_o, pev.rel_l);
-                if !graph_positive_relation(pr) { continue; }
-                let same = (graph_key_eq_ev(g, nev.skey_o, nev.skey_l, pev.skey_o, pev.skey_l) &&
-                            graph_key_eq_ev(g, nev.okey_o, nev.okey_l, pev.okey_o, pev.okey_l)) ||
-                           (graph_key_eq_ev(g, nev.skey_o, nev.skey_l, pev.okey_o, pev.okey_l) &&
-                            graph_key_eq_ev(g, nev.okey_o, nev.okey_l, pev.skey_o, pev.skey_l));
-                if !same { continue; }
-                if c_rule.len < limit {
-                    c_rule.push(1); c_a.push(i); c_b.push(j);
-                } else { truncated = true; }
-            }
-        }
-        // functional same_as conflicting claims
-        for i in 0..g.events.len {
-            let aev = g.events[i];
-            if aev.kind != 0 || !graph_event_live(aev, now) { continue; }
-            if !graph_slice_eq(gblob_get(g, aev.rel_o, aev.rel_l), "same_as") { continue; }
-            for j in i + 1..g.events.len {
-                let bev = g.events[j];
-                if bev.kind != 0 || !graph_event_live(bev, now) { continue; }
-                if !graph_slice_eq(gblob_get(g, bev.rel_o, bev.rel_l), "same_as") { continue; }
-                if !graph_key_eq_ev(g, aev.skey_o, aev.skey_l, bev.skey_o, bev.skey_l) { continue; }
-                if graph_key_eq_ev(g, aev.okey_o, aev.okey_l, bev.okey_o, bev.okey_l) { continue; }
-                if c_rule.len < limit {
-                    c_rule.push(2); c_a.push(i); c_b.push(j);
-                } else { truncated = true; }
-            }
-        }
-        count = c_rule.len;
-        graph_emit_action(action, space) { w =>
-            w.write_key("count"); w.write_int(count);
-            w.write_key("truncated"); w.write_bool(truncated);
-            w.write_key("contradictions"); w.write_array() {
-                for k in 0..count {
-                    w.write_object() {
-                        w.write_key("rule");
-                        if c_rule[k] == 0 { w.write_string("explicit_contradicts"); }
-                        else if c_rule[k] == 1 { w.write_string("no_evidence_conflict"); }
-                        else { w.write_string("functional_same_as_conflict"); }
-                        w.write_key("evidence"); w.write_array() {
-                            let ea = g.events[c_a[k]];
-                            graph_write_event(w, g, ea, ea.kind == 0 && graph_event_stale(g, ea));
-                            if c_b[k] >= 0 {
-                                let eb = g.events[c_b[k]];
-                                graph_write_event(w, g, eb, eb.kind == 0 && graph_event_stale(g, eb));
-                            }
-                        };
-                    };
-                }
-            };
-        };
-        return;
-    }
-
-    if graph_slice_eq(action, "diff") {
-        var new_edges: i64[>..] = [];
-        var stale_edges: i64[>..] = [];
-        for i in 0..g.events.len {
-            let ev = g.events[i];
-            if ev.kind != 0 || !graph_event_live(ev, now) { continue; }
-            if use_since && ev.observed_at < since { continue; }
-            let rel = gblob_get(g, ev.rel_o, ev.rel_l);
-            if graph_event_stale(g, ev) || graph_slice_eq(rel, "stale") {
-                stale_edges.push(i);
-            } else if !use_since || ev.observed_at >= since {
-                new_edges.push(i);
-            }
-        }
-        let total_n = new_edges.len;
-        let total_s = stale_edges.len;
-        let lim_n = min(limit, total_n);
-        let lim_s = min(limit, total_s);
-        graph_emit_action(action, space) { w =>
-            w.write_key("since"); w.write_int(since);
-            w.write_key("new_count"); w.write_int(total_n);
-            w.write_key("stale_count"); w.write_int(total_s);
-            w.write_key("new_edges"); w.write_array() {
-                for i in 0..lim_n {
-                    let ev = g.events[new_edges[i]];
-                    graph_write_event(w, g, ev, false);
-                }
-            };
-            w.write_key("stale_edges"); w.write_array() {
-                for i in 0..lim_s {
-                    let ev = g.events[stale_edges[i]];
-                    graph_write_event(w, g, ev, true);
-                }
-            };
-            w.write_key("truncated"); w.write_bool(total_n > lim_n || total_s > lim_s);
-        };
-        return;
-    }
-
-    if graph_slice_eq(action, "export") {
-        if !graph_slice_eq(fmt_arg, "json") && !graph_slice_eq(fmt_arg, "jsonl") &&
-           !graph_slice_eq(fmt_arg, "mermaid") {
-            graph_error("usage", "--format expects json, jsonl, or mermaid");
-        }
-        if graph_slice_eq(fmt_arg, "jsonl") {
-            var out: u8[>..] = [];
-            for i in 0..g.events.len {
-                graph_ev_json(g, g.events[i], out);
-                out.push('\n');
-            }
-            write_stdout(out);
-            return;
-        }
-        var nodes = GNodeList { .. };
-        graph_collect_nodes(g, now, "", "", false, 0, nodes);
-        var edges: i64[>..] = [];
-        for i in 0..g.events.len {
-            let ev = g.events[i];
-            if ev.kind != 0 || !graph_event_live(ev, now) { continue; }
-            edges.push(i);
-        }
-        if graph_slice_eq(fmt_arg, "mermaid") {
-            var idx = dictionary<const u8[:], i64> {};
-            for ni in 0..nodes.nodes.len {
-                idx.insert(gnode_key(nodes, nodes.nodes[ni]), ni);
-            }
-            let ln = min(limit, nodes.nodes.len);
-            let le = min(limit, edges.len);
-            var out: u8[>..] = [];
-            out.append("graph LR\n");
-            for ni in 0..ln {
-                out.append("  n"); append_dec(out, ni);
-                out.append("[\"");
-                for b in gnode_label(nodes, nodes.nodes[ni]) {
-                    if b == '"' { out.push('\''); } else { out.push(b); }
-                }
-                out.append("\"]\n");
-            }
-            for k in 0..le {
-                let ev = g.events[edges[k]];
-                let si = idx.get(gblob_get(g, ev.skey_o, ev.skey_l));
-                let oi = idx.get(gblob_get(g, ev.okey_o, ev.okey_l));
-                if !si || !oi { continue; }
-                out.append("  n"); append_dec(out, si);
-                out.append(" -->|");
-                out.append(gblob_get(g, ev.rel_o, ev.rel_l));
-                out.append("| n"); append_dec(out, oi);
-                out.push('\n');
-            }
-            write_stdout(out);
-            return;
-        }
-        let total_n = nodes.nodes.len;
-        let total_e = edges.len;
-        let lim_n = min(limit, total_n);
-        let lim_e = min(limit, total_e);
-        graph_emit_action(action, space) { w =>
-            w.write_key("format"); w.write_string("json");
-            w.write_key("nodes"); w.write_array() {
-                for i in 0..lim_n { graph_write_node(w, nodes, nodes.nodes[i], false, 0); }
-            };
-            w.write_key("edges"); w.write_array() {
-                for i in 0..lim_e {
-                    let ev = g.events[edges[i]];
-                    graph_write_event(w, g, ev, graph_event_stale(g, ev));
-                }
-            };
-            w.write_key("node_total"); w.write_int(total_n);
-            w.write_key("edge_total"); w.write_int(total_e);
-            w.write_key("events_total"); w.write_int(g.events.len);
-            w.write_key("truncated"); w.write_bool(total_n > lim_n || total_e > lim_e);
-        };
-        return;
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -8400,6 +7681,3807 @@ fn zword_main(a: u8[:][>..]) {
     zword_error("usage", "unknown zword action; expected status or call");
 }
 
+
+// ===== Phase 3 helpers: p3_core =====
+// ---------------------------------------------------------------------------
+// Phase 3: cross-domain source <-> binary retrieval over the optional lens
+// ---------------------------------------------------------------------------
+// zword symbols/bytes are observed, pseudocode is inferred, and every
+// source<->binary correspondence is a candidate heuristic, never equivalence.
+
+fn zset_str(dst: u8[>..]&, src: const u8[:]) {
+    var tmp: u8[>..] = [];
+    for b in src { tmp.push(b); }
+    gs_set_str(dst, tmp[0..tmp.len]);
+}
+
+fn zj_str(n: json::Node?, key: const u8[:]) -> const u8[:] {
+    let s, ok = json::as_string(json::member(n, key));
+    if !ok { return ""; }
+    return s;
+}
+
+fn zj_i64_or(n: json::Node?, key: const u8[:], def: i64) -> i64 {
+    let m = json::member(n, key);
+    if !m { return def; }
+    let v, ok = json::as_i64(m);
+    if !ok { return def; }
+    return v;
+}
+
+fn zj_bool_or(n: json::Node?, key: const u8[:], def: bool) -> bool {
+    let m = json::member(n, key);
+    if !m { return def; }
+    let v, ok = json::as_bool(m);
+    if !ok { return def; }
+    return v;
+}
+
+fn zj_is_null(n: json::Node?, key: const u8[:]) -> bool {
+    let m = json::member(n, key);
+    if !m { return true; }
+    match m.val {
+        Null => { return true; },
+        _ => { return false; },
+    }
+}
+
+fn zj_opt_i64(n: json::Node?, key: const u8[:]) -> i64 {
+    let m = json::member(n, key);
+    if !m { return -1; }
+    let v, ok = json::as_i64(m);
+    if !ok { return -1; }
+    return v;
+}
+
+fn zw_text_complete(st: const u8[:]) -> bool {
+    return graph_slice_eq(st, "complete") || graph_slice_eq(st, "ok");
+}
+
+fn zw_import_complete(st: const u8[:]) -> bool {
+    return zw_text_complete(st) || graph_slice_eq(st, "imported");
+}
+
+fn zci_contains(hay: const u8[:], needle: const u8[:]) -> bool {
+    if needle.len == 0 || hay.len < needle.len { return false; }
+    let h = hay.len - needle.len;
+    for i in 0..h + 1 {
+        var ok = true;
+        for j in 0..needle.len {
+            let a = hay[i + j];
+            let b = needle[j];
+            let la = if a >= 'A' && a <= 'Z' { a + 32 } else { a };
+            let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b };
+            if la != lb { ok = false; }
+        }
+        if ok { return true; }
+    }
+    return false;
+}
+
+fn zshape_score(qnorm: const u32[:], pnorm: const u32[:]) -> f64 {
+    if qnorm.len == 0 || pnorm.len == 0 { return 0.0; }
+    var c = dictionary<u32, i64> {};
+    for t in pnorm { c.update(t, 0) { it += 1; }; }
+    var m: i64 = 0;
+    for t in qnorm {
+        let v = c.get(t);
+        if v {
+            if v > 0 {
+                m++;
+                c.insert(t, v - 1);
+            }
+        }
+    }
+    return (m as f64) / (qnorm.len as f64);
+}
+
+fn zlex_score_syn(syn: dictionary<u64, i32>&,
+                  qtext: const u8[:], qnorm: const u32[:],
+                  qroff: const i32[:], qrlen: const i32[:],
+                  ptext: const u8[:], pnorm: const u32[:],
+                  proff: const i32[:], prlen: const i32[:]) -> f64 {
+    var qbag = TermBag { .. };
+    var qidx = dictionary<u64, i32> {};
+    extract_terms(qtext, qnorm, qroff, qrlen, syn, qbag, qidx, false);
+    var pbag = TermBag { .. };
+    var pidx = dictionary<u64, i32> {};
+    extract_terms(ptext, pnorm, proff, prlen, syn, pbag, pidx, false);
+    let qn = bag_norm(qbag);
+    let pn = bag_norm(pbag);
+    if qn <= 0.0 || pn <= 0.0 { return 0.0; }
+    var dot: f64 = 0.0;
+    for i in 0..pbag.hashes.len {
+        let qi = qidx.get(pbag.hashes[i]);
+        if qi {
+            let qii = qi as i64;
+            dot += pbag.weights[i] * qbag.weights[qii];
+        }
+    }
+    var v = dot / (qn * pn);
+    if v < 0.0 { v = 0.0; }
+    if v > 1.0 { v = 1.0; }
+    return v;
+}
+
+fn gprobe_init_kw(kw: dictionary<const u8[:], u32>&) {
+    kw.insert("function", 100); kw.insert("return", 101); kw.insert("const", 102);
+    kw.insert("let", 103); kw.insert("var", 104); kw.insert("for", 105);
+    kw.insert("while", 106); kw.insert("if", 107); kw.insert("else", 108);
+    kw.insert("def", 109); kw.insert("in", 110); kw.insert("range", 111);
+    kw.insert("is", 112); kw.insert("not", 113); kw.insert("None", 114);
+    kw.insert("True", 115); kw.insert("False", 116); kw.insert("import", 117);
+    kw.insert("from", 118); kw.insert("as", 119); kw.insert("class", 120);
+    kw.insert("fn", 121); kw.insert("mut", 122); kw.insert("loop", 123);
+    kw.insert("break", 124); kw.insert("continue", 125); kw.insert("match", 126);
+    kw.insert("struct", 127); kw.insert("enum", 128); kw.insert("impl", 129);
+    kw.insert("use", 130); kw.insert("pub", 131); kw.insert("static", 132);
+    kw.insert("int", 133); kw.insert("char", 134); kw.insert("void", 135);
+    kw.insert("auto", 136); kw.insert("switch", 137); kw.insert("case", 138);
+    kw.insert("default", 139); kw.insert("typedef", 140); kw.insert("unsigned", 141);
+    kw.insert("signed", 142); kw.insert("long", 143); kw.insert("short", 144);
+    kw.insert("double", 145); kw.insert("float", 146); kw.insert("bool", 147);
+    kw.insert("new", 148); kw.insert("delete", 149); kw.insert("try", 150);
+    kw.insert("catch", 151); kw.insert("throw", 152); kw.insert("nil", 153);
+    kw.insert("null", 154); kw.insert("true", 155); kw.insert("false", 156);
+    kw.insert("this", 157); kw.insert("self", 158); kw.insert("async", 159);
+    kw.insert("await", 160); kw.insert("yield", 161); kw.insert("export", 162);
+    kw.insert("type", 163); kw.insert("interface", 164); kw.insert("extends", 165);
+    kw.insert("public", 166); kw.insert("private", 167); kw.insert("protected", 168);
+    kw.insert("package", 169); kw.insert("func", 170); kw.insert("go", 171);
+    kw.insert("defer", 172); kw.insert("chan", 173); kw.insert("map", 174);
+    kw.insert("select", 175); kw.insert("sizeof", 176); kw.insert("do", 177);
+    kw.insert("elif", 178); kw.insert("pass", 179); kw.insert("with", 180);
+    kw.insert("lambda", 181); kw.insert("and", 182); kw.insert("or", 183);
+}
+
+struct ZFnRec {
+    addr_o: i64, addr_l: i64,
+    name_o: i64, name_l: i64,
+    kind_o: i64, kind_l: i64,
+    status_o: i64, status_l: i64,
+}
+
+root struct ZFnList {
+    blob: u8[>..] = [],
+    fns: ZFnRec[>..] = [],
+    total: i64 = 0,
+    next_offset: i64 = -1,
+    complete: bool = false,
+    status: u8[>..] = [],
+    sweep_id: u8[>..] = [],
+    sweep_status: u8[>..] = [],
+}
+
+fn zfn_put_fn(fl: ZFnList&, s: const u8[:], cap: i64) -> i64, i64 {
+    var n = s.len;
+    if n > cap { n = cap; }
+    while n > 0 && (s[n - 1] & 0xC0) == 0x80 { n--; }
+    let o = fl.blob.len;
+    for i in 0..n { fl.blob.push(s[i]); }
+    return o, n;
+}
+
+fn zfn_addr(fl: const ZFnList&, f: ZFnRec) -> const u8[:] {
+    return fl.blob[f.addr_o..f.addr_o + f.addr_l];
+}
+
+fn zfn_name(fl: const ZFnList&, f: ZFnRec) -> const u8[:] {
+    return fl.blob[f.name_o..f.name_o + f.name_l];
+}
+
+fn zfn_kind(fl: const ZFnList&, f: ZFnRec) -> const u8[:] {
+    return fl.blob[f.kind_o..f.kind_o + f.kind_l];
+}
+
+fn zfn_status(fl: const ZFnList&, f: ZFnRec) -> const u8[:] {
+    return fl.blob[f.status_o..f.status_o + f.status_l];
+}
+
+fn zfn_add(fl: ZFnList&, addr: const u8[:], name: const u8[:],
+           kind: const u8[:], st: const u8[:]) {
+    let ao, al = zfn_put_fn(fl, addr, 32);
+    let no, nl = zfn_put_fn(fl, name, 160);
+    let ko, kl = zfn_put_fn(fl, kind, 32);
+    let so, sl = zfn_put_fn(fl, st, 32);
+    fl.fns.push(ZFnRec {
+        addr_o: ao, addr_l: al, name_o: no, name_l: nl,
+        kind_o: ko, kind_l: kl, status_o: so, status_l: sl,
+    });
+}
+
+fn zfn_reset(fl: ZFnList&) {
+    fl.blob.clear();
+    fl.fns.clear();
+    fl.total = 0;
+    fl.next_offset = -1;
+    fl.complete = false;
+    fl.status.clear();
+    fl.sweep_id.clear();
+    fl.sweep_status.clear();
+}
+
+root struct ZCtx {
+    binary_path: u8[>..] = [],
+    binary_id: u8[>..] = [],
+    binary_file_hash: u8[>..] = [],
+    binary_key: u8[>..] = [],
+    engine_version: u8[>..] = [],
+    retrieval_status: u8[>..] = [],
+    import_status: u8[>..] = [],
+    reason: u8[>..] = [],
+    engine_calls: i64 = 0,
+    analysis_complete: bool = false,
+    functions_total: i64 = 0,
+    functions_seen: i64 = 0,
+    functions_returned: i64 = 0,
+    next_offset: i64 = -1,
+    sweep_status: u8[>..] = [],
+    sweep_id: u8[>..] = [],
+    sweep_complete: bool = false,
+    imported: bool = false,
+    bounded: bool = false,
+    max_functions: i64 = ZWORD_DEFAULT_MAX_FUNCTIONS,
+    start_offset: i64 = 0,
+    decompiles: i64 = 0,
+    decompiles_incomplete: i64 = 0,
+}
+
+root struct ZDec {
+    status: u8[>..] = [],
+    analysis_status: u8[>..] = [],
+    binary_id: u8[>..] = [],
+    artifact_id: u8[>..] = [],
+    artifact_status: u8[>..] = [],
+    address: u8[>..] = [],
+    function: u8[>..] = [],
+    pseudocode: u8[>..] = [],
+    instr_addr: u8[>..] = [],
+    instr_bytes: u8[>..] = [],
+    evidence_hash: u8[>..] = [],
+    engine_status: u8[>..] = [],
+    complete: bool = false,
+    capped: bool = false,
+}
+
+fn zdec_reset(d: ZDec&) {
+    d.status.clear(); d.analysis_status.clear(); d.binary_id.clear();
+    d.artifact_id.clear(); d.artifact_status.clear(); d.address.clear();
+    d.function.clear(); d.pseudocode.clear(); d.instr_addr.clear();
+    d.instr_bytes.clear(); d.evidence_hash.clear(); d.engine_status.clear();
+    d.complete = false; d.capped = false;
+}
+
+struct ZLinkRec {
+    fn_idx: i64 = -1,
+    src_idx: i64 = -1,
+    fname_o: i64 = 0, fname_l: i64 = 0,
+    faddr_o: i64 = 0, faddr_l: i64 = 0,
+    art_o: i64 = 0, art_l: i64 = 0,
+    evh_o: i64 = 0, evh_l: i64 = 0,
+    iaddr_o: i64 = 0, iaddr_l: i64 = 0,
+    ibytes_o: i64 = 0, ibytes_l: i64 = 0,
+    status_o: i64 = 0, status_l: i64 = 0,
+    score: f64 = 0.0,
+    shape: f64 = 0.0,
+    lexical: f64 = 0.0,
+    symbol_name: bool = false,
+    complete: bool = false,
+}
+
+root struct ZLinkList {
+    blob: u8[>..] = [],
+    links: ZLinkRec[>..] = [],
+}
+
+fn zlink_put(ll: ZLinkList&, s: const u8[:], cap: i64) -> i64, i64 {
+    var n = s.len;
+    if n > cap { n = cap; }
+    while n > 0 && (s[n - 1] & 0xC0) == 0x80 { n--; }
+    let o = ll.blob.len;
+    for i in 0..n { ll.blob.push(s[i]); }
+    return o, n;
+}
+
+fn zlink_fname(ll: const ZLinkList&, l: ZLinkRec) -> const u8[:] {
+    return ll.blob[l.fname_o..l.fname_o + l.fname_l];
+}
+fn zlink_faddr(ll: const ZLinkList&, l: ZLinkRec) -> const u8[:] {
+    return ll.blob[l.faddr_o..l.faddr_o + l.faddr_l];
+}
+fn zlink_art(ll: const ZLinkList&, l: ZLinkRec) -> const u8[:] {
+    return ll.blob[l.art_o..l.art_o + l.art_l];
+}
+fn zlink_evh(ll: const ZLinkList&, l: ZLinkRec) -> const u8[:] {
+    return ll.blob[l.evh_o..l.evh_o + l.evh_l];
+}
+fn zlink_iaddr(ll: const ZLinkList&, l: ZLinkRec) -> const u8[:] {
+    return ll.blob[l.iaddr_o..l.iaddr_o + l.iaddr_l];
+}
+fn zlink_ibytes(ll: const ZLinkList&, l: ZLinkRec) -> const u8[:] {
+    return ll.blob[l.ibytes_o..l.ibytes_o + l.ibytes_l];
+}
+fn zlink_status(ll: const ZLinkList&, l: ZLinkRec) -> const u8[:] {
+    return ll.blob[l.status_o..l.status_o + l.status_l];
+}
+
+fn zlink_add(ll: ZLinkList&, fn_idx: i64, src_idx: i64,
+             fname: const u8[:], faddr: const u8[:], art: const u8[:],
+             evh: const u8[:], iaddr: const u8[:], ibytes: const u8[:],
+             st: const u8[:], score: f64, shape: f64, lexical: f64,
+             symbol_name: bool, complete: bool) {
+    let no, nl = zlink_put(ll, fname, 160);
+    let ao, al = zlink_put(ll, faddr, 32);
+    let ro, rl = zlink_put(ll, art, 80);
+    let eo, el = zlink_put(ll, evh, 80);
+    let io, il = zlink_put(ll, iaddr, 32);
+    let bo, bl = zlink_put(ll, ibytes, 80);
+    let so, sl = zlink_put(ll, st, 32);
+    ll.links.push(ZLinkRec {
+        fn_idx: fn_idx, src_idx: src_idx,
+        fname_o: no, fname_l: nl, faddr_o: ao, faddr_l: al,
+        art_o: ro, art_l: rl, evh_o: eo, evh_l: el,
+        iaddr_o: io, iaddr_l: il, ibytes_o: bo, ibytes_l: bl,
+        status_o: so, status_l: sl,
+        score: score, shape: shape, lexical: lexical,
+        symbol_name: symbol_name, complete: complete,
+    });
+}
+
+fn zlink_sort(ll: ZLinkList&) {
+    sort(ll.links) { a, b =>
+        if a.score != b.score { a.score > b.score }
+        else if a.shape != b.shape { a.shape > b.shape }
+        else if a.symbol_name != b.symbol_name { a.symbol_name }
+        else if a.fn_idx != b.fn_idx { a.fn_idx < b.fn_idx }
+        else { a.src_idx < b.src_idx }
+    };
+}
+
+root struct ZSrcList {
+    blob: u8[>..] = [],
+    path_o: i64[>..] = [],
+    path_l: i64[>..] = [],
+    span_s: i64[>..] = [],
+    span_e: i64[>..] = [],
+    text_o: i64[>..] = [],
+    text_l: i64[>..] = [],
+}
+
+fn zsrc_put(sl: ZSrcList&, s: const u8[:], cap: i64) -> i64, i64 {
+    var n = s.len;
+    if n > cap { n = cap; }
+    while n > 0 && (s[n - 1] & 0xC0) == 0x80 { n--; }
+    let o = sl.blob.len;
+    for i in 0..n { sl.blob.push(s[i]); }
+    return o, n;
+}
+
+fn zsrc_reset(sl: ZSrcList&) {
+    sl.blob.clear();
+    sl.path_o.clear(); sl.path_l.clear();
+    sl.span_s.clear(); sl.span_e.clear();
+    sl.text_o.clear(); sl.text_l.clear();
+}
+
+fn zsrc_add(sl: ZSrcList&, root: const u8[:], relpath: const u8[:],
+            sln: i64, eln: i64) {
+    var full: u8[>..] = [];
+    for b in root { full.push(b); }
+    if root.len > 0 && root[root.len - 1] != '/' { full.push('/'); }
+    for b in relpath { full.push(b); }
+    var text: u8[>..] = [];
+    if !read_file(full, text) { return; }
+    var s = sln;
+    var e = eln;
+    let maxl = graph_line_count(text);
+    if s < 1 { s = 1; }
+    if e < s { e = maxl; }
+    if e > maxl { e = maxl; }
+    if e < s { e = s; }
+    let b0 = graph_line_start(text, s);
+    let b1 = graph_line_end(text, e);
+    var region: u8[>..] = [];
+    var p = b0;
+    while p < b1 && p < text.len {
+        if p < b1 && p < text.len { region.push(text[p]); }
+        p++;
+    }
+    let po, pl = zsrc_put(sl, relpath, 260);
+    let to, tl = zsrc_put(sl, region[0..region.len], 262144);
+    sl.path_o.push(po); sl.path_l.push(pl);
+    sl.span_s.push(s); sl.span_e.push(e);
+    sl.text_o.push(to); sl.text_l.push(tl);
+}
+
+fn zsrc_path(sl: const ZSrcList&, i: i64) -> const u8[:] {
+    return sl.blob[sl.path_o[i]..sl.path_o[i] + sl.path_l[i]];
+}
+
+fn zsrc_text(sl: const ZSrcList&, i: i64) -> const u8[:] {
+    return sl.blob[sl.text_o[i]..sl.text_o[i] + sl.text_l[i]];
+}
+
+fn zsrc_from_qout(sl: ZSrcList&, root: const u8[:], qout: const QOut&,
+                  limit: i64) {
+    let n = min(limit, qout.matches.len);
+    for mi in 0..n {
+        let m = qout.matches[mi];
+        let relpath = qout.m_rel[m.poff..m.poff + m.plen];
+        var e = m.span_end as i64;
+        if e < m.span_start as i64 { e = m.span_start as i64; }
+        zsrc_add(sl, root, relpath, m.span_start as i64, e);
+    }
+}
+
+fn zsrc_from_patchout(sl: ZSrcList&, root: const u8[:], pout: const PatchOut&,
+                      limit: i64) {
+    let n = min(limit, pout.matches.len);
+    for mi in 0..n {
+        let m = pout.matches[mi];
+        let relpath = pout.m_rel[m.poff..m.poff + m.plen];
+        zsrc_add(sl, root, relpath, m.line as i64, m.span_end as i64);
+    }
+}
+
+fn zg_stem(path: const u8[:], out: u8[>..]&) {
+    out.clear();
+    var start: i64 = 0;
+    for i in 0..path.len {
+        if path[i] == '/' { start = i + 1; }
+    }
+    var end = path.len;
+    for i in start..path.len {
+        if path[i] == '.' { end = i; break; }
+    }
+    for i in start..end { out.push(path[i]); }
+}
+
+fn zg_tokenize_text(text: const u8[:], lang: i32,
+                    kw: dictionary<const u8[:], u32>&,
+                    norm: u32[>..]&, roff: i32[>..]&, rlen: i32[>..]&) -> i64 {
+    norm.clear(); roff.clear(); rlen.clear();
+    let n = tokenize(text, lang, kw, norm, roff, rlen, MAX_FILE_TOKENS);
+    if n < 0 { norm.clear(); roff.clear(); rlen.clear(); return 0; }
+    return n;
+}
+
+fn zg_score_pair(qtext: const u8[:], qnorm: const u32[:],
+                 qroff: const i32[:], qrlen: const i32[:],
+                 ptext: const u8[:], pnorm: const u32[:],
+                 proff: const i32[:], prlen: const i32[:],
+                 syn: dictionary<u64, i32>&,
+                 shape_out: f64&, lex_out: f64&) -> f64 {
+    var sh = zshape_score(qnorm, pnorm);
+    var lx = zlex_score_syn(syn, qtext, qnorm, qroff, qrlen,
+                            ptext, pnorm, proff, prlen);
+    if lx < 0.0 { lx = 0.0; }
+    if lx > 1.0 { lx = 1.0; }
+    var sc = 0.7 * sh + 0.3 * lx;
+    if sc > 1.0 { sc = 1.0; }
+    shape_out = sh;
+    lex_out = lx;
+    return sc;
+}
+
+fn zg_source_query(root: const u8[:], cache_path: const u8[:],
+                   qtext: const u8[:], qlang: i32, top: i64,
+                   min_shape: f64, qout: QOut&,
+                   verified_out: i64&) -> bool {
+    var kw = dictionary<const u8[:], u32> {};
+    gprobe_init_kw(kw);
+    var cpath: u8[>..] = [];
+    if cache_path.len > 0 {
+        for b in cache_path { cpath.push(b); }
+    } else {
+        cpath = default_cache_path(root);
+    }
+    var ld = Loaded { .. };
+    var have = false;
+    var data: u8[>..] = [];
+    if read_file(cpath, data) {
+        if parse_index(data, root, ld) { have = true; }
+    }
+    if !have {
+        var sum, ok = build_full(root, kw, cpath);
+        if !ok { return false; }
+        var data2: u8[>..] = [];
+        if !read_file(cpath, data2) { return false; }
+        if !parse_index(data2, root, ld) { return false; }
+    }
+    var qnorm: u32[>..] = [];
+    var qroff: i32[>..] = [];
+    var qrlen: i32[>..] = [];
+    let nt = zg_tokenize_text(qtext, qlang, kw, qnorm, qroff, qrlen);
+    if nt <= 0 || qnorm.len == 0 { return false; }
+    var cands: Cand[>..] = [];
+    for fid in 0..ld.n_files {
+        cands.push(Cand { fid: fid as i32, hits: 0 });
+    }
+    var qblocks = Blocks { .. };
+    var qroles: u32[>..] = [];
+    var verified: i64 = 0;
+    run_verify(ld, root, qtext, qnorm, qroff, qrlen, kw, top, min_shape,
+               1, false, qblocks, qroles, false, false, 0,
+               cands, qout, verified);
+    sort(qout.matches) { a, b =>
+        if a.score != b.score { a.score > b.score }
+        else if a.exact != b.exact { a.exact > b.exact }
+        else if a.fid != b.fid { a.fid < b.fid }
+        else { a.line < b.line }
+    };
+    verified_out = verified;
+    return true;
+}
+
+// ===== Phase 3 helpers: p3_zword =====
+
+fn zw_ctx_set_binary_identity(ctx: ZCtx&) {
+    ctx.binary_key.clear();
+    ctx.binary_key.append("binary:");
+    ctx.binary_key.append(ctx.binary_id);
+}
+
+fn zw_run_ctx(info: ZWordInfo&, ctx: ZCtx&, c: ZWCmd&, run: ZWordRun&) -> bool {
+    zw_bridge_run(info, c, ZWORD_CALL_TIMEOUT_MS, run);
+    if run.command.len > 0 { ctx.engine_calls++; ctx.decompiles = ctx.decompiles; }
+    return graph_slice_eq(run.status, "ok");
+}
+
+fn zw_import_binary(info: ZWordInfo&, path: const u8[:], ctx: ZCtx&) {
+    if !info.checked {
+        zword_info_load(info, ZWORD_PROBE_TIMEOUT_MS);
+    }
+    zset_str(ctx.binary_path, path);
+    zset_str(ctx.engine_version, info.version);
+    let fh = gs_file_hash(path);
+    if fh != 0 {
+        var hb: u8[>..] = [];
+        graph_hash_str(hb, fh);
+        zset_str(ctx.binary_file_hash, hb);
+    }
+    ctx.analysis_complete = false;
+    ctx.imported = false;
+    ctx.retrieval_status.clear();
+    ctx.reason.clear();
+    if !(info.checked && info.available && info.compatible &&
+         graph_slice_eq(info.status, "ready")) {
+        if info.status.len > 0 { zset_str(ctx.retrieval_status, info.status); }
+        else { zset_str(ctx.retrieval_status, "zword_unavailable"); }
+        zset_str(ctx.reason, info.reason);
+        return;
+    }
+    if path.len == 0 || !file_exists(path) {
+        zset_str(ctx.retrieval_status, "binary_missing");
+        zset_str(ctx.reason, "binary path does not exist");
+        return;
+    }
+    var c = ZWCmd { .. };
+    zw_cmd_start(c, "import");
+    zw_cmd_push(c, path);
+    var run = ZWordRun { .. };
+    if !zw_run_ctx(info, ctx, c, run) {
+        zset_str(ctx.retrieval_status, run.status);
+        zset_str(ctx.reason, run.reason);
+        return;
+    }
+    var doc: json::Node[>..] = [];
+    var dec: u8[>..] = [];
+    let root, perr = json::parse(run.stdout, doc, dec);
+    if !root {
+        zset_str(ctx.retrieval_status, "zword_invalid_json");
+        return;
+    }
+    let st_a = zj_str(root, "status");
+    let st_b: const u8[:] = if st_a.len > 0 { st_a } else { run.engine_status };
+    let st_c: const u8[:] = if st_b.len > 0 { st_b } else { "ok" };
+    var st: u8[>..] = [];
+    for b in st_c { st.push(b); }
+    zset_str(ctx.import_status, st[0..st.len]);
+    let bid = zj_str(root, "binary_id");
+    if bid.len == 0 {
+        zset_str(ctx.retrieval_status, "zword_invalid_response");
+        zset_str(ctx.reason, "zword import response has no binary_id");
+        return;
+    }
+    zset_str(ctx.binary_id, bid);
+    zw_ctx_set_binary_identity(ctx);
+    if !zw_import_complete(st[0..st.len]) {
+        zset_str(ctx.retrieval_status, st[0..st.len]);
+        ctx.analysis_complete = false;
+        return;
+    }
+    ctx.imported = true;
+    ctx.analysis_complete = true;
+    zset_str(ctx.retrieval_status, "ok");
+}
+
+fn zw_functions_load(info: ZWordInfo&, ctx: ZCtx&, start_offset: i64,
+                     max_fns: i64, out: ZFnList&) {
+    zfn_reset(out);
+    if !ctx.imported || ctx.binary_id.len == 0 { return; }
+    var cap_fns = max_fns;
+    if cap_fns < 1 { cap_fns = 1; }
+    if cap_fns > ZWORD_MAX_FUNCTIONS { cap_fns = ZWORD_MAX_FUNCTIONS; }
+    var offset = start_offset;
+    if offset < 0 { offset = 0; }
+    var saw_next = false;
+    var pages: i64 = 0;
+    var total_known = false;
+    while pages < 8 && out.fns.len < cap_fns {
+        var c = ZWCmd { .. };
+        zw_cmd_start(c, "functions");
+        zw_cmd_push(c, ctx.binary_id);
+        zw_cmd_push(c, "--offset");
+        var tmp: u8[>..] = [];
+        append_dec(tmp, offset);
+        zw_cmd_push(c, tmp[0..tmp.len]);
+        var lim = cap_fns - out.fns.len;
+        if lim < 1 { lim = 1; }
+        if lim > ZWORD_DEFAULT_MAX_FUNCTIONS { lim = ZWORD_DEFAULT_MAX_FUNCTIONS; }
+        zw_cmd_push(c, "--limit");
+        tmp.clear(); append_dec(tmp, lim);
+        zw_cmd_push(c, tmp[0..tmp.len]);
+        var run = ZWordRun { .. };
+        if !zw_run_ctx(info, ctx, c, run) {
+            zset_str(out.status, run.status);
+            ctx.analysis_complete = false;
+            out.next_offset = offset;
+            break;
+        }
+        var doc: json::Node[>..] = [];
+        var dec: u8[>..] = [];
+        let root, perr = json::parse(run.stdout, doc, dec);
+        if !root {
+            zset_str(out.status, "zword_invalid_json");
+            ctx.analysis_complete = false;
+            out.next_offset = offset;
+            break;
+        }
+        let st_a = zj_str(root, "status");
+        let st_b: const u8[:] = if st_a.len > 0 { st_a } else { run.engine_status };
+        let st_c: const u8[:] = if st_b.len > 0 { st_b } else { "ok" };
+        var stv: u8[>..] = [];
+        for b in st_c { stv.push(b); }
+        zset_str(out.status, stv[0..stv.len]);
+        let st: const u8[:] = stv[0..stv.len];
+        let sid = zj_str(root, "sweep_id");
+        if sid.len > 0 { zset_str(out.sweep_id, sid); }
+        let sw = json::member(root, "sweep");
+        if sw {
+            let sws = zj_str(sw, "status");
+            if sws.len > 0 { zset_str(out.sweep_status, sws); }
+        }
+        let total = zj_i64_or(root, "total", -1);
+        if total >= 0 { out.total = total; total_known = true; }
+        let next_off = zj_opt_i64(root, "next_offset");
+        if !zw_text_complete(st) {
+            ctx.analysis_complete = false;
+            if next_off >= 0 { out.next_offset = next_off; }
+            else { out.next_offset = offset; }
+            break;
+        }
+        if out.sweep_status.len > 0 && !zw_text_complete(out.sweep_status) {
+            ctx.analysis_complete = false;
+            if next_off >= 0 { out.next_offset = next_off; }
+            else { out.next_offset = offset; }
+            break;
+        }
+        let arr = json::member(root, "functions");
+        var cnt: i64 = 0;
+        if arr {
+            json::each(arr) { item =>
+                if out.fns.len < cap_fns {
+                    let a = zj_str(item, "address");
+                    let n = zj_str(item, "name");
+                    let k = zj_str(item, "kind");
+                    let fs = zj_str(item, "status");
+                    if a.len > 0 || n.len > 0 {
+                        zfn_add(out, a, n, k, fs);
+                        cnt++;
+                    }
+                }
+            };
+        }
+        pages++;
+        let seen_abs = offset + cnt;
+        if next_off >= 0 {
+            if out.fns.len >= cap_fns {
+                out.next_offset = next_off;
+                saw_next = true;
+                break;
+            }
+            if next_off <= offset && cnt == 0 {
+                out.next_offset = next_off;
+                saw_next = true;
+                ctx.analysis_complete = false;
+                break;
+            }
+            offset = next_off;
+            continue;
+        }
+        if total_known && seen_abs < out.total {
+            if out.fns.len >= cap_fns {
+                out.next_offset = seen_abs;
+                saw_next = true;
+                break;
+            }
+            if cnt == 0 { out.next_offset = seen_abs; ctx.analysis_complete = false; break; }
+            offset = seen_abs;
+            continue;
+        }
+        if !total_known && cnt == 0 {
+            // An empty complete page terminates the sweep.
+            out.complete = true;
+            break;
+        }
+        if total_known && seen_abs >= out.total {
+            out.complete = true;
+            offset = seen_abs;
+            break;
+        }
+        out.complete = true;
+        break;
+    }
+    if out.fns.len >= cap_fns && !out.complete && !saw_next && out.next_offset < 0 {
+        out.next_offset = start_offset + out.fns.len;
+    }
+    if !out.complete { ctx.analysis_complete = false; }
+    ctx.functions_total = out.total;
+    ctx.functions_seen = out.fns.len;
+    ctx.functions_returned = out.fns.len;
+    ctx.next_offset = out.next_offset;
+    zset_str(ctx.sweep_status, out.sweep_status);
+    zset_str(ctx.sweep_id, out.sweep_id);
+    ctx.sweep_complete = out.complete;
+    if out.complete && ctx.analysis_complete {
+        zset_str(ctx.retrieval_status, "complete");
+    } else if graph_slice_eq(ctx.retrieval_status, "ok") ||
+              graph_slice_eq(ctx.retrieval_status, "complete") {
+        if out.status.len > 0 && !zw_text_complete(out.status) {
+            zset_str(ctx.retrieval_status, out.status);
+        } else if out.sweep_status.len > 0 && !zw_text_complete(out.sweep_status) {
+            zset_str(ctx.retrieval_status, out.sweep_status);
+        } else {
+            zset_str(ctx.retrieval_status, "incomplete");
+        }
+    }
+}
+
+fn zw_decompile_fn(info: ZWordInfo&, ctx: ZCtx&, target: const u8[:],
+                   d: ZDec&) {
+    zdec_reset(d);
+    if target.len == 0 || ctx.binary_id.len == 0 {
+        zset_str(d.status, "invalid_target");
+        return;
+    }
+    var c = ZWCmd { .. };
+    zw_cmd_start(c, "decompile");
+    zw_cmd_push(c, ctx.binary_id);
+    zw_cmd_push(c, target);
+    var tmp: u8[>..] = [];
+    append_dec(tmp, ZWORD_DECOMPILE_MAX_BYTES);
+    zw_cmd_push(c, "--max-bytes");
+    zw_cmd_push(c, tmp[0..tmp.len]);
+    var run = ZWordRun { .. };
+    if !zw_run_ctx(info, ctx, c, run) {
+        zset_str(d.status, run.status);
+        return;
+    }
+    var doc: json::Node[>..] = [];
+    var dec: u8[>..] = [];
+    let root, perr = json::parse(run.stdout, doc, dec);
+    if !root {
+        zset_str(d.status, "zword_invalid_json");
+        return;
+    }
+    let st_a = zj_str(root, "status");
+    let st_b: const u8[:] = if st_a.len > 0 { st_a } else { run.engine_status };
+    let disp = json::member(root, "decompilation");
+    let b_status: u8[>..] = if st_b.len > 0 { [] } else { [] };
+    var v_status: u8[>..] = [];
+    for b in st_b { v_status.push(b); }
+    var v_as: u8[>..] = [];
+    let as_s = zj_str(root, "analysis_status");
+    for b in as_s { v_as.push(b); }
+    var v_bid: u8[>..] = [];
+    let bid_s = zj_str(root, "binary_id");
+    for b in bid_s { v_bid.push(b); }
+    var v_aid: u8[>..] = [];
+    let aid_s = zj_str(disp, "artifact_id");
+    for b in aid_s { v_aid.push(b); }
+    var v_astat: u8[>..] = [];
+    let astat_s = zj_str(disp, "status");
+    for b in astat_s { v_astat.push(b); }
+    var v_addr: u8[>..] = [];
+    let addr_s = zj_str(root, "address");
+    for b in addr_s { v_addr.push(b); }
+    var v_fn: u8[>..] = [];
+    let fn_s = zj_str(root, "function");
+    for b in fn_s { v_fn.push(b); }
+    var v_ia: u8[>..] = [];
+    let ia_s = zj_str(root, "instruction_address");
+    for b in ia_s { v_ia.push(b); }
+    var v_ib: u8[>..] = [];
+    let ib_s = zj_str(root, "instruction_bytes");
+    for b in ib_s { v_ib.push(b); }
+    let pc = zj_str(root, "pseudocode");
+    let has_next_call = !zj_is_null(root, "next_call");
+    let es_s = if run.engine_status.len > 0 { run.engine_status } else { "unspecified" };
+    var v_es: u8[>..] = [];
+    for b in es_s { v_es.push(b); }
+    let st_complete = zw_text_complete(v_status[0..v_status.len]);
+    let as_complete = v_as.len == 0 || zw_text_complete(v_as[0..v_as.len]);
+    let astat_complete = v_astat.len == 0 || zw_text_complete(v_astat[0..v_astat.len]);
+    let maxb = ZWORD_DECOMPILE_MAX_BYTES;
+    var capped = false;
+    if pc.len > maxb {
+        capped = true;
+        var n = maxb;
+        while n > 0 && (pc[n - 1] & 0xC0) == 0x80 { n--; }
+        for i in 0..n { d.pseudocode.push(pc[i]); }
+    } else {
+        for b in pc { d.pseudocode.push(b); }
+    }
+    zset_str(d.engine_status, v_es[0..v_es.len]);
+    zset_str(d.status, v_status[0..v_status.len]);
+    if v_as.len > 0 { zset_str(d.analysis_status, v_as[0..v_as.len]); }
+    if v_bid.len > 0 { zset_str(d.binary_id, v_bid[0..v_bid.len]); }
+    if v_aid.len > 0 { zset_str(d.artifact_id, v_aid[0..v_aid.len]); }
+    if v_astat.len > 0 { zset_str(d.artifact_status, v_astat[0..v_astat.len]); }
+    if v_addr.len > 0 { zset_str(d.address, v_addr[0..v_addr.len]); }
+    if v_fn.len > 0 { zset_str(d.function, v_fn[0..v_fn.len]); }
+    if v_ia.len > 0 { zset_str(d.instr_addr, v_ia[0..v_ia.len]); }
+    if v_ib.len > 0 { zset_str(d.instr_bytes, v_ib[0..v_ib.len]); }
+    d.capped = capped;
+    var eh: u8[>..] = [];
+    graph_hash_str(eh, fnv64(d.pseudocode[0..d.pseudocode.len]));
+    zset_str(d.evidence_hash, eh);
+    var ok = st_complete && as_complete && astat_complete && !has_next_call;
+    if d.capped { ok = false; }
+    d.complete = ok && d.pseudocode.len > 0;
+    ctx.decompiles++;
+    if !d.complete { ctx.decompiles_incomplete++; ctx.analysis_complete = false; }
+}
+
+fn zw_parse_fn_matches(root: json::Node?, out: ZFnList&) {
+    var st = zj_str(root, "status");
+    if st.len > 0 { zset_str(out.status, st); }
+    let total = zj_i64_or(root, "total", -1);
+    if total >= 0 { out.total = total; }
+    out.next_offset = zj_opt_i64(root, "next_offset");
+    let arr = json::member(root, "matches");
+    if arr {
+        json::each(arr) { item =>
+            let a = zj_str(item, "address");
+            var n: const u8[:] = zj_str(item, "name");
+            if n.len == 0 { n = zj_str(item, "function"); }
+            if a.len > 0 || n.len > 0 {
+                zfn_add(out, a, n, zj_str(item, "kind"), zj_str(item, "status"));
+            }
+        };
+    }
+}
+
+fn zw_find_function(info: ZWordInfo&, ctx: ZCtx&, query: const u8[:],
+                    out: ZFnList&) {
+    zfn_reset(out);
+    if !ctx.imported || query.len == 0 { return; }
+    var c = ZWCmd { .. };
+    zw_cmd_start(c, "find-function");
+    zw_cmd_push(c, ctx.binary_id);
+    zw_cmd_push(c, query);
+    var run = ZWordRun { .. };
+    if !zw_run_ctx(info, ctx, c, run) {
+        zset_str(out.status, run.status);
+        return;
+    }
+    var doc: json::Node[>..] = [];
+    var dec: u8[>..] = [];
+    let root, perr = json::parse(run.stdout, doc, dec);
+    if !root { zset_str(out.status, "zword_invalid_json"); return; }
+    zw_parse_fn_matches(root, out);
+    let st_a = zj_str(root, "status");
+    let st_b: const u8[:] = if st_a.len > 0 { st_a } else { run.engine_status };
+    var st: u8[>..] = [];
+    for b in st_b { st.push(b); }
+    zset_str(out.status, st[0..st.len]);
+    out.complete = zw_text_complete(st[0..st.len]) || st.len == 0;
+}
+
+fn zfn_add_from_node(fnode: json::Node?, out: ZFnList&) {
+    if fnode {
+        let a = zj_str(fnode, "address");
+        let n = zj_str(fnode, "name");
+        if a.len > 0 || n.len > 0 {
+            zfn_add(out, a, n, zj_str(fnode, "kind"), zj_str(fnode, "status"));
+        }
+    }
+}
+
+fn zw_function_at(info: ZWordInfo&, ctx: ZCtx&, addr: const u8[:],
+                  out: ZFnList&) {
+    zfn_reset(out);
+    if !ctx.imported || addr.len == 0 { return; }
+    var c = ZWCmd { .. };
+    zw_cmd_start(c, "function-at");
+    zw_cmd_push(c, ctx.binary_id);
+    zw_cmd_push(c, addr);
+    var run = ZWordRun { .. };
+    if !zw_run_ctx(info, ctx, c, run) {
+        zset_str(out.status, run.status);
+        return;
+    }
+    var doc: json::Node[>..] = [];
+    var dec: u8[>..] = [];
+    let root, perr = json::parse(run.stdout, doc, dec);
+    if !root { zset_str(out.status, "zword_invalid_json"); return; }
+    let st_a = zj_str(root, "status");
+    let st_b: const u8[:] = if st_a.len > 0 { st_a } else { run.engine_status };
+    let st_compl = zw_text_complete(st_b) || st_b.len == 0;
+    zset_str(out.status, st_b);
+    out.complete = st_compl;
+    let fn1 = json::member(root, "function");
+    let fn2 = json::member(root, "candidate_function");
+    let fn3 = json::member(root, "preceding_function");
+    if fn1 { zfn_add_from_node(fn1, out); }
+    else if fn2 { zfn_add_from_node(fn2, out); }
+    else if fn3 { zfn_add_from_node(fn3, out); }
+    out.total = out.fns.len;
+}
+
+fn zw_decompile_by_addr(info: ZWordInfo&, ctx: ZCtx&, addr: const u8[:],
+                        name: const u8[:], d: ZDec&) {
+    if addr.len > 0 {
+        zw_decompile_fn(info, ctx, addr, d);
+        if d.complete || d.pseudocode.len > 0 { return; }
+    }
+    if name.len > 0 && !graph_slice_eq(name, addr) {
+        zw_decompile_fn(info, ctx, name, d);
+    }
+}
+
+fn zfn_is_unresolved(fl: const ZFnList&, f: ZFnRec) -> bool {
+    let a = zfn_addr(fl, f);
+    if a.len == 0 { return true; }
+    let st = zfn_status(fl, f);
+    return graph_slice_eq(st, "unresolved") || graph_slice_eq(st, "not_found");
+}
+
+fn zw_resolve_target(info: ZWordInfo&, ctx: ZCtx&, target: const u8[:],
+                     fl: ZFnList&) {
+    zfn_reset(fl);
+    if target.len == 0 { return; }
+    let is_addr = target.len >= 2 && target[0] == '0' &&
+                  (target[1] == 'x' || target[1] == 'X');
+    if is_addr {
+        zw_function_at(info, ctx, target, fl);
+    } else {
+        zw_find_function(info, ctx, target, fl);
+    }
+    if fl.fns.len == 0 { return; }
+    if zfn_is_unresolved(fl, fl.fns[0]) {
+        let st = zfn_status(fl, fl.fns[0]);
+        var stb: u8[>..] = [];
+        for b in st { stb.push(b); }
+        zfn_reset(fl);
+        // Preserve unresolved status for diagnostics but expose no resolvable target.
+        zset_str(fl.status, stb[0..stb.len]);
+        return;
+    }
+}
+
+fn zg_ref_row_name(item: json::Node?) -> const u8[:] {
+    let n = zj_str(item, "name");
+    if n.len > 0 { return n; }
+    let n2 = zj_str(item, "function");
+    if n2.len > 0 { return n2; }
+    return "";
+}
+
+fn zw_call_edges(info: ZWordInfo&, ctx: ZCtx&, g: Graph&,
+                 fname: const u8[:], faddr: const u8[:],
+                 art: const u8[:], evh: const u8[:],
+                 iaddr: const u8[:], ibytes: const u8[:],
+                 cmdname: const u8[:], relation: const u8[:]) {
+    if fname.len == 0 && faddr.len == 0 { return; }
+    var c = ZWCmd { .. };
+    zw_cmd_start(c, cmdname);
+    zw_cmd_push(c, ctx.binary_id);
+    var subj_arg: const u8[:] = faddr;
+    if subj_arg.len == 0 { subj_arg = fname; }
+    zw_cmd_push(c, subj_arg);
+    var run = ZWordRun { .. };
+    if !zw_run_ctx(info, ctx, c, run) { return; }
+    var doc: json::Node[>..] = [];
+    var dec: u8[>..] = [];
+    let root, perr = json::parse(run.stdout, doc, dec);
+    if !root { return; }
+    let est = run.engine_status;
+    if est.len > 0 && !zw_text_complete(est) && !graph_slice_eq(est, "unspecified") {
+        ctx.analysis_complete = false;
+        return;
+    }
+    var fkey: u8[>..] = [];
+    fkey.append("bf:");
+    fkey.append(ctx.binary_id);
+    fkey.push(':');
+    if faddr.len > 0 { fkey.append(faddr); } else { fkey.append(fname); }
+    var flabel: u8[>..] = [];
+    if fname.len > 0 { flabel.append(fname); }
+    if faddr.len > 0 {
+        if fname.len > 0 { flabel.push('@'); }
+        flabel.append(faddr);
+    }
+    if flabel.len == 0 { flabel.append("function"); }
+    let arr = json::member(root, "references");
+    var count: i64 = 0;
+    if arr {
+        json::each(arr) { item =>
+            if count < 6 {
+                let rname = zg_ref_row_name(item);
+                let raddr = zj_str(item, "address");
+                if raddr.len > 0 || rname.len > 0 {
+                    var rkey: u8[>..] = [];
+                    rkey.append("bf:");
+                    rkey.append(ctx.binary_id);
+                    rkey.push(':');
+                    if raddr.len > 0 { rkey.append(raddr); } else { rkey.append(rname); }
+                    var rlabel: u8[>..] = [];
+                    if rname.len > 0 { rlabel.append(rname); }
+                    if raddr.len > 0 {
+                        if rname.len > 0 { rlabel.push('@'); }
+                        rlabel.append(raddr);
+                    }
+                    if rlabel.len == 0 { rlabel.append("function"); }
+                    var inp = GInput { .. };
+                    inp.rel.append(relation);
+                    zset_str(inp.subj, flabel[0..flabel.len]);
+                    zset_str(inp.skey, fkey[0..fkey.len]);
+                    inp.stype.append("binary_function");
+                    zset_str(inp.obj, rlabel[0..rlabel.len]);
+                    zset_str(inp.okey, rkey[0..rkey.len]);
+                    inp.otype.append("binary_function");
+                    zset_str(inp.tool, "gprobe");
+                    zset_str(inp.tool_version, GPROBE_VERSION);
+                    zset_str(inp.engine, "zword");
+                    zset_str(inp.engine_version, ctx.engine_version);
+                    zset_str(inp.binary_id, ctx.binary_id);
+                    zset_str(inp.binary_path, ctx.binary_path);
+                    zset_str(inp.artifact_id, art);
+                    zset_str(inp.function, fname);
+                    zset_str(inp.address, faddr);
+                    zset_str(inp.instruction_address, iaddr);
+                    zset_str(inp.instruction_bytes, ibytes);
+                    zset_str(inp.binary_file_hash, ctx.binary_file_hash);
+                    zset_str(inp.evidence_hash, evh);
+                    inp.status.append("observed");
+                    inp.confidence.append("candidate");
+                    inp.evidence_class.append("observed");
+                    graph_add_event(g, inp);
+                    count++;
+                }
+            }
+        };
+    }
+}
+
+fn zw_string_refs(info: ZWordInfo&, ctx: ZCtx&, g: Graph&,
+                  fname: const u8[:], faddr: const u8[:],
+                  art: const u8[:], evh: const u8[:],
+                  iaddr: const u8[:], ibytes: const u8[:],
+                  needle: const u8[:]) {
+    if needle.len < 2 || needle.len > 120 { return; }
+    var c = ZWCmd { .. };
+    zw_cmd_start(c, "find-string");
+    zw_cmd_push(c, ctx.binary_id);
+    zw_cmd_push(c, needle);
+    var run = ZWordRun { .. };
+    if !zw_run_ctx(info, ctx, c, run) { return; }
+    var doc: json::Node[>..] = [];
+    var dec: u8[>..] = [];
+    let root, perr = json::parse(run.stdout, doc, dec);
+    if !root { return; }
+    let est = run.engine_status;
+    if est.len > 0 && !zw_text_complete(est) && !graph_slice_eq(est, "unspecified") {
+        ctx.analysis_complete = false;
+        return;
+    }
+    var fkey: u8[>..] = [];
+    fkey.append("bf:");
+    fkey.append(ctx.binary_id);
+    fkey.push(':');
+    if faddr.len > 0 { fkey.append(faddr); } else { fkey.append(fname); }
+    var flabel: u8[>..] = [];
+    if fname.len > 0 { flabel.append(fname); }
+    if faddr.len > 0 {
+        if fname.len > 0 { flabel.push('@'); }
+        flabel.append(faddr);
+    }
+    if flabel.len == 0 { flabel.append("function"); }
+    let arr = json::member(root, "references");
+    var count: i64 = 0;
+    if arr {
+        json::each(arr) { item =>
+            if count < 4 {
+                let rstr0 = zj_str(item, "string");
+                let rstr: const u8[:] = if rstr0.len == 0 { needle } else { rstr0 };
+                var hb: u8[>..] = [];
+                append_hex64(hb, fnv64(rstr));
+                var akey: u8[>..] = [];
+                akey.append("string:");
+                akey.append(hb);
+                var alabel: u8[>..] = [];
+                alabel.append("string:");
+                alabel.append(rstr);
+                var inp = GInput { .. };
+                inp.rel.append("references_string");
+                zset_str(inp.subj, flabel[0..flabel.len]);
+                zset_str(inp.skey, fkey[0..fkey.len]);
+                inp.stype.append("binary_function");
+                zset_str(inp.obj, alabel[0..alabel.len]);
+                zset_str(inp.okey, akey[0..akey.len]);
+                inp.otype.append("artifact");
+                zset_str(inp.tool, "gprobe");
+                zset_str(inp.tool_version, GPROBE_VERSION);
+                zset_str(inp.engine, "zword");
+                zset_str(inp.engine_version, ctx.engine_version);
+                zset_str(inp.binary_id, ctx.binary_id);
+                zset_str(inp.binary_path, ctx.binary_path);
+                zset_str(inp.artifact_id, art);
+                zset_str(inp.function, fname);
+                zset_str(inp.address, faddr);
+                zset_str(inp.instruction_address, iaddr);
+                zset_str(inp.instruction_bytes, ibytes);
+                zset_str(inp.binary_file_hash, ctx.binary_file_hash);
+                zset_str(inp.evidence_hash, evh);
+                inp.status.append("observed");
+                inp.confidence.append("candidate");
+                inp.evidence_class.append("observed");
+                graph_add_event(g, inp);
+                count++;
+            }
+        };
+    }
+}
+
+struct ZDiffRec {
+    name_o: i64, name_l: i64,
+    old_o: i64, old_l: i64,
+    new_o: i64, new_l: i64,
+    change_o: i64, change_l: i64,
+}
+
+root struct ZDiffList {
+    blob: u8[>..] = [],
+    rows: ZDiffRec[>..] = [],
+    total: i64 = 0,
+    next_offset: i64 = -1,
+    complete: bool = false,
+    status: u8[>..] = [],
+    summary_status: u8[>..] = [],
+    cnt_changed: i64 = -1,
+    cnt_identical: i64 = -1,
+    cnt_added: i64 = -1,
+    cnt_removed: i64 = -1,
+    cnt_unmatched: i64 = -1,
+    cnt_total: i64 = -1,
+}
+
+fn zdiff_put(dl: ZDiffList&, s: const u8[:], cap: i64) -> i64, i64 {
+    var n = s.len;
+    if n > cap { n = cap; }
+    while n > 0 && (s[n - 1] & 0xC0) == 0x80 { n--; }
+    let o = dl.blob.len;
+    for i in 0..n { dl.blob.push(s[i]); }
+    return o, n;
+}
+
+fn zdiff_add(dl: ZDiffList&, name: const u8[:], old_a: const u8[:],
+             new_a: const u8[:], change: const u8[:]) {
+    let no, nl = zdiff_put(dl, name, 160);
+    let oo, ol = zdiff_put(dl, old_a, 32);
+    let ao, al = zdiff_put(dl, new_a, 32);
+    let co, cl = zdiff_put(dl, change, 48);
+    dl.rows.push(ZDiffRec { name_o: no, name_l: nl, old_o: oo, old_l: ol,
+                            new_o: ao, new_l: al, change_o: co, change_l: cl });
+}
+
+fn zdiff_name(dl: const ZDiffList&, r: ZDiffRec) -> const u8[:] {
+    return dl.blob[r.name_o..r.name_o + r.name_l];
+}
+fn zdiff_old(dl: const ZDiffList&, r: ZDiffRec) -> const u8[:] {
+    return dl.blob[r.old_o..r.old_o + r.old_l];
+}
+fn zdiff_new(dl: const ZDiffList&, r: ZDiffRec) -> const u8[:] {
+    return dl.blob[r.new_o..r.new_o + r.new_l];
+}
+fn zdiff_change(dl: const ZDiffList&, r: ZDiffRec) -> const u8[:] {
+    return dl.blob[r.change_o..r.change_o + r.change_l];
+}
+
+fn zw_diff_load(info: ZWordInfo&, ctx_a: ZCtx&, ctx_b: ZCtx&,
+                start_offset: i64, limit: i64, dl: ZDiffList&) {
+    dl.blob.clear(); dl.rows.clear();
+    dl.total = 0; dl.next_offset = -1; dl.complete = false;
+    dl.status.clear(); dl.summary_status.clear();
+    dl.cnt_changed = -1; dl.cnt_identical = -1; dl.cnt_added = -1;
+    dl.cnt_removed = -1; dl.cnt_unmatched = -1; dl.cnt_total = -1;
+    if !ctx_a.imported || !ctx_b.imported ||
+       ctx_a.binary_id.len == 0 || ctx_b.binary_id.len == 0 { return; }
+    var sc = ZWCmd { .. };
+    zw_cmd_start(sc, "diff");
+    zw_cmd_push(sc, ctx_a.binary_id);
+    zw_cmd_push(sc, ctx_b.binary_id);
+    zw_cmd_push(sc, "--view");
+    zw_cmd_push(sc, "summary");
+    var srun = ZWordRun { .. };
+    if !zw_run_ctx(info, ctx_b, sc, srun) {
+        zset_str(dl.summary_status, srun.status);
+        ctx_b.analysis_complete = false;
+        return;
+    }
+    var sdoc: json::Node[>..] = [];
+    var sdec: u8[>..] = [];
+    let sroot, sperr = json::parse(srun.stdout, sdoc, sdec);
+    if !sroot {
+        zset_str(dl.summary_status, "zword_invalid_json");
+        ctx_b.analysis_complete = false;
+        return;
+    }
+    let sst_a = zj_str(sroot, "status");
+    let sst_b: const u8[:] = if sst_a.len > 0 { sst_a } else { srun.engine_status };
+    var sst: u8[>..] = [];
+    for b in sst_b { sst.push(b); }
+    zset_str(dl.summary_status, sst[0..sst.len]);
+    let counts = json::member(sroot, "counts");
+    if counts {
+        dl.cnt_changed = zj_i64_or(counts, "changed", dl.cnt_changed);
+        dl.cnt_identical = zj_i64_or(counts, "identical", dl.cnt_identical);
+        dl.cnt_added = zj_i64_or(counts, "added", dl.cnt_added);
+        dl.cnt_removed = zj_i64_or(counts, "removed", dl.cnt_removed);
+        dl.cnt_unmatched = zj_i64_or(counts, "unmatched", dl.cnt_unmatched);
+        dl.cnt_total = zj_i64_or(counts, "total", dl.cnt_total);
+    }
+    if !zw_text_complete(sst[0..sst.len]) {
+        ctx_b.analysis_complete = false;
+        return;
+    }
+    var off = start_offset;
+    if off < 0 { off = 0; }
+    var lim = limit;
+    if lim < 1 { lim = 1; }
+    if lim > 256 { lim = 256; }
+    var c = ZWCmd { .. };
+    zw_cmd_start(c, "diff");
+    zw_cmd_push(c, ctx_a.binary_id);
+    zw_cmd_push(c, ctx_b.binary_id);
+    zw_cmd_push(c, "--view");
+    zw_cmd_push(c, "changed");
+    zw_cmd_push(c, "--offset");
+    var tmp: u8[>..] = [];
+    append_dec(tmp, off);
+    zw_cmd_push(c, tmp[0..tmp.len]);
+    zw_cmd_push(c, "--limit");
+    tmp.clear(); append_dec(tmp, lim);
+    zw_cmd_push(c, tmp[0..tmp.len]);
+    var run = ZWordRun { .. };
+    if !zw_run_ctx(info, ctx_b, c, run) {
+        zset_str(dl.status, run.status);
+        ctx_b.analysis_complete = false;
+        return;
+    }
+    var doc: json::Node[>..] = [];
+    var dec: u8[>..] = [];
+    let root, perr = json::parse(run.stdout, doc, dec);
+    if !root {
+        zset_str(dl.status, "zword_invalid_json");
+        ctx_b.analysis_complete = false;
+        return;
+    }
+    let st_a = zj_str(root, "status");
+    let st_b: const u8[:] = if st_a.len > 0 { st_a } else { run.engine_status };
+    let st_c: const u8[:] = if st_b.len > 0 { st_b } else { "ok" };
+    let st_complete = zw_text_complete(st_c);
+    zset_str(dl.status, st_c);
+    dl.total = zj_i64_or(root, "total", 0);
+    dl.next_offset = zj_opt_i64(root, "next_offset");
+    let rows = json::member(root, "rows");
+    var cnt: i64 = 0;
+    if rows {
+        json::each(rows) { item =>
+            if cnt < lim {
+                var nm = zj_str(item, "name");
+                if nm.len == 0 { nm = zj_str(item, "function"); }
+                let old_obj = json::member(item, "old");
+                let new_obj = json::member(item, "new");
+                var oa = zj_str(item, "old_address");
+                if oa.len == 0 { oa = zj_str(old_obj, "address"); }
+                var na = zj_str(item, "new_address");
+                if na.len == 0 { na = zj_str(new_obj, "address"); }
+                if nm.len == 0 { nm = zj_str(old_obj, "function"); }
+                if nm.len == 0 { nm = zj_str(new_obj, "function"); }
+                var ch = zj_str(item, "change");
+                if ch.len == 0 { ch = zj_str(item, "status"); }
+                if ch.len == 0 { ch = zj_str(item, "kind"); }
+                if nm.len > 0 || oa.len > 0 || na.len > 0 {
+                    zdiff_add(dl, nm, oa, na, ch);
+                    cnt++;
+                }
+            }
+        };
+    }
+    dl.complete = st_complete && (dl.next_offset < 0) &&
+                  (dl.total <= 0 || off + cnt >= dl.total);
+    if !dl.complete { ctx_b.analysis_complete = false; }
+}
+
+// ===== Phase 3 helpers: p3_linkhelpers =====
+fn zg_link_scan(info: ZWordInfo&, ctx: ZCtx&, max_fns: i64,
+                start_offset: i64, qtext: const u8[:],
+                qnorm: const u32[:], qroff: const i32[:], qrlen: const i32[:],
+                stem: const u8[:], sl: const ZSrcList&,
+                fl: ZFnList&, links: ZLinkList&) {
+    links.blob.clear();
+    links.links.clear();
+    zw_functions_load(info, ctx, start_offset, max_fns, fl);
+    var kw = dictionary<const u8[:], u32> {};
+    gprobe_init_kw(kw);
+    var syn = dictionary<u64, i32> {};
+    var syn_alias = SynTable { .. };
+    build_synonyms(syn, syn_alias);
+    var dec_left = ZWORD_MAX_DECOMPILES;
+    if max_fns < dec_left { dec_left = max_fns; }
+    if dec_left < 1 { dec_left = 1; }
+    var order: i64[>..] = [];
+    for fi in 0..fl.fns.len {
+        let f = fl.fns[fi];
+        let nm = zfn_name(fl, f);
+        if stem.len > 0 && zci_contains(nm, stem) { order.push(fi); }
+    }
+    for fi in 0..fl.fns.len {
+        let f = fl.fns[fi];
+        let nm = zfn_name(fl, f);
+        var sel = false;
+        if stem.len > 0 && zci_contains(nm, stem) { sel = true; }
+        if !sel { order.push(fi); }
+    }
+    var used: i64 = 0;
+    for oi in 0..order.len {
+        if used >= dec_left { break; }
+        let fi = order[oi];
+        let f = fl.fns[fi];
+        let addr = zfn_addr(fl, f);
+        let name = zfn_name(fl, f);
+        var d = ZDec { .. };
+        zw_decompile_by_addr(info, ctx, addr, name, d);
+        if !d.complete { ctx.analysis_complete = false; }
+        if d.pseudocode.len == 0 { used++; continue; }
+        var pnorm: u32[>..] = [];
+        var proff: i32[>..] = [];
+        var prlen: i32[>..] = [];
+        let pnt = zg_tokenize_text(d.pseudocode[0..d.pseudocode.len], LANG_C,
+                                   kw, pnorm, proff, prlen);
+        if pnt <= 0 || pnorm.len == 0 { used++; continue; }
+        let fname: const u8[:] = if d.function.len > 0 { d.function } else { name };
+        let faddr: const u8[:] = if d.address.len > 0 { d.address } else { addr };
+        var best_si: i64 = -1;
+        var best_score: f64 = 0.0;
+        var best_shape: f64 = 0.0;
+        var best_lex: f64 = 0.0;
+        // Score against source query text first.
+        let qscore = zg_score_pair(qtext, qnorm, qroff, qrlen,
+                                   d.pseudocode[0..d.pseudocode.len],
+                                   pnorm, proff, prlen, syn,
+                                   best_shape, best_lex);
+        best_score = qscore;
+        let reg_n = min(8, sl.path_o.len);
+        for si in 0..reg_n {
+            let rtext = zsrc_text(sl, si);
+            var rnorm: u32[>..] = [];
+            var roff: i32[>..] = [];
+            var rlen: i32[>..] = [];
+            let rnt = zg_tokenize_text(rtext, LANG_C, kw, rnorm, roff, rlen);
+            if rnt <= 0 || rnorm.len == 0 { continue; }
+            var rsh: f64 = 0.0;
+            var rlx: f64 = 0.0;
+            let rsc = zg_score_pair(rtext, rnorm, roff, rlen,
+                                    d.pseudocode[0..d.pseudocode.len],
+                                    pnorm, proff, prlen, syn, rsh, rlx);
+            if rsc > best_score || best_si < 0 {
+                best_score = rsc; best_shape = rsh; best_lex = rlx;
+                best_si = si;
+            }
+        }
+        let sym = stem.len > 0 && zci_contains(fname, stem);
+        let fst: const u8[:] = if d.status.len > 0 { d.status } else { d.engine_status };
+        zlink_add(links, fi, best_si, fname, faddr, d.artifact_id[0..d.artifact_id.len],
+                  d.evidence_hash[0..d.evidence_hash.len],
+                  d.instr_addr[0..d.instr_addr.len],
+                  d.instr_bytes[0..d.instr_bytes.len], fst,
+                  best_score, best_shape, best_lex, sym, d.complete);
+        used++;
+    }
+    zlink_sort(links);
+    if fl.complete && ctx.analysis_complete {
+        gs_set_str(ctx.retrieval_status, "complete");
+    } else if graph_slice_eq(ctx.retrieval_status, "ok") ||
+              graph_slice_eq(ctx.retrieval_status, "complete") {
+        if fl.status.len > 0 && !zw_text_complete(fl.status) {
+            gs_set_str(ctx.retrieval_status, fl.status);
+        } else {
+            gs_set_str(ctx.retrieval_status, "incomplete");
+        }
+    }
+}
+
+fn zg_match_pseudocode_source(info: ZWordInfo&, ctx: ZCtx&,
+                              root: const u8[:], cache_path: const u8[:],
+                              fname: const u8[:], faddr: const u8[:],
+                              art: const u8[:], evh: const u8[:],
+                              iaddr: const u8[:], ibytes: const u8[:],
+                              ptext: const u8[:], complete: bool,
+                              top: i64, sl: ZSrcList&, qout: QOut&,
+                              links: ZLinkList&) -> bool {
+    links.blob.clear();
+    links.links.clear();
+    sl.blob.clear();
+    sl.path_o.clear(); sl.path_l.clear();
+    sl.span_s.clear(); sl.span_e.clear();
+    sl.text_o.clear(); sl.text_l.clear();
+    var kw = dictionary<const u8[:], u32> {};
+    gprobe_init_kw(kw);
+    var qnorm: u32[>..] = [];
+    var qroff: i32[>..] = [];
+    var qrlen: i32[>..] = [];
+    let pnt = zg_tokenize_text(ptext, LANG_C, kw, qnorm, qroff, qrlen);
+    if pnt <= 0 || qnorm.len == 0 { return false; }
+    var verified: i64 = 0;
+    if !zg_source_query(root, cache_path, ptext, LANG_C, top, 0.65,
+                        qout, verified) { return false; }
+    zsrc_from_qout(sl, root, qout, min(top, qout.matches.len));
+    var syn = dictionary<u64, i32> {};
+    var syn_alias = SynTable { .. };
+    build_synonyms(syn, syn_alias);
+    let n = min(top, sl.path_o.len);
+    for si in 0..n {
+        let rtext = zsrc_text(sl, si);
+        var rnorm: u32[>..] = [];
+        var roff: i32[>..] = [];
+        var rlen: i32[>..] = [];
+        let rnt = zg_tokenize_text(rtext, LANG_C, kw, rnorm, roff, rlen);
+        if rnt <= 0 || rnorm.len == 0 { continue; }
+        var sh: f64 = 0.0;
+        var lx: f64 = 0.0;
+        let sc = zg_score_pair(pseudocode_slice(ptext), qnorm, qroff, qrlen,
+                               rtext, rnorm, roff, rlen, syn, sh, lx);
+        let sym = fname.len >= 3 && zci_contains(rtext, fname);
+        var st: const u8[:] = "complete";
+        if !complete { st = "partial"; }
+        zlink_add(links, 0, si, fname, faddr, art, evh, iaddr, ibytes,
+                  st, sc, sh, lx, sym, complete);
+    }
+    zlink_sort(links);
+    return links.links.len > 0;
+}
+
+fn pseudocode_slice(text: const u8[:]) -> const u8[:] {
+    return text;
+}
+
+// ===== Phase 3 helpers: p3_graph =====
+
+// ---------------------------------------------------------------------------
+// Phase 3 graph ingestion for binary evidence and source<->binary candidates
+// ---------------------------------------------------------------------------
+
+let ZWORD_MAX_DECOMPILES = 8;
+let ZWORD_LINK_MIN_SCORE = 0.45;
+let ZWORD_LENS_MIN_SCORE = 0.36;
+let ZWORD_LINK_LIMIT = 12;
+
+fn zg_bf_key(out: u8[>..]&, bid: const u8[:], faddr: const u8[:], fname: const u8[:]) {
+    out.clear();
+    out.append("bf:");
+    out.append(bid);
+    out.push(':');
+    if faddr.len > 0 { out.append(faddr); } else { out.append(fname); }
+}
+
+fn zg_bf_label(out: u8[>..]&, faddr: const u8[:], fname: const u8[:]) {
+    out.clear();
+    if fname.len > 0 { out.append(fname); }
+    if faddr.len > 0 {
+        if fname.len > 0 { out.push('@'); }
+        out.append(faddr);
+    }
+    if out.len == 0 { out.append("function"); }
+}
+
+fn zg_binary_label(ctx: const ZCtx&) -> const u8[:] {
+    if ctx.binary_path.len > 0 { return ctx.binary_path; }
+    return ctx.binary_id;
+}
+
+fn zg_add_contained_fn(g: Graph&, ctx: ZCtx&, fname: const u8[:],
+                       faddr: const u8[:], art: const u8[:],
+                       evh: const u8[:], iaddr: const u8[:],
+                       ibytes: const u8[:], fstatus: const u8[:]) {
+    if fname.len == 0 && faddr.len == 0 { return; }
+    var fkey: u8[>..] = []; zg_bf_key(fkey, ctx.binary_id, faddr, fname);
+    var flabel: u8[>..] = []; zg_bf_label(flabel, faddr, fname);
+    var inp = GInput { .. };
+    inp.rel.append("contained_in");
+    zset_str(inp.subj, flabel[0..flabel.len]);
+    zset_str(inp.skey, fkey[0..fkey.len]);
+    inp.stype.append("binary_function");
+    zset_str(inp.obj, zg_binary_label(ctx));
+    zset_str(inp.okey, ctx.binary_key);
+    inp.otype.append("binary");
+    inp.tool.append("gprobe");
+    inp.tool_version.append(GPROBE_VERSION);
+    inp.engine.append("zword");
+    zset_str(inp.engine_version, ctx.engine_version);
+    zset_str(inp.binary_id, ctx.binary_id);
+    zset_str(inp.binary_path, ctx.binary_path);
+    zset_str(inp.artifact_id, art);
+    zset_str(inp.function, fname);
+    zset_str(inp.address, faddr);
+    zset_str(inp.instruction_address, iaddr);
+    zset_str(inp.instruction_bytes, ibytes);
+    zset_str(inp.binary_file_hash, ctx.binary_file_hash);
+    zset_str(inp.evidence_hash, evh);
+    inp.status.append("observed");
+    inp.confidence.append("observed");
+    inp.evidence_class.append("observed");
+    graph_add_event(g, inp);
+    if art.len > 0 {
+        var akey: u8[>..] = [];
+        akey.append("artifact:");
+        akey.append(ctx.binary_id);
+        akey.push(':');
+        akey.append(art);
+        var alabel: u8[>..] = [];
+        alabel.append("artifact:");
+        alabel.append(art);
+        var ainp = GInput { .. };
+        ainp.rel.append("contained_in");
+        zset_str(ainp.subj, alabel[0..alabel.len]);
+        zset_str(ainp.skey, akey[0..akey.len]);
+        ainp.stype.append("artifact");
+        zset_str(ainp.obj, zg_binary_label(ctx));
+        zset_str(ainp.okey, ctx.binary_key);
+        ainp.otype.append("binary");
+        ainp.tool.append("gprobe");
+        ainp.tool_version.append(GPROBE_VERSION);
+        ainp.engine.append("zword");
+        zset_str(ainp.engine_version, ctx.engine_version);
+        zset_str(ainp.binary_id, ctx.binary_id);
+        zset_str(ainp.binary_path, ctx.binary_path);
+        zset_str(ainp.artifact_id, art);
+        zset_str(ainp.function, fname);
+        zset_str(ainp.address, faddr);
+        zset_str(ainp.instruction_address, iaddr);
+        zset_str(ainp.instruction_bytes, ibytes);
+        zset_str(ainp.binary_file_hash, ctx.binary_file_hash);
+        zset_str(ainp.evidence_hash, evh);
+        ainp.status.append("observed");
+        ainp.confidence.append("observed");
+        ainp.evidence_class.append("observed");
+        graph_add_event(g, ainp);
+    }
+}
+
+fn zg_add_artifact_contained(g: Graph&, ctx: ZCtx&, art: const u8[:],
+                             fname: const u8[:], faddr: const u8[:],
+                             evh: const u8[:], iaddr: const u8[:],
+                             ibytes: const u8[:], astat: const u8[:]) {
+    if art.len == 0 { return; }
+    var akey: u8[>..] = [];
+    akey.append("artifact:");
+    akey.append(ctx.binary_id);
+    akey.push(':');
+    akey.append(art);
+    var alabel: u8[>..] = [];
+    alabel.append("artifact:");
+    alabel.append(art);
+    var ainp = GInput { .. };
+    ainp.rel.append("contained_in");
+    zset_str(ainp.subj, alabel[0..alabel.len]);
+    zset_str(ainp.skey, akey[0..akey.len]);
+    ainp.stype.append("artifact");
+    zset_str(ainp.obj, zg_binary_label(ctx));
+    zset_str(ainp.okey, ctx.binary_key);
+    ainp.otype.append("binary");
+    ainp.tool.append("gprobe");
+    ainp.tool_version.append(GPROBE_VERSION);
+    ainp.engine.append("zword");
+    zset_str(ainp.engine_version, ctx.engine_version);
+    zset_str(ainp.binary_id, ctx.binary_id);
+    zset_str(ainp.binary_path, ctx.binary_path);
+    zset_str(ainp.artifact_id, art);
+    zset_str(ainp.function, fname);
+    zset_str(ainp.address, faddr);
+    zset_str(ainp.instruction_address, iaddr);
+    zset_str(ainp.instruction_bytes, ibytes);
+    zset_str(ainp.binary_file_hash, ctx.binary_file_hash);
+    zset_str(ainp.evidence_hash, evh);
+    if astat.len > 0 { zset_str(ainp.status, astat); }
+    else { ainp.status.append("observed"); }
+    ainp.confidence.append("observed");
+    ainp.evidence_class.append("observed");
+    graph_add_event(g, ainp);
+}
+
+fn zg_add_correspondence(g: Graph&, root: const u8[:], root_hash: const u8[:],
+                         snapshot: const u8[:], ctx: ZCtx&,
+                         sl: const ZSrcList&, ll: const ZLinkList&,
+                         link: ZLinkRec) -> bool {
+    if link.src_idx < 0 || link.src_idx >= sl.path_o.len { return false; }
+    let relpath = zsrc_path(sl, link.src_idx);
+    let sspan = sl.span_s[link.src_idx];
+    let espan = sl.span_e[link.src_idx];
+    var si = SrcInfo { .. };
+    graph_source_info(root, relpath, sspan, espan, si);
+    if !si.ok { return false; }
+    let rkey = graph_region_key(relpath, si.file_hash, si.quote_hash,
+                                si.span_start, si.span_end);
+    var rdisp: u8[>..] = [];
+    rdisp.append(relpath);
+    rdisp.push(':');
+    format_int(rdisp, si.span_start);
+    rdisp.push('-');
+    format_int(rdisp, si.span_end);
+    let fname = zlink_fname(ll, link);
+    let faddr = zlink_faddr(ll, link);
+    var fkey: u8[>..] = []; zg_bf_key(fkey, ctx.binary_id, faddr, fname);
+    var flabel: u8[>..] = []; zg_bf_label(flabel, faddr, fname);
+    var inp = GInput { .. };
+    inp.rel.append("corresponds_to");
+    zset_str(inp.subj, rdisp[0..rdisp.len]);
+    zset_str(inp.skey, rkey[0..rkey.len]);
+    inp.stype.append("source_region");
+    zset_str(inp.obj, flabel[0..flabel.len]);
+    zset_str(inp.okey, fkey[0..fkey.len]);
+    inp.otype.append("binary_function");
+    inp.tool.append("gprobe");
+    inp.tool_version.append(GPROBE_VERSION);
+    inp.engine.append("zword");
+    zset_str(inp.engine_version, ctx.engine_version);
+    zset_str(inp.source_root, root);
+    zset_str(inp.source_path, relpath);
+    zset_str(inp.snapshot, snapshot);
+    zset_str(inp.root_hash, root_hash);
+    zset_str(inp.file_hash, si.file_hash);
+    zset_str(inp.quote_hash, si.quote_hash);
+    inp.span_start = si.span_start;
+    inp.span_end = si.span_end;
+    zset_str(inp.binary_id, ctx.binary_id);
+    zset_str(inp.binary_path, ctx.binary_path);
+    zset_str(inp.artifact_id, zlink_art(ll, link));
+    zset_str(inp.function, fname);
+    zset_str(inp.address, faddr);
+    zset_str(inp.instruction_address, zlink_iaddr(ll, link));
+    zset_str(inp.instruction_bytes, zlink_ibytes(ll, link));
+    zset_str(inp.binary_file_hash, ctx.binary_file_hash);
+    zset_str(inp.evidence_hash, zlink_evh(ll, link));
+    inp.score = link.score;
+    inp.shape = link.shape;
+    inp.exact = link.lexical;
+    inp.status.append("candidate");
+    inp.confidence.append("candidate");
+    inp.evidence_class.append("inferred");
+    return graph_add_event(g, inp);
+}
+
+fn zg_filter_links(src: const ZLinkList&, dst: ZLinkList&,
+                   min_score: f64, max_n: i64) {
+    dst.blob.clear();
+    dst.links.clear();
+    if max_n < 1 { return; }
+    var any_sym = false;
+    for l in src.links {
+        if l.symbol_name { any_sym = true; }
+    }
+    for l in src.links {
+        if dst.links.len >= max_n { break; }
+        if l.score < min_score && !l.symbol_name { continue; }
+        if any_sym && !l.symbol_name { continue; }
+        let fst = zlink_status(src, l);
+        zlink_add(dst, l.fn_idx, l.src_idx,
+                  zlink_fname(src, l), zlink_faddr(src, l),
+                  zlink_art(src, l), zlink_evh(src, l),
+                  zlink_iaddr(src, l), zlink_ibytes(src, l),
+                  fst, l.score, l.shape, l.lexical,
+                  l.symbol_name, l.complete);
+    }
+}
+
+fn zg_ingest_links(info: ZWordInfo&, g: Graph&, root: const u8[:],
+                   root_hash: const u8[:], snapshot: const u8[:], ctx: ZCtx&,
+                   sl: const ZSrcList&, ll: const ZLinkList&,
+                   limit: i64, with_calls: bool) -> i64 {
+    var n: i64 = 0;
+    let maxn = min(limit, ll.links.len);
+    for li in 0..maxn {
+        let l = ll.links[li];
+        let fname = zlink_fname(ll, l);
+        let faddr = zlink_faddr(ll, l);
+        let art = zlink_art(ll, l);
+        let evh = zlink_evh(ll, l);
+        let iaddr = zlink_iaddr(ll, l);
+        let ibytes = zlink_ibytes(ll, l);
+        let st = zlink_status(ll, l);
+        zg_add_contained_fn(g, ctx, fname, faddr, art, evh, iaddr, ibytes, st);
+        if zg_add_correspondence(g, root, root_hash, snapshot, ctx,
+                                 sl, ll, l) {
+            n++;
+        }
+        if with_calls && li < 3 {
+            zw_call_edges(info, ctx, g, fname, faddr, art, evh,
+                          iaddr, ibytes, "callers", "called_by");
+            zw_call_edges(info, ctx, g, fname, faddr, art, evh,
+                          iaddr, ibytes, "callees", "calls");
+        }
+    }
+    return n;
+}
+
+fn zg_write_link_item(w: json::Writer&, sl: const ZSrcList&,
+                      ll: const ZLinkList&, l: ZLinkRec) {
+    let fst = zlink_status(ll, l);
+    w.write_object() {
+        w.write_key("candidate"); w.write_bool(true);
+        w.write_key("confidence"); w.write_string("candidate");
+        w.write_key("evidence_class"); w.write_string("inferred");
+        w.write_key("function"); w.write_string(zlink_fname(ll, l));
+        w.write_key("address"); w.write_string(zlink_faddr(ll, l));
+        w.write_key("artifact_id"); w.write_string(zlink_art(ll, l));
+        w.write_key("evidence_hash"); w.write_string(zlink_evh(ll, l));
+        w.write_key("instruction_address"); w.write_string(zlink_iaddr(ll, l));
+        w.write_key("instruction_bytes"); w.write_string(zlink_ibytes(ll, l));
+        w.write_key("status"); w.write_string(fst);
+        w.write_key("analysis_complete"); w.write_bool(l.complete);
+        w.write_key("score"); w.write_number(round4(l.score));
+        w.write_key("shape"); w.write_number(round4(l.shape));
+        w.write_key("lexical"); w.write_number(round4(l.lexical));
+        w.write_key("symbol_name_evidence"); w.write_bool(l.symbol_name);
+        if l.src_idx >= 0 && l.src_idx < sl.path_o.len {
+            w.write_key("source"); w.write_object() {
+                w.write_key("path"); w.write_string(zsrc_path(sl, l.src_idx));
+                w.write_key("span"); w.write_object() {
+                    w.write_key("start_line"); w.write_int(sl.span_s[l.src_idx]);
+                    w.write_key("end_line"); w.write_int(sl.span_e[l.src_idx]);
+                };
+            };
+        } else {
+            w.write_key("source"); w.write_null();
+        }
+    };
+}
+
+fn zg_write_links_array(w: json::Writer&, sl: const ZSrcList&,
+                        ll: const ZLinkList&, limit: i64) {
+    let n = min(limit, ll.links.len);
+    w.write_array() {
+        for i in 0..n {
+            zg_write_link_item(w, sl, ll, ll.links[i]);
+        }
+    };
+}
+
+fn zg_write_patch_matches(w: json::Writer&, pout: const PatchOut&, limit: i64) {
+    let n = min(limit, pout.matches.len);
+    w.write_array() {
+        for mi in 0..n {
+            let m = pout.matches[mi];
+            w.write_object() {
+                w.write_key("path");
+                w.write_string(pout.m_rel[m.poff..m.poff + m.plen]);
+                w.write_key("line"); w.write_int(m.line);
+                w.write_key("span"); w.write_object() {
+                    w.write_key("start_line"); w.write_int(m.line);
+                    w.write_key("end_line"); w.write_int(m.span_end);
+                };
+                w.write_key("kind"); w.write_string("patch_sibling");
+                w.write_key("candidate"); w.write_bool(true);
+                w.write_key("score"); w.write_number(round4(m.score));
+                w.write_key("shape"); w.write_number(round4(m.shape));
+                w.write_key("raw"); w.write_number(round4(m.raw));
+                w.write_key("evidence_class"); w.write_string("inferred");
+                w.write_key("explanation");
+                w.write_string("pre-fix sibling shape lacking the post-fix signature; manual review required");
+            };
+        }
+    };
+}
+
+fn zg_run_patch_text(root: const u8[:], cache_path: const u8[:],
+                     before: const u8[:], after: const u8[:],
+                     pout: PatchOut&) -> bool {
+    var kw = dictionary<const u8[:], u32> {};
+    gprobe_init_kw(kw);
+    var ld = Loaded { .. };
+    var have = false;
+    var data: u8[>..] = [];
+    if read_file(cache_path, data) {
+        if parse_index(data, root, ld) { have = true; }
+    }
+    if !have {
+        var sum, ok = build_full(root, kw, cache_path);
+        if !ok { return false; }
+        var data2: u8[>..] = [];
+        if !read_file(cache_path, data2) { return false; }
+        if !parse_index(data2, root, ld) { return false; }
+    }
+    var bnorm: u32[>..] = [];
+    var broff: i32[>..] = [];
+    var brlen: i32[>..] = [];
+    var anorm: u32[>..] = [];
+    var aroff: i32[>..] = [];
+    var arlen: i32[>..] = [];
+    let bnt = tokenize(before, LANG_C, kw, bnorm, broff, brlen, MAX_PATCH_TOKENS);
+    let ant = tokenize(after, LANG_C, kw, anorm, aroff, arlen, MAX_PATCH_TOKENS);
+    if bnt < MIN_PATCH_TOKENS || ant < MIN_PATCH_TOKENS { return false; }
+    let minlen = min(bnorm.len, anorm.len);
+    var pfx: i64 = 0;
+    while pfx < minlen &&
+          patch_tok_equal(before, broff[pfx], brlen[pfx],
+                          after, aroff[pfx], arlen[pfx]) {
+        pfx++;
+    }
+    var sfx: i64 = 0;
+    while sfx < minlen - pfx {
+        let bi = bnorm.len - 1 - sfx;
+        let ai = anorm.len - 1 - sfx;
+        if !patch_tok_equal(before, broff[bi], brlen[bi],
+                            after, aroff[ai], arlen[ai]) { break; }
+        sfx++;
+    }
+    let bch_start = pfx;
+    let bch_end = bnorm.len - sfx;
+    let ach_start = pfx;
+    let ach_end = anorm.len - sfx;
+    if bch_start == bch_end && ach_start == ach_end { return false; }
+    var bc = BloomCache { .. };
+    var bmap = dictionary<const u8[:], i64> {};
+    var scanned: i64 = 0;
+    var skipped: i64 = 0;
+    var excluded: i64 = 0;
+    var anchors: i64 = 0;
+    run_patch(ld, root, kw, before, bnorm[0..bnorm.len], broff[0..broff.len],
+              brlen[0..brlen.len], after, anorm[0..anorm.len],
+              aroff[0..aroff.len], arlen[0..arlen.len],
+              bch_start, bch_end, ach_start, ach_end,
+              bc, bmap, 0.65, MIN_SCORE, before[0..0],
+              pout, scanned, skipped, excluded, anchors);
+    sort(pout.matches) { a, b =>
+        if a.score != b.score { a.score > b.score }
+        else if a.run != b.run { a.run > b.run }
+        else if a.fid != b.fid { a.fid < b.fid }
+        else { a.line < b.line }
+    };
+    return true;
+}
+
+// ===== Phase 3 helpers: p3_bin =====
+
+// ---------------------------------------------------------------------------
+// Phase 3 binary lens workflows: query/patch --binary, link, binary diff
+// ---------------------------------------------------------------------------
+
+fn zg_snapshot_for_root(root: const u8[:], cache_path: const u8[:],
+                        snap_out: u8[>..]&, hash_out: u8[>..]&) {
+    var ih: u64 = 0;
+    var data: u8[>..] = [];
+    if read_file(cache_path, data) { ih = fnv64(data); }
+    snap_out.clear();
+    snap_out.append("fnv64:");
+    append_hex64(snap_out, ih);
+    let rh = graph_root_hash(root, ih);
+    zset_str(hash_out, rh[0..rh.len]);
+}
+
+fn zg_stem_from(qpath: const u8[:], out: u8[>..]&) {
+    out.clear();
+    if qpath.len > 0 { zg_stem(qpath, out); }
+}
+
+fn zg_write_binary_lens(w: json::Writer&, info: const ZWordInfo&,
+                        ctx: const ZCtx&, sl: const ZSrcList&,
+                        ll: const ZLinkList&, max_fn: i64,
+                        offset: i64, bounded: bool, max_n: i64,
+                        link_total: i64) {
+    let ready = info.checked && info.available && info.compatible &&
+                graph_slice_eq(info.status, "ready");
+    w.write_object() {
+        w.write_key("schema"); w.write_string("gprobe.binary_lens.v1");
+        w.write_key("engine"); w.write_string("zword");
+        w.write_key("candidate"); w.write_bool(true);
+        w.write_key("confidence"); w.write_string("candidate");
+        w.write_key("evidence_class"); w.write_string("inferred");
+        w.write_key("uniqueness");
+        w.write_string("limited to this exact source/binary/query combination; not general binary-to-source proof");
+        w.write_key("status");
+        if ctx.retrieval_status.len > 0 { w.write_string(ctx.retrieval_status); }
+        else if info.status.len > 0 { w.write_string(info.status); }
+        else { w.write_string("zword_unavailable"); }
+        w.write_key("available"); w.write_bool(ctx.imported || info.available);
+        w.write_key("ready"); w.write_bool(ready);
+        if ctx.reason.len > 0 { w.write_key("reason"); w.write_string(ctx.reason); }
+        else if info.reason.len > 0 { w.write_key("reason"); w.write_string(info.reason); }
+        w.write_key("analysis_complete"); w.write_bool(ctx.analysis_complete && ctx.imported);
+        w.write_key("negative_evidence_recorded"); w.write_bool(false);
+        w.write_key("negative_evidence_eligible"); w.write_bool(false);
+        w.write_key("engine_calls"); w.write_int(ctx.engine_calls);
+        if info.version.len > 0 {
+            w.write_key("engine_version"); w.write_string(info.version);
+        }
+        w.write_key("bounded"); w.write_bool(bounded);
+        w.write_key("max_functions"); w.write_int(max_fn);
+        w.write_key("offset"); w.write_int(offset);
+        w.write_key("binary"); w.write_object() {
+            w.write_key("path"); w.write_string(ctx.binary_path);
+            w.write_key("binary_id"); w.write_string(ctx.binary_id);
+            w.write_key("file_hash"); w.write_string(ctx.binary_file_hash);
+            w.write_key("import_status"); w.write_string(ctx.import_status);
+        };
+        w.write_key("functions"); w.write_object() {
+            w.write_key("total"); w.write_int(ctx.functions_total);
+            w.write_key("seen"); w.write_int(ctx.functions_seen);
+            w.write_key("returned"); w.write_int(ctx.functions_returned);
+            w.write_key("next_offset"); w.write_int(ctx.next_offset);
+            w.write_key("sweep_id"); w.write_string(ctx.sweep_id);
+            w.write_key("sweep_status"); w.write_string(ctx.sweep_status);
+            w.write_key("complete"); w.write_bool(ctx.sweep_complete);
+        };
+        w.write_key("decompiles"); w.write_object() {
+            w.write_key("attempted"); w.write_int(ctx.decompiles);
+            w.write_key("incomplete"); w.write_int(ctx.decompiles_incomplete);
+        };
+        w.write_key("link_total"); w.write_int(link_total);
+        let ret = min(max_n, ll.links.len);
+        w.write_key("returned"); w.write_int(ret);
+        w.write_key("truncated"); w.write_bool(link_total > ret);
+        w.write_key("caps"); w.write_object() {
+            w.write_key("max_functions"); w.write_int(ZWORD_MAX_FUNCTIONS);
+            w.write_key("max_functions_default"); w.write_int(ZWORD_DEFAULT_MAX_FUNCTIONS);
+            w.write_key("decompile_max_bytes"); w.write_int(ZWORD_DECOMPILE_MAX_BYTES);
+            w.write_key("links"); w.write_int(max_n);
+        };
+        w.write_key("links"); zg_write_links_array(w, sl, ll, max_n);
+    };
+}
+
+fn zg_write_recent_events(w: json::Writer&, g: Graph&, before_len: i64,
+                          max_n: i64) {
+    let start = if before_len < g.events.len { before_len } else { g.events.len };
+    let total = g.events.len - start;
+    let lim = min(max_n, total);
+    w.write_array() {
+        for i in 0..lim {
+            let ev = g.events[start + i];
+            graph_write_event(w, g, ev, graph_event_stale(g, ev));
+        }
+    };
+}
+
+fn zg_query_tokens(text: const u8[:], lang: i32,
+                   norm: u32[>..]&, roff: i32[>..]&,
+                   rlen: i32[>..]&) -> i64 {
+    var kw = dictionary<const u8[:], u32> {};
+    gprobe_init_kw(kw);
+    return zg_tokenize_text(text, lang, kw, norm, roff, rlen);
+}
+
+fn link_main(a: u8[:][>..]) {
+    var root: const u8[:] = "";
+    var binary_path: const u8[:] = "";
+    var qpath: const u8[:] = "";
+    var func_arg: const u8[:] = "";
+    var cache_arg: const u8[:] = "";
+    var space: const u8[:] = "";
+    var fmt_arg: const u8[:] = "json";
+    var top: i64 = 20;
+    var min_score: f64 = ZWORD_LINK_MIN_SCORE;
+    var min_shape: f64 = 0.55;
+    var max_fns: i64 = ZWORD_DEFAULT_MAX_FUNCTIONS;
+    var offset: i64 = 0;
+    var bounded = false;
+    var i = 2;
+    while i < a.len {
+        let arg = a[i];
+        if arg == "--root" && i + 1 < a.len {
+            root = a[i + 1]; i += 2;
+        } else if arg == "--binary" && i + 1 < a.len {
+            binary_path = a[i + 1]; i += 2;
+        } else if arg == "--query" && i + 1 < a.len {
+            qpath = a[i + 1]; i += 2;
+        } else if arg == "--function" && i + 1 < a.len {
+            func_arg = a[i + 1]; i += 2;
+        } else if arg == "--cache" && i + 1 < a.len {
+            cache_arg = a[i + 1]; i += 2;
+        } else if (arg == "--graph-space" || arg == "--space") && i + 1 < a.len {
+            space = a[i + 1]; i += 2;
+        } else if arg == "--format" && i + 1 < a.len {
+            fmt_arg = a[i + 1]; i += 2;
+        } else if arg == "--top" && i + 1 < a.len {
+            let n, ok = parse_int(a[i + 1]);
+            if !ok || n < 1 || n > 1000 { graph_error("usage", "--top expects 1..1000"); }
+            top = n; i += 2;
+        } else if arg == "--min-shape" && i + 1 < a.len {
+            let r, ok = parse_ratio(a[i + 1]);
+            if !ok || r < 0.0 || r > 1.0 { graph_error("usage", "--min-shape expects 0.0..1.0"); }
+            min_shape = r; i += 2;
+        } else if arg == "--min-score" && i + 1 < a.len {
+            let r, ok = parse_ratio(a[i + 1]);
+            if !ok || r < 0.0 || r > 1.0 { graph_error("usage", "--min-score expects 0.0..1.0"); }
+            min_score = r; i += 2;
+        } else if arg == "--max-functions" && i + 1 < a.len {
+            let n, ok = parse_int(a[i + 1]);
+            if !ok || n < 1 || n > ZWORD_MAX_FUNCTIONS {
+                graph_error("usage", "--max-functions expects 1..256");
+            }
+            max_fns = n; bounded = true; i += 2;
+        } else if arg == "--offset" && i + 1 < a.len {
+            let n, ok = parse_int(a[i + 1]);
+            if !ok || n < 0 { graph_error("usage", "--offset expects a non-negative integer"); }
+            offset = n; i += 2;
+        } else if arg == "--bounded-engine" {
+            bounded = true; i++;
+        } else if arg == "--root" || arg == "--binary" || arg == "--query" ||
+                  arg == "--function" || arg == "--cache" || arg == "--graph-space" ||
+                  arg == "--space" || arg == "--format" || arg == "--top" ||
+                  arg == "--min-shape" || arg == "--min-score" ||
+                  arg == "--max-functions" || arg == "--offset" {
+            graph_error("usage", "option requires a value");
+        } else if arg.len > 0 && arg[0] == '-' {
+            graph_error("usage", "unknown option");
+        } else if root.len == 0 {
+            root = arg; i++;
+        } else {
+            graph_error("usage", "unexpected positional argument");
+        }
+    }
+    if root.len == 0 { graph_error("usage", "link requires --root <dir>"); }
+    if binary_path.len == 0 { graph_error("usage", "link requires --binary <path>"); }
+    if qpath.len == 0 && func_arg.len == 0 {
+        graph_error("usage", "link requires --query <file> or --function <name-or-address>");
+    }
+    if qpath.len > 0 && func_arg.len > 0 {
+        graph_error("usage", "link accepts either --query <file> or --function <name-or-address>, not both");
+    }
+    if !graph_slice_eq(fmt_arg, "json") {
+        graph_error("usage", "--format expects json");
+    }
+    while root.len > 1 && root[root.len - 1] == '/' { root = root[..root.len - 1]; }
+    if !is_dir(root) { graph_error("root_missing", "root is not a directory"); }
+    var space_buf: u8[>..] = [];
+    if space.len > 0 {
+        for b in space { space_buf.push(b); }
+    } else {
+        var es: u8[>..] = [];
+        if env("GPROBE_GRAPH_SPACE", es) && es.len > 0 {
+            for b in es { space_buf.push(b); }
+        } else {
+            space_buf.append("default");
+        }
+    }
+    if !graph_space_valid(space_buf[0..space_buf.len]) { graph_error("invalid_space", "invalid graph space"); }
+    var cache_path: u8[>..] = [];
+    if cache_arg.len > 0 { cache_path.append(cache_arg); }
+    else { cache_path = default_cache_path(root); }
+    var qtext: u8[>..] = [];
+    var qlang: i32 = LANG_C;
+    var qpath_stem: u8[>..] = [];
+    if qpath.len > 0 {
+        if !read_file(qpath, qtext) { graph_error("query_read_failed", "cannot read query file"); }
+        if qtext.len == 0 || qtext.len > 4194304 { graph_error("query_too_large", "query file is empty or larger than 4 MiB"); }
+        qlang = detect_language(qpath);
+        if qlang == LANG_UNKNOWN { qlang = detect_shebang_language(qtext); }
+        if qlang == LANG_UNKNOWN { qlang = LANG_C; }
+        zg_stem_from(qpath, qpath_stem);
+    }
+    graph_ensure_dirs(space_buf[0..space_buf.len]);
+    var g = Graph { .. };
+    graph_load(g, space_buf[0..space_buf.len]);
+    let g_before = g.events.len;
+    var info = ZWordInfo { .. };
+    var ctx = ZCtx { .. };
+    ctx.max_functions = max_fns;
+    ctx.start_offset = offset;
+    ctx.bounded = bounded;
+    zw_import_binary(info, binary_path, ctx);
+    var sl = ZSrcList { .. };
+    var flo = ZFnList { .. };
+    var rawll = ZLinkList { .. };
+    var ll = ZLinkList { .. };
+    var link_total: i64 = 0;
+    var snap: u8[>..] = [];
+    var rhash: u8[>..] = [];
+    var have_index = false;
+    var dstatus_buf: u8[>..] = [];
+    if ctx.imported {
+        if func_arg.len > 0 {
+            var tfns = ZFnList { .. };
+            zw_resolve_target(info, ctx, func_arg, tfns);
+            if tfns.fns.len == 0 {
+                gs_set_str(ctx.retrieval_status, "function_not_found");
+                ctx.analysis_complete = false;
+            } else {
+                let f0 = tfns.fns[0];
+                let fname0 = zfn_name(tfns, f0);
+                let faddr0 = zfn_addr(tfns, f0);
+                var fname_buf: u8[>..] = [];
+                for b in fname0 { fname_buf.push(b); }
+                var faddr_buf: u8[>..] = [];
+                for b in faddr0 { faddr_buf.push(b); }
+                var dec = ZDec { .. };
+                zw_decompile_by_addr(info, ctx, faddr_buf[0..faddr_buf.len],
+                                     fname_buf[0..fname_buf.len], dec);
+                if dec.function.len > 0 {
+                    fname_buf.clear();
+                    for b in dec.function { fname_buf.push(b); }
+                }
+                if dec.address.len > 0 {
+                    faddr_buf.clear();
+                    for b in dec.address { faddr_buf.push(b); }
+                }
+                let fname = fname_buf[0..fname_buf.len];
+                let faddr = faddr_buf[0..faddr_buf.len];
+                if dec.status.len > 0 {
+                    for b in dec.status { dstatus_buf.push(b); }
+                } else {
+                    for b in dec.engine_status { dstatus_buf.push(b); }
+                }
+                zg_add_contained_fn(g, ctx, fname, faddr, dec.artifact_id[0..dec.artifact_id.len],
+                                    dec.evidence_hash[0..dec.evidence_hash.len],
+                                    dec.instr_addr[0..dec.instr_addr.len],
+                                    dec.instr_bytes[0..dec.instr_bytes.len], dec.status[0..dec.status.len]);
+                if dec.pseudocode.len > 0 {
+                    zg_snapshot_for_root(root, cache_path, snap, rhash);
+                    var qout = QOut { .. };
+                    zg_match_pseudocode_source(info, ctx, root, cache_path,
+                                               fname, faddr,
+                                               dec.artifact_id[0..dec.artifact_id.len],
+                                               dec.evidence_hash[0..dec.evidence_hash.len],
+                                               dec.instr_addr[0..dec.instr_addr.len],
+                                               dec.instr_bytes[0..dec.instr_bytes.len],
+                                               dec.pseudocode[0..dec.pseudocode.len],
+                                               dec.complete, top, sl, qout, rawll);
+                    link_total = rawll.links.len;
+                    zg_filter_links(rawll, ll, min_score, min(top, ZWORD_LINK_LIMIT));
+                    have_index = true;
+                } else {
+                    ctx.analysis_complete = false;
+                }
+                if dec.complete && ctx.analysis_complete {
+                    gs_set_str(ctx.retrieval_status, "complete");
+                } else if graph_slice_eq(ctx.retrieval_status, "ok") ||
+                          graph_slice_eq(ctx.retrieval_status, "complete") {
+                    gs_set_str(ctx.retrieval_status, "incomplete");
+                }
+            }
+        } else {
+            var qnorm: u32[>..] = [];
+            var qroff: i32[>..] = [];
+            var qrlen: i32[>..] = [];
+            let qnt = zg_query_tokens(qtext, qlang, qnorm, qroff, qrlen);
+            if qnt < MIN_QUERY_TOKENS {
+                graph_error("query_too_short", "link query needs at least 4 tokens");
+            }
+            var qout = QOut { .. };
+            var verified: i64 = 0;
+            if !zg_source_query(root, cache_path, qtext, qlang, top, min_shape,
+                                qout, verified) {
+                graph_error("link_source_failed", "could not query the source index");
+            }
+            zsrc_from_qout(sl, root, qout, min(top, qout.matches.len));
+            zg_link_scan(info, ctx, max_fns, offset, qtext, qnorm, qroff, qrlen,
+                         qpath_stem, sl, flo, rawll);
+            link_total = rawll.links.len;
+            zg_filter_links(rawll, ll, min_score, min(top, ZWORD_LINK_LIMIT));
+            zg_snapshot_for_root(root, cache_path, snap, rhash);
+            have_index = true;
+        }
+        if have_index && ll.links.len > 0 {
+            let added_links = zg_ingest_links(info, g, root, rhash[0..rhash.len],
+                                              snap[0..snap.len], ctx, sl, ll,
+                                              ll.links.len, false);
+            if added_links > 0 && graph_slice_eq(ctx.retrieval_status, "complete") {
+                // keep retrieval status; graph events are candidate evidence
+            }
+        }
+    }
+    var eligible_ll = ZLinkList { .. };
+    zg_filter_links(rawll, eligible_ll, min_score, rawll.links.len);
+    link_total = eligible_ll.links.len;
+    let ready = info.checked && info.available && info.compatible &&
+                graph_slice_eq(info.status, "ready");
+    let g_delta = g.events.len - g_before;
+    var edge_start = g_before;
+    if g_delta == 0 && g.events.len > 0 {
+        edge_start = if g.events.len > GRAPH_AGENT_MAX_EDGES { g.events.len - GRAPH_AGENT_MAX_EDGES } else { 0 };
+    }
+    let edges_truncated = g_delta > GRAPH_AGENT_MAX_EDGES ||
+                          (g_delta == 0 && g.events.len > GRAPH_AGENT_MAX_EDGES);
+    graph_emit_action("link", space_buf[0..space_buf.len]) { w =>
+        w.write_key("root"); w.write_string(root);
+        w.write_key("binary_path"); w.write_string(binary_path);
+        if qpath.len > 0 { w.write_key("query_path"); w.write_string(qpath); }
+        if func_arg.len > 0 { w.write_key("function"); w.write_string(func_arg); }
+        w.write_key("mode"); w.write_string(if func_arg.len > 0 { "binary_function_to_source" } else { "source_to_binary" });
+        w.write_key("candidate"); w.write_bool(true);
+        w.write_key("confidence"); w.write_string("candidate");
+        w.write_key("evidence_class"); w.write_string("inferred");
+        w.write_key("uniqueness");
+        w.write_string("source<->binary links are candidate correspondences for this exact query/binary pair, not proof of equivalence");
+        w.write_key("retrieval"); w.write_object() {
+            w.write_key("engine"); w.write_string("zword");
+            w.write_key("status");
+            if ctx.retrieval_status.len > 0 { w.write_string(ctx.retrieval_status); }
+            else if info.status.len > 0 { w.write_string(info.status); }
+            else { w.write_string("zword_unavailable"); }
+            w.write_key("available"); w.write_bool(ctx.imported || ready);
+            w.write_key("ready"); w.write_bool(ready);
+            if ctx.reason.len > 0 { w.write_key("reason"); w.write_string(ctx.reason); }
+            else if info.reason.len > 0 { w.write_key("reason"); w.write_string(info.reason); }
+            w.write_key("engine_calls"); w.write_int(ctx.engine_calls);
+            w.write_key("analysis_complete"); w.write_bool(ctx.analysis_complete && ctx.imported);
+            w.write_key("negative_evidence_recorded"); w.write_bool(false);
+            w.write_key("bounded"); w.write_bool(bounded);
+            w.write_key("max_functions"); w.write_int(max_fns);
+            w.write_key("offset"); w.write_int(offset);
+            w.write_key("binary_id"); w.write_string(ctx.binary_id);
+            w.write_key("binary_file_hash"); w.write_string(ctx.binary_file_hash);
+            w.write_key("decompile_status"); w.write_string(if dstatus_buf.len > 0 { dstatus_buf[0..dstatus_buf.len] } else { "not_started" });
+            w.write_key("functions_total"); w.write_int(ctx.functions_total);
+            w.write_key("functions_returned"); w.write_int(ctx.functions_returned);
+            w.write_key("next_offset"); w.write_int(ctx.next_offset);
+            w.write_key("sweep_status"); w.write_string(ctx.sweep_status);
+            if info.version.len > 0 { w.write_key("engine_version"); w.write_string(info.version); }
+        };
+        w.write_key("link_total"); w.write_int(link_total);
+        w.write_key("returned"); w.write_int(ll.links.len);
+        w.write_key("truncated"); w.write_bool(link_total > ll.links.len);
+        w.write_key("links"); zg_write_links_array(w, sl, ll, top);
+        w.write_key("graph"); graph_write_summary(w, g, space_buf[0..space_buf.len], ll.links.len, true);
+        w.write_key("edges"); zg_write_recent_events(w, g, edge_start, GRAPH_AGENT_MAX_EDGES);
+        w.write_key("edges_truncated"); w.write_bool(edges_truncated);
+        w.write_key("caps"); w.write_object() {
+            w.write_key("max_nodes"); w.write_int(GRAPH_AGENT_MAX_NODES);
+            w.write_key("max_edges"); w.write_int(GRAPH_AGENT_MAX_EDGES);
+            w.write_key("max_bytes"); w.write_int(GRAPH_AGENT_MAX_BYTES);
+        };
+    };
+}
+
+// ===== Phase 3 helpers: p3_workflows =====
+
+// ---------------------------------------------------------------------------
+// Phase 3 diff -> changed function -> source region -> patch-impact workflow
+// ---------------------------------------------------------------------------
+
+struct ZImpFn {
+    name_o: i64, name_l: i64,
+    oa_o: i64, oa_l: i64,
+    na_o: i64, na_l: i64,
+    ch_o: i64, ch_l: i64,
+    dold_o: i64, dold_l: i64,
+    dnew_o: i64, dnew_l: i64,
+    n_src: i64 = 0,
+    n_sib: i64 = 0,
+    patch_complete: bool = false,
+}
+
+root struct ZImpFnList {
+    blob: u8[>..] = [],
+    fns: ZImpFn[>..] = [],
+}
+
+struct ZImpSrc {
+    fn_i: i64 = 0,
+    path_o: i64, path_l: i64,
+    sl: i64 = 0,
+    el: i64 = 0,
+    score: f64 = 0.0,
+    shape: f64 = 0.0,
+    lexical: f64 = 0.0,
+    sym: bool = false,
+}
+
+root struct ZImpSrcList {
+    blob: u8[>..] = [],
+    rows: ZImpSrc[>..] = [],
+}
+
+struct ZImpSib {
+    fn_i: i64 = 0,
+    path_o: i64, path_l: i64,
+    line: i64 = 0,
+    el: i64 = 0,
+    score: f64 = 0.0,
+    shape: f64 = 0.0,
+    raw: f64 = 0.0,
+}
+
+root struct ZImpSibList {
+    blob: u8[>..] = [],
+    rows: ZImpSib[>..] = [],
+}
+
+fn zimp_put(blob: u8[>..]&, s: const u8[:], cap: i64) -> i64, i64 {
+    var n = s.len;
+    if n > cap { n = cap; }
+    while n > 0 && (s[n - 1] & 0xC0) == 0x80 { n--; }
+    let o = blob.len;
+    for i in 0..n { blob.push(s[i]); }
+    return o, n;
+}
+
+fn zimp_fn_add(fl: ZImpFnList&, name: const u8[:], oa: const u8[:],
+               na: const u8[:], ch: const u8[:]) {
+    let no, nl = zimp_put(fl.blob, name, 160);
+    let oo, ol = zimp_put(fl.blob, oa, 32);
+    let ao, al = zimp_put(fl.blob, na, 32);
+    let co, cl = zimp_put(fl.blob, ch, 48);
+    fl.fns.push(ZImpFn {
+        name_o: no, name_l: nl, oa_o: oo, oa_l: ol,
+        na_o: ao, na_l: al, ch_o: co, ch_l: cl,
+        dold_o: 0, dold_l: 0, dnew_o: 0, dnew_l: 0,
+    });
+}
+
+fn zimp_fn_set_decomp(fl: ZImpFnList&, fi: i64,
+                      dold: const u8[:], dnew: const u8[:]) {
+    let do, dl = zimp_put(fl.blob, dold, 48);
+    let no, nl = zimp_put(fl.blob, dnew, 48);
+    fl.fns[fi].dold_o = do; fl.fns[fi].dold_l = dl;
+    fl.fns[fi].dnew_o = no; fl.fns[fi].dnew_l = nl;
+}
+
+fn zimp_src_add(sl: ZImpSrcList&, fn_i: i64, path: const u8[:],
+                s0: i64, s1: i64, score: f64, shape: f64,
+                lexical: f64, sym: bool) {
+    let po, pl = zimp_put(sl.blob, path, 260);
+    sl.rows.push(ZImpSrc {
+        fn_i: fn_i, path_o: po, path_l: pl, sl: s0, el: s1,
+        score: score, shape: shape, lexical: lexical, sym: sym,
+    });
+}
+
+fn zimp_sib_add(sl: ZImpSibList&, fn_i: i64, path: const u8[:],
+                line: i64, el: i64, score: f64, shape: f64, raw: f64) {
+    let po, pl = zimp_put(sl.blob, path, 260);
+    sl.rows.push(ZImpSib {
+        fn_i: fn_i, path_o: po, path_l: pl, line: line, el: el,
+        score: score, shape: shape, raw: raw,
+    });
+}
+
+fn zg_add_changed_edge(g: Graph&, ctx: ZCtx&, fname: const u8[:],
+                       faddr: const u8[:], change: const u8[:]) {
+    if fname.len == 0 && faddr.len == 0 { return; }
+    var fkey: u8[>..] = []; zg_bf_key(fkey, ctx.binary_id, faddr, fname);
+    var flabel: u8[>..] = []; zg_bf_label(flabel, faddr, fname);
+    var inp = GInput { .. };
+    inp.rel.append("changed_in");
+    zset_str(inp.subj, flabel[0..flabel.len]);
+    zset_str(inp.skey, fkey[0..fkey.len]);
+    inp.stype.append("binary_function");
+    zset_str(inp.obj, zg_binary_label(ctx));
+    zset_str(inp.okey, ctx.binary_key);
+    inp.otype.append("binary");
+    inp.tool.append("gprobe");
+    inp.tool_version.append(GPROBE_VERSION);
+    inp.engine.append("zword");
+    zset_str(inp.engine_version, ctx.engine_version);
+    zset_str(inp.binary_id, ctx.binary_id);
+    zset_str(inp.binary_path, ctx.binary_path);
+    zset_str(inp.function, fname);
+    zset_str(inp.address, faddr);
+    zset_str(inp.binary_file_hash, ctx.binary_file_hash);
+    if change.len > 0 { zset_str(inp.status, change); }
+    else { inp.status.append("changed"); }
+    inp.confidence.append("candidate");
+    inp.evidence_class.append("observed");
+    graph_add_event(g, inp);
+}
+
+fn zg_graph_diff_impact(space: const u8[:], root: const u8[:],
+                        cache_path: const u8[:], old_path: const u8[:],
+                        new_path: const u8[:], start_offset: i64,
+                        limit: i64, max_fns: i64, bounded: bool,
+                        g: Graph&) {
+    let g_before = g.events.len;
+    var info = ZWordInfo { .. };
+    var ctx_a = ZCtx { .. };
+    var ctx_b = ZCtx { .. };
+    ctx_a.max_functions = max_fns; ctx_a.start_offset = start_offset;
+    ctx_a.bounded = bounded;
+    ctx_b.max_functions = max_fns; ctx_b.start_offset = start_offset;
+    ctx_b.bounded = bounded;
+    zw_import_binary(info, old_path, ctx_a);
+    zw_import_binary(info, new_path, ctx_b);
+    var dl = ZDiffList { .. };
+    var fl = ZImpFnList { .. };
+    var srcs = ZImpSrcList { .. };
+    var sibs = ZImpSibList { .. };
+    var snap: u8[>..] = [];
+    var rhash: u8[>..] = [];
+    var have_key = false;
+    var all_decomp_complete = true;
+    if ctx_a.imported && ctx_b.imported {
+        zw_diff_load(info, ctx_a, ctx_b, start_offset, limit, dl);
+        if dl.rows.len > 0 {
+            zg_snapshot_for_root(root, cache_path, snap, rhash);
+            have_key = true;
+        }
+        let nrows = dl.rows.len;
+        for ri in 0..nrows {
+            let r = dl.rows[ri];
+            let fname = zdiff_name(dl, r);
+            let oa = zdiff_old(dl, r);
+            let na = zdiff_new(dl, r);
+            let ch = zdiff_change(dl, r);
+            zimp_fn_add(fl, fname, oa, na, ch);
+            let fi = fl.fns.len - 1;
+            // Persisted binary/function evidence for the changed function.
+            zg_add_contained_fn(g, ctx_b, fname, na, "", "", "", "", "changed");
+            if oa.len > 0 {
+                zg_add_contained_fn(g, ctx_a, fname, oa, "", "", "", "", "changed");
+            }
+            zg_add_changed_edge(g, ctx_b, fname, na, ch);
+            var dec_old = ZDec { .. };
+            var dec_new = ZDec { .. };
+            if oa.len > 0 || fname.len > 0 {
+                zw_decompile_by_addr(info, ctx_a, oa, fname, dec_old);
+            }
+            if na.len > 0 || fname.len > 0 {
+                zw_decompile_by_addr(info, ctx_b, na, fname, dec_new);
+            }
+            let old_ok = zw_text_complete(dec_old.status[0..dec_old.status.len]) &&
+                         dec_old.complete;
+            let new_ok = zw_text_complete(dec_new.status[0..dec_new.status.len]) &&
+                         dec_new.complete;
+            if !old_ok || !new_ok { all_decomp_complete = false; }
+            zimp_fn_set_decomp(fl, fi,
+                               if dec_old.status.len > 0 { dec_old.status[0..dec_old.status.len] } else { "incomplete" },
+                               if dec_new.status.len > 0 { dec_new.status[0..dec_new.status.len] } else { "incomplete" });
+            let ptext_for_source: const u8[:] = if dec_old.pseudocode.len > 0 {
+                dec_old.pseudocode[0..dec_old.pseudocode.len]
+            } else {
+                dec_new.pseudocode[0..dec_new.pseudocode.len]
+            };
+            let use_fname: const u8[:] = if dec_new.function.len > 0 { dec_new.function } else { fname };
+            let use_addr: const u8[:] = if na.len > 0 { na } else { oa };
+            if ptext_for_source.len > 0 && have_key {
+                var qout = QOut { .. };
+                var sl = ZSrcList { .. };
+                var llist = ZLinkList { .. };
+                zg_match_pseudocode_source(info, ctx_b, root, cache_path,
+                                           use_fname, use_addr,
+                                           dec_new.artifact_id[0..dec_new.artifact_id.len],
+                                           dec_new.evidence_hash[0..dec_new.evidence_hash.len],
+                                           dec_new.instr_addr[0..dec_new.instr_addr.len],
+                                           dec_new.instr_bytes[0..dec_new.instr_bytes.len],
+                                           ptext_for_source, old_ok && new_ok,
+                                           5, sl, qout, llist);
+                let nl = llist.links.len;
+                for li in 0..nl {
+                    let l = llist.links[li];
+                    if l.src_idx < 0 || l.src_idx >= sl.path_o.len { continue; }
+                    zimp_src_add(srcs, fi, zsrc_path(sl, l.src_idx),
+                                 sl.span_s[l.src_idx], sl.span_e[l.src_idx],
+                                 l.score, l.shape, l.lexical, l.symbol_name);
+                    fl.fns[fi].n_src++;
+                }
+                if nl > 0 {
+                    zg_ingest_links(info, g, root, rhash[0..rhash.len],
+                                    snap[0..snap.len], ctx_b, sl, llist,
+                                    nl, false);
+                }
+            }
+            if dec_old.pseudocode.len > 0 && dec_new.pseudocode.len > 0 {
+                var pout = PatchOut { .. };
+                let pok = zg_run_patch_text(root, cache_path,
+                                            dec_old.pseudocode[0..dec_old.pseudocode.len],
+                                            dec_new.pseudocode[0..dec_new.pseudocode.len],
+                                            pout);
+                fl.fns[fi].patch_complete = pok;
+                if pok {
+                    let nm = min(10, pout.matches.len);
+                    for mi in 0..nm {
+                        let m = pout.matches[mi];
+                        zimp_sib_add(sibs, fi,
+                                     pout.m_rel[m.poff..m.poff + m.plen],
+                                     m.line, m.span_end, m.score,
+                                     m.shape, m.raw);
+                        fl.fns[fi].n_sib++;
+                    }
+                }
+            }
+            if !old_ok || !new_ok { ctx_b.analysis_complete = false; }
+        }
+    }
+    let ready = info.checked && info.available && info.compatible &&
+                graph_slice_eq(info.status, "ready");
+    let engine_calls = ctx_a.engine_calls + ctx_b.engine_calls;
+    let complete = ctx_a.imported && ctx_b.imported && dl.complete &&
+                   all_decomp_complete && ctx_a.analysis_complete &&
+                   ctx_b.analysis_complete;
+    var retrieval_st: const u8[:] = if !ctx_a.imported {
+        if ctx_a.retrieval_status.len > 0 { ctx_a.retrieval_status[0..ctx_a.retrieval_status.len] }
+        else { "zword_unavailable" }
+    } else if !ctx_b.imported {
+        if ctx_b.retrieval_status.len > 0 { ctx_b.retrieval_status[0..ctx_b.retrieval_status.len] }
+        else { "zword_unavailable" }
+    } else if dl.status.len > 0 { dl.status[0..dl.status.len] }
+    else if dl.summary_status.len > 0 { dl.summary_status[0..dl.summary_status.len] }
+    else if complete { "complete" }
+    else { "incomplete" };
+    if (graph_slice_eq(retrieval_st, "complete") || graph_slice_eq(retrieval_st, "ok")) &&
+       !complete {
+        retrieval_st = "incomplete";
+    }
+    let g_delta = g.events.len - g_before;
+    let fn_n = fl.fns.len;
+    graph_emit_action("diff", space) { w =>
+        w.write_key("binary_diff"); w.write_bool(true);
+        w.write_key("root"); w.write_string(root);
+        w.write_key("engine"); w.write_string("zword");
+        w.write_key("candidate"); w.write_bool(true);
+        w.write_key("confidence"); w.write_string("candidate");
+        w.write_key("evidence_class"); w.write_string("inferred");
+        w.write_key("uniqueness");
+        w.write_string("diff-impact links are candidate correspondences for this exact binary pair and source root, not proof of equivalence");
+        w.write_key("retrieval"); w.write_object() {
+            w.write_key("status"); w.write_string(retrieval_st);
+            w.write_key("available"); w.write_bool(ctx_a.imported || ctx_b.imported || ready);
+            w.write_key("ready"); w.write_bool(ready);
+            if info.reason.len > 0 { w.write_key("reason"); w.write_string(info.reason); }
+            else if ctx_a.reason.len > 0 { w.write_key("reason"); w.write_string(ctx_a.reason); }
+            else if ctx_b.reason.len > 0 { w.write_key("reason"); w.write_string(ctx_b.reason); }
+            w.write_key("engine_calls"); w.write_int(engine_calls);
+            w.write_key("analysis_complete"); w.write_bool(complete);
+            w.write_key("negative_evidence_recorded"); w.write_bool(false);
+            w.write_key("negative_evidence_eligible"); w.write_bool(false);
+            w.write_key("bounded"); w.write_bool(bounded);
+            w.write_key("max_functions"); w.write_int(max_fns);
+            w.write_key("offset"); w.write_int(start_offset);
+            if info.version.len > 0 { w.write_key("engine_version"); w.write_string(info.version); }
+        };
+        w.write_key("old"); w.write_object() {
+            w.write_key("path"); w.write_string(old_path);
+            w.write_key("binary_id"); w.write_string(ctx_a.binary_id);
+            w.write_key("file_hash"); w.write_string(ctx_a.binary_file_hash);
+            w.write_key("import_status"); w.write_string(ctx_a.import_status);
+        };
+        w.write_key("new"); w.write_object() {
+            w.write_key("path"); w.write_string(new_path);
+            w.write_key("binary_id"); w.write_string(ctx_b.binary_id);
+            w.write_key("file_hash"); w.write_string(ctx_b.binary_file_hash);
+            w.write_key("import_status"); w.write_string(ctx_b.import_status);
+        };
+        w.write_key("summary"); w.write_object() {
+            w.write_key("status"); w.write_string(dl.summary_status[0..dl.summary_status.len]);
+            w.write_key("changed_count"); w.write_int(if dl.cnt_changed >= 0 { dl.cnt_changed } else { dl.total });
+            w.write_key("identical_count"); w.write_int(dl.cnt_identical);
+            w.write_key("added_count"); w.write_int(dl.cnt_added);
+            w.write_key("removed_count"); w.write_int(dl.cnt_removed);
+            w.write_key("unmatched_count"); w.write_int(dl.cnt_unmatched);
+        };
+        w.write_key("changed_total"); w.write_int(dl.total);
+        w.write_key("returned"); w.write_int(fn_n);
+        w.write_key("next_offset"); w.write_int(dl.next_offset);
+        w.write_key("complete"); w.write_bool(complete);
+        w.write_key("truncated"); w.write_bool(dl.next_offset >= 0);
+        w.write_key("changed_functions"); w.write_array() {
+            for fi in 0..fn_n {
+                let f = fl.fns[fi];
+                w.write_object() {
+                    w.write_key("function");
+                    w.write_string(fl.blob[f.name_o..f.name_o + f.name_l]);
+                    w.write_key("old_address");
+                    w.write_string(fl.blob[f.oa_o..f.oa_o + f.oa_l]);
+                    w.write_key("new_address");
+                    w.write_string(fl.blob[f.na_o..f.na_o + f.na_l]);
+                    w.write_key("change");
+                    w.write_string(fl.blob[f.ch_o..f.ch_o + f.ch_l]);
+                    w.write_key("decompile_old");
+                    w.write_string(fl.blob[f.dold_o..f.dold_o + f.dold_l]);
+                    w.write_key("decompile_new");
+                    w.write_string(fl.blob[f.dnew_o..f.dnew_o + f.dnew_l]);
+                    w.write_key("source_candidate_total"); w.write_int(f.n_src);
+                    w.write_key("source_candidates"); w.write_array() {
+                        for si in 0..srcs.rows.len {
+                            let srow = srcs.rows[si];
+                            if srow.fn_i == fi {
+                                w.write_object() {
+                                    w.write_key("path");
+                                    w.write_string(srcs.blob[srow.path_o..srow.path_o + srow.path_l]);
+                                    w.write_key("span"); w.write_object() {
+                                        w.write_key("start_line"); w.write_int(srow.sl);
+                                        w.write_key("end_line"); w.write_int(srow.el);
+                                    };
+                                    w.write_key("score"); w.write_number(round4(srow.score));
+                                    w.write_key("shape"); w.write_number(round4(srow.shape));
+                                    w.write_key("lexical"); w.write_number(round4(srow.lexical));
+                                    w.write_key("symbol_name_evidence"); w.write_bool(srow.sym);
+                                    w.write_key("candidate"); w.write_bool(true);
+                                    w.write_key("evidence_class"); w.write_string("inferred");
+                                };
+                            }
+                        }
+                    };
+                    w.write_key("patch_impact"); w.write_object() {
+                        w.write_key("patch_search_complete"); w.write_bool(f.patch_complete);
+                        w.write_key("fix_sibling_total"); w.write_int(f.n_sib);
+                        w.write_key("fix_siblings"); w.write_array() {
+                            for si in 0..sibs.rows.len {
+                                let srow = sibs.rows[si];
+                                if srow.fn_i == fi {
+                                    w.write_object() {
+                                        w.write_key("path");
+                                        w.write_string(sibs.blob[srow.path_o..srow.path_o + srow.path_l]);
+                                        w.write_key("line"); w.write_int(srow.line);
+                                        w.write_key("span"); w.write_object() {
+                                            w.write_key("start_line"); w.write_int(srow.line);
+                                            w.write_key("end_line"); w.write_int(srow.el);
+                                        };
+                                        w.write_key("kind"); w.write_string("patch_sibling");
+                                        w.write_key("score"); w.write_number(round4(srow.score));
+                                        w.write_key("shape"); w.write_number(round4(srow.shape));
+                                        w.write_key("raw"); w.write_number(round4(srow.raw));
+                                        w.write_key("candidate"); w.write_bool(true);
+                                        w.write_key("evidence_class"); w.write_string("inferred");
+                                        w.write_key("explanation");
+                                        w.write_string("source sibling matching changed binary function pre-fix pseudocode shape; manual review required");
+                                    };
+                                }
+                            }
+                        };
+                    };
+                };
+            }
+        };
+        w.write_key("negative_evidence_recorded"); w.write_bool(false);
+        w.write_key("graph"); graph_write_summary(w, g, space, srcs.rows.len, true);
+        w.write_key("edges"); zg_write_recent_events(w, g, g_before, GRAPH_AGENT_MAX_EDGES);
+        w.write_key("edges_truncated"); w.write_bool(g_delta > GRAPH_AGENT_MAX_EDGES);
+        w.write_key("caps"); w.write_object() {
+            w.write_key("max_nodes"); w.write_int(GRAPH_AGENT_MAX_NODES);
+            w.write_key("max_edges"); w.write_int(GRAPH_AGENT_MAX_EDGES);
+            w.write_key("max_bytes"); w.write_int(GRAPH_AGENT_MAX_BYTES);
+            w.write_key("changed_functions"); w.write_int(limit);
+            w.write_key("source_candidates_per_function"); w.write_int(5);
+            w.write_key("fix_siblings_per_function"); w.write_int(10);
+        };
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Graph connect: local-first, then bounded real zword retrieval on cache miss
+// ---------------------------------------------------------------------------
+
+fn zg_graph_connect_retrieve(g: Graph&, space: const u8[:], root: const u8[:],
+                             cache_path: const u8[:], binary_path: const u8[:],
+                             qpath: const u8[:], from_arg: const u8[:],
+                             to_arg: const u8[:], target_fn: const u8[:],
+                             max_fns: i64, offset: i64, bounded: bool,
+                             limit: i64, ttl: i64, record_negative: bool,
+                             user_complete: bool, now: i64) {
+    if record_negative && !user_complete {
+        graph_error("analysis_incomplete", "no_evidence is only recorded after complete analysis; pass --complete");
+    }
+    let g_before = g.events.len;
+    var info = ZWordInfo { .. };
+    var ctx = ZCtx { .. };
+    ctx.max_functions = max_fns; ctx.start_offset = offset;
+    ctx.bounded = bounded;
+    zw_import_binary(info, binary_path, ctx);
+    let ready = info.checked && info.available && info.compatible &&
+                graph_slice_eq(info.status, "ready");
+    var sl = ZSrcList { .. };
+    var ll = ZLinkList { .. };
+    var rawll = ZLinkList { .. };
+    var fl = ZFnList { .. };
+    var link_total: i64 = 0;
+    var dstatus_buf: u8[>..] = [];
+    var func_used: u8[>..] = [];
+    if ctx.imported {
+        var qtext: u8[>..] = [];
+        var qlang: i32 = LANG_C;
+        var qpath_stem: u8[>..] = [];
+        var have_q = false;
+        if qpath.len > 0 {
+            if read_file(qpath, qtext) {
+                qlang = detect_language(qpath);
+                if qlang == LANG_UNKNOWN { qlang = detect_shebang_language(qtext); }
+                if qlang == LANG_UNKNOWN { qlang = LANG_C; }
+                zg_stem(qpath, qpath_stem);
+                have_q = qtext.len > 0;
+            }
+        }
+        if !have_q && qpath.len == 0 && to_arg.len > 0 && root.len > 0 {
+            // Function -> source mode: resolve and decompile the binary function,
+            // then match its pseudocode against source regions.
+            var tfns = ZFnList { .. };
+            zw_resolve_target(info, ctx, to_arg, tfns);
+            if tfns.fns.len > 0 {
+                let f0 = tfns.fns[0];
+                var fnm_buf: u8[>..] = [];
+                let fnm0 = zfn_name(tfns, f0);
+                for b in fnm0 { fnm_buf.push(b); }
+                var fad_buf: u8[>..] = [];
+                let fad0 = zfn_addr(tfns, f0);
+                for b in fad0 { fad_buf.push(b); }
+                var dec = ZDec { .. };
+                zw_decompile_by_addr(info, ctx, fad_buf[0..fad_buf.len],
+                                     fnm_buf[0..fnm_buf.len], dec);
+                if dec.function.len > 0 {
+                    fnm_buf.clear();
+                    for b in dec.function { fnm_buf.push(b); }
+                }
+                if dec.address.len > 0 {
+                    fad_buf.clear();
+                    for b in dec.address { fad_buf.push(b); }
+                }
+                for b in fnm_buf { func_used.push(b); }
+                if dec.status.len > 0 {
+                    for b in dec.status { dstatus_buf.push(b); }
+                }
+                zg_add_contained_fn(g, ctx, fnm_buf[0..fnm_buf.len],
+                                    fad_buf[0..fad_buf.len],
+                                    dec.artifact_id[0..dec.artifact_id.len],
+                                    dec.evidence_hash[0..dec.evidence_hash.len],
+                                    dec.instr_addr[0..dec.instr_addr.len],
+                                    dec.instr_bytes[0..dec.instr_bytes.len],
+                                    dec.status[0..dec.status.len]);
+                if dec.pseudocode.len > 0 {
+                    var snap: u8[>..] = [];
+                    var rhash: u8[>..] = [];
+                    zg_snapshot_for_root(root, cache_path, snap, rhash);
+                    var qout = QOut { .. };
+                    zg_match_pseudocode_source(info, ctx, root, cache_path,
+                                               fnm_buf[0..fnm_buf.len],
+                                               fad_buf[0..fad_buf.len],
+                                               dec.artifact_id[0..dec.artifact_id.len],
+                                               dec.evidence_hash[0..dec.evidence_hash.len],
+                                               dec.instr_addr[0..dec.instr_addr.len],
+                                               dec.instr_bytes[0..dec.instr_bytes.len],
+                                               dec.pseudocode[0..dec.pseudocode.len],
+                                               dec.complete, min(limit, 12), sl, qout, rawll);
+                    link_total = rawll.links.len;
+                    zg_filter_links(rawll, ll, ZWORD_LINK_MIN_SCORE, min(limit, ZWORD_LINK_LIMIT));
+                    if ll.links.len > 0 {
+                        zg_ingest_links(info, g, root, rhash[0..rhash.len],
+                                        snap[0..snap.len], ctx, sl, ll,
+                                        ll.links.len, false);
+                    }
+                } else {
+                    ctx.analysis_complete = false;
+                }
+                if dec.complete && ctx.analysis_complete {
+                    gs_set_str(ctx.retrieval_status, "complete");
+                } else if graph_slice_eq(ctx.retrieval_status, "ok") ||
+                          graph_slice_eq(ctx.retrieval_status, "complete") {
+                    gs_set_str(ctx.retrieval_status, "incomplete");
+                }
+            } else {
+                gs_set_str(ctx.retrieval_status, "function_not_found");
+                ctx.analysis_complete = false;
+            }
+        } else if have_q && root.len > 0 {
+            var qnorm: u32[>..] = [];
+            var qroff: i32[>..] = [];
+            var qrlen: i32[>..] = [];
+            let qnt = zg_query_tokens(qtext, qlang, qnorm, qroff, qrlen);
+            if qnt > 0 {
+                var qout = QOut { .. };
+                var verified: i64 = 0;
+                if zg_source_query(root, cache_path, qtext, qlang, min(limit, 12),
+                                   0.55, qout, verified) {
+                    zsrc_from_qout(sl, root, qout, min(limit, qout.matches.len));
+                }
+                zg_link_scan(info, ctx, max_fns, offset, qtext, qnorm,
+                             qroff, qrlen, qpath_stem, sl, fl, rawll);
+                link_total = rawll.links.len;
+                zg_filter_links(rawll, ll, ZWORD_LINK_MIN_SCORE,
+                                min(limit, ZWORD_LINK_LIMIT));
+                if ll.links.len > 0 {
+                    var snap: u8[>..] = [];
+                    var rhash: u8[>..] = [];
+                    zg_snapshot_for_root(root, cache_path, snap, rhash);
+                    zg_ingest_links(info, g, root, rhash[0..rhash.len],
+                                    snap[0..snap.len], ctx, sl, ll,
+                                    ll.links.len, true);
+                }
+            } else {
+                ctx.analysis_complete = false;
+            }
+        } else {
+            // Without source context the binary can still be imported and its
+            // function sweep bounded, but no candidate correspondence is invented.
+            zw_functions_load(info, ctx, offset, max_fns, fl);
+        }
+    }
+    var eligible_ll = ZLinkList { .. };
+    zg_filter_links(rawll, eligible_ll, ZWORD_LINK_MIN_SCORE, rawll.links.len);
+    link_total = eligible_ll.links.len;
+    let found = ll.links.len > 0;
+    var neg_recorded = false;
+    var neg_idx: i64 = -1;
+    if !found && record_negative && user_complete {
+        let analysis_ok = ctx.imported && ctx.analysis_complete &&
+                          graph_slice_eq(ctx.retrieval_status, "complete") == true;
+        // If the sweep was bounded, it is not complete and cannot be negative evidence.
+        if bounded { /* not eligible */ }
+        else if analysis_ok {
+            var nodes = GNodeList { .. };
+            graph_collect_nodes(g, now, "", "", false, 0, nodes);
+            let si = graph_node_find(nodes, from_arg);
+            let ti = graph_node_find(nodes, to_arg);
+            if si >= 0 && ti >= 0 && to_arg.len > 0 {
+                var inp = GInput { .. };
+                inp.kind = 1;
+                inp.rel.append("no_evidence");
+                gs_set_str(inp.subj, gnode_label(nodes, nodes.nodes[si]));
+                gs_set_str(inp.skey, gnode_key(nodes, nodes.nodes[si]));
+                gs_set_str(inp.stype, gnode_type(nodes, nodes.nodes[si]));
+                gs_set_str(inp.obj, gnode_label(nodes, nodes.nodes[ti]));
+                gs_set_str(inp.okey, gnode_key(nodes, nodes.nodes[ti]));
+                gs_set_str(inp.otype, gnode_type(nodes, nodes.nodes[ti]));
+                inp.expires_at = now + ttl;
+                let b4 = g.events.len;
+                let ok = graph_add_event(g, inp);
+                if ok && g.events.len > b4 { neg_recorded = true; neg_idx = g.events.len - 1; }
+            }
+        }
+    }
+    let g_delta = g.events.len - g_before;
+    var nodes_out = GNodeList { .. };
+    graph_collect_nodes(g, now, "", "", false, 0, nodes_out);
+    let edge_limit = min(limit, GRAPH_AGENT_MAX_EDGES);
+    let node_limit = min(limit, GRAPH_AGENT_MAX_NODES);
+    graph_emit_action("connect", space) { w =>
+        w.write_key("status");
+        w.write_string(if found { "evidence_found" } else if neg_recorded { "no_evidence_recorded" } else { "no_evidence" });
+        w.write_key("connected"); w.write_bool(found);
+        w.write_key("local_first"); w.write_bool(true);
+        w.write_key("engine_calls"); w.write_int(ctx.engine_calls);
+        w.write_key("from"); w.write_string(from_arg);
+        if to_arg.len > 0 { w.write_key("to"); w.write_string(to_arg); }
+        w.write_key("candidate"); w.write_bool(true);
+        w.write_key("confidence"); w.write_string("candidate");
+        w.write_key("evidence_class"); w.write_string("inferred");
+        w.write_key("uniqueness");
+        w.write_string("candidate retrieval for this exact query/binary/space context; not proof of equivalence");
+        w.write_key("retrieval"); w.write_object() {
+            w.write_key("engine"); w.write_string("zword");
+            w.write_key("status");
+            if ctx.retrieval_status.len > 0 { w.write_string(ctx.retrieval_status); }
+            else if info.status.len > 0 { w.write_string(info.status); }
+            else { w.write_string("zword_unavailable"); }
+            w.write_key("available"); w.write_bool(ctx.imported || ready);
+            w.write_key("ready"); w.write_bool(ready);
+            w.write_key("skipped"); w.write_bool(false);
+            if ctx.reason.len > 0 { w.write_key("reason"); w.write_string(ctx.reason); }
+            else if info.reason.len > 0 { w.write_key("reason"); w.write_string(info.reason); }
+            w.write_key("analysis_complete"); w.write_bool(ctx.analysis_complete && ctx.imported);
+            w.write_key("negative_evidence_eligible"); w.write_bool(false);
+            w.write_key("negative_evidence_recorded"); w.write_bool(neg_recorded);
+            w.write_key("bounded"); w.write_bool(bounded);
+            w.write_key("max_functions"); w.write_int(max_fns);
+            w.write_key("offset"); w.write_int(offset);
+            w.write_key("binary_id"); w.write_string(ctx.binary_id);
+            w.write_key("binary_path"); w.write_string(binary_path);
+            w.write_key("binary_file_hash"); w.write_string(ctx.binary_file_hash);
+            w.write_key("decompile_status"); w.write_string(if dstatus_buf.len > 0 { dstatus_buf[0..dstatus_buf.len] } else { "not_started" });
+            w.write_key("functions_total"); w.write_int(ctx.functions_total);
+            w.write_key("functions_returned"); w.write_int(ctx.functions_returned);
+            w.write_key("next_offset"); w.write_int(ctx.next_offset);
+            w.write_key("sweep_status"); w.write_string(ctx.sweep_status);
+            if info.version.len > 0 { w.write_key("engine_version"); w.write_string(info.version); }
+        };
+        w.write_key("retrieval_mode");
+        w.write_string(if qpath.len > 0 { "source_query_to_binary" }
+                       else if to_arg.len > 0 { "binary_function_to_source" }
+                       else { "binary_sweep_only" });
+        w.write_key("link_total"); w.write_int(link_total);
+        w.write_key("returned"); w.write_int(ll.links.len);
+        w.write_key("links"); zg_write_links_array(w, sl, ll, min(limit, ZWORD_LINK_LIMIT));
+        w.write_key("negative_evidence_recorded"); w.write_bool(neg_recorded);
+        w.write_key("negative_ttl"); w.write_int(ttl);
+        if neg_idx >= 0 {
+            w.write_key("negative_evidence");
+            graph_write_event(w, g, g.events[neg_idx], false);
+            w.write_key("expires_at"); w.write_int(g.events[neg_idx].expires_at);
+        }
+        w.write_key("graph"); graph_write_summary(w, g, space, ll.links.len, true);
+        w.write_key("nodes"); w.write_array() {
+            let lim = min(node_limit, nodes_out.nodes.len);
+            for ni in 0..lim {
+                graph_write_node(w, nodes_out, nodes_out.nodes[ni], false, 0);
+            }
+        };
+        w.write_key("edges"); zg_write_recent_events(w, g, g_before, edge_limit);
+        w.write_key("node_total"); w.write_int(nodes_out.nodes.len);
+        w.write_key("edge_total"); w.write_int(g.events.len);
+        w.write_key("truncated"); w.write_bool(nodes_out.nodes.len > node_limit || g_delta > edge_limit || link_total > ll.links.len);
+        w.write_key("caps"); w.write_object() {
+            w.write_key("max_nodes"); w.write_int(GRAPH_AGENT_MAX_NODES);
+            w.write_key("max_edges"); w.write_int(GRAPH_AGENT_MAX_EDGES);
+            w.write_key("max_bytes"); w.write_int(GRAPH_AGENT_MAX_BYTES);
+        };
+    };
+}
+
+// ===== graph subcommand (Phase 1 + Phase 3 wiring) =====
+fn graph_main(a: u8[:][>..]) {
+    if a.len < 3 { graph_error("usage", "missing graph action; expected stats, entities, nodes, expand, path, connect, explain, contradictions, diff, export, or forget"); }
+    let action = a[2];
+    let valid = graph_slice_eq(action, "stats") ||
+                graph_slice_eq(action, "entities") ||
+                graph_slice_eq(action, "nodes") ||
+                graph_slice_eq(action, "expand") ||
+                graph_slice_eq(action, "path") ||
+                graph_slice_eq(action, "connect") ||
+                graph_slice_eq(action, "explain") ||
+                graph_slice_eq(action, "contradictions") ||
+                graph_slice_eq(action, "diff") ||
+                graph_slice_eq(action, "export") ||
+                graph_slice_eq(action, "forget");
+    if !valid { graph_error("usage", "unknown graph action"); }
+
+    var space_arg: const u8[:] = "";
+    var env_space: u8[>..] = [];
+    if env("GPROBE_GRAPH_SPACE", env_space) && env_space.len > 0 { } else { env_space.clear(); }
+    var node_arg: const u8[:] = "";
+    var from_arg: const u8[:] = "";
+    var to_arg: const u8[:] = "";
+    var edge_arg: const u8[:] = "";
+    var type_filter: const u8[:] = "";
+    var rel_filter: const u8[:] = "";
+    var fmt_arg: const u8[:] = "json";
+    var cache_arg: const u8[:] = "";
+    var cache_dir_arg: const u8[:] = "";
+    var root_arg: const u8[:] = "";
+    var binary_arg: const u8[:] = "";
+    var old_binary_arg: const u8[:] = "";
+    var new_binary_arg: const u8[:] = "";
+    var query_arg: const u8[:] = "";
+    var bounded_engine = false;
+    var max_functions: i64 = ZWORD_DEFAULT_MAX_FUNCTIONS;
+    var offset: i64 = 0;
+    var depth: i64 = 1;
+    var max_hops: i64 = 3;
+    var limit: i64 = 100;
+    var since: i64 = 0;
+    var use_since = false;
+    var ttl: i64 = GRAPH_DEFAULT_NEG_TTL;
+    var record_negative = false;
+    var analysis_complete = false;
+    var pos1: const u8[:] = "";
+    var pos2: const u8[:] = "";
+    var posn: i64 = 0;
+    var i: i64 = 3;
+    while i < a.len {
+        let arg = a[i];
+        if (arg == "--space" || arg == "--graph-space") && i + 1 < a.len {
+            space_arg = a[i + 1]; i += 2;
+        } else if arg == "--cache" && i + 1 < a.len {
+            cache_arg = a[i + 1]; i += 2;
+        } else if arg == "--cache-dir" && i + 1 < a.len {
+            cache_dir_arg = a[i + 1]; i += 2;
+        } else if arg == "--root" && i + 1 < a.len {
+            root_arg = a[i + 1]; i += 2;
+        } else if arg == "--binary" && i + 1 < a.len {
+            binary_arg = a[i + 1]; i += 2;
+        } else if arg == "--binary-old" && i + 1 < a.len {
+            old_binary_arg = a[i + 1]; i += 2;
+        } else if arg == "--binary-new" && i + 1 < a.len {
+            new_binary_arg = a[i + 1]; i += 2;
+        } else if arg == "--query" && i + 1 < a.len {
+            query_arg = a[i + 1]; i += 2;
+        } else if arg == "--max-functions" && i + 1 < a.len {
+            let n, ok = parse_int(a[i + 1]);
+            if !ok || n < 1 || n > ZWORD_MAX_FUNCTIONS { graph_error("usage", "--max-functions expects 1..256"); }
+            max_functions = n; bounded_engine = true; i += 2;
+        } else if arg == "--offset" && i + 1 < a.len {
+            let n, ok = parse_int(a[i + 1]);
+            if !ok || n < 0 { graph_error("usage", "--offset expects a non-negative integer"); }
+            offset = n; i += 2;
+        } else if arg == "--bounded-engine" {
+            bounded_engine = true; i++;
+        } else if arg == "--node" && i + 1 < a.len {
+            node_arg = a[i + 1]; i += 2;
+        } else if arg == "--from" && i + 1 < a.len {
+            from_arg = a[i + 1]; i += 2;
+        } else if arg == "--to" && i + 1 < a.len {
+            to_arg = a[i + 1]; i += 2;
+        } else if arg == "--edge" && i + 1 < a.len {
+            edge_arg = a[i + 1]; i += 2;
+        } else if arg == "--type" && i + 1 < a.len {
+            type_filter = a[i + 1]; i += 2;
+        } else if arg == "--relations" && i + 1 < a.len {
+            rel_filter = a[i + 1]; i += 2;
+        } else if arg == "--format" && i + 1 < a.len {
+            fmt_arg = a[i + 1]; i += 2;
+        } else if arg == "--depth" && i + 1 < a.len {
+            let n, ok = parse_int(a[i + 1]);
+            if !ok || n < 0 || n > 5 { graph_error("usage", "--depth expects 0..5"); }
+            depth = n; i += 2;
+        } else if arg == "--max-hops" && i + 1 < a.len {
+            let n, ok = parse_int(a[i + 1]);
+            if !ok || n < 1 || n > 8 { graph_error("usage", "--max-hops expects 1..8"); }
+            max_hops = n; i += 2;
+        } else if arg == "--limit" && i + 1 < a.len {
+            let n, ok = parse_int(a[i + 1]);
+            if !ok || n < 1 || n > 1000 { graph_error("usage", "--limit expects 1..1000"); }
+            limit = n; i += 2;
+        } else if arg == "--since" && i + 1 < a.len {
+            let n, ok = parse_int(a[i + 1]);
+            if !ok || n < 0 { graph_error("usage", "--since expects a non-negative timestamp"); }
+            since = n; use_since = true; i += 2;
+        } else if arg == "--ttl" && i + 1 < a.len {
+            let n, ok = parse_int(a[i + 1]);
+            if !ok || n < 1 || n > 2592000 { graph_error("usage", "--ttl expects 1..2592000 seconds"); }
+            ttl = n; i += 2;
+        } else if arg == "--record-negative" {
+            record_negative = true; i++;
+        } else if arg == "--complete" {
+            analysis_complete = true; i++;
+        } else if arg == "--space" || arg == "--graph-space" || arg == "--cache" ||
+                  arg == "--cache-dir" ||
+                  arg == "--root" || arg == "--binary" || arg == "--binary-old" ||
+                  arg == "--binary-new" || arg == "--query" ||
+                  arg == "--max-functions" || arg == "--offset" ||
+                  arg == "--node" || arg == "--from" || arg == "--to" ||
+                  arg == "--edge" || arg == "--type" || arg == "--relations" ||
+                  arg == "--format" || arg == "--depth" || arg == "--max-hops" ||
+                  arg == "--limit" || arg == "--since" || arg == "--ttl" {
+            graph_error("usage", "option requires a value");
+        } else if arg.len > 0 && arg[0] == '-' {
+            graph_error("usage", "unknown option");
+        } else {
+            if posn == 0 { pos1 = arg; } else if posn == 1 { pos2 = arg; }
+            else { graph_error("usage", "too many positional arguments"); }
+            posn++; i++;
+        }
+    }
+    if cache_dir_arg.len > 0 {
+        if gs_env_set("GPROBE_CACHE_DIR", cache_dir_arg) == 0 {
+            graph_error("usage", "--cache-dir path is too long");
+        }
+    }
+    var space_buf: u8[>..] = [];
+    if space_arg.len > 0 {
+        for b in space_arg { space_buf.push(b); }
+    } else if env_space.len > 0 {
+        for b in env_space { space_buf.push(b); }
+    } else {
+        space_buf.append("default");
+    }
+    let space: const u8[:] = space_buf[0..space_buf.len];
+    if !graph_space_valid(space) {
+        graph_error("invalid_space", "graph space must be 1..32 chars from letters, digits, dot, underscore or hyphen");
+    }
+    if pos1.len > 0 && node_arg.len == 0 { node_arg = pos1; }
+    if pos1.len > 0 && from_arg.len == 0 { from_arg = pos1; }
+    if pos2.len > 0 && to_arg.len == 0 { to_arg = pos2; }
+    if pos1.len > 0 && edge_arg.len == 0 { edge_arg = pos1; }
+
+    if graph_slice_eq(action, "forget") {
+        let p = graph_file_path(space);
+        var existed = file_exists(p);
+        var n: i64 = 0;
+        if existed {
+            var g = Graph { .. };
+            graph_load(g, space);
+            n = g.events.len;
+            let ok = delete_file(p);
+            if !ok { graph_error("forget_failed", "could not delete graph log"); }
+        }
+        graph_emit_action(action, space) { w =>
+            w.write_key("path"); w.write_string(p);
+            w.write_key("existed"); w.write_bool(existed);
+            w.write_key("removed"); w.write_bool(existed);
+            w.write_key("events_forgotten"); w.write_int(n);
+        };
+        return;
+    }
+
+    var g = Graph { .. };
+    graph_load(g, space);
+    let now = time() as i64;
+
+    if graph_slice_eq(action, "stats") {
+        var nodes = GNodeList { .. };
+        graph_collect_nodes(g, now, "", "", false, 0, nodes);
+        var edges_n: i64 = 0;
+        var neg_active: i64 = 0;
+        var neg_expired: i64 = 0;
+        var stale_n: i64 = 0;
+        var latest: i64 = 0;
+        for i in 0..g.events.len {
+            let ev = g.events[i];
+            if ev.observed_at > latest { latest = ev.observed_at; }
+            if ev.kind == 1 {
+                if graph_event_live(ev, now) { neg_active++; } else { neg_expired++; }
+            } else {
+                edges_n++;
+                if graph_event_stale(g, ev) { stale_n++; }
+            }
+        }
+        let bytes = graph_path_bytes(g.path);
+        graph_emit_action(action, space) { w =>
+            w.write_key("path"); w.write_string(g.path[0..g.path.len]);
+            w.write_key("file_bytes"); w.write_int(bytes);
+            w.write_key("events"); w.write_int(g.events.len);
+            w.write_key("edges"); w.write_int(edges_n);
+            w.write_key("nodes"); w.write_int(nodes.nodes.len);
+            w.write_key("no_evidence_active"); w.write_int(neg_active);
+            w.write_key("no_evidence_expired"); w.write_int(neg_expired);
+            w.write_key("stale_edges"); w.write_int(stale_n);
+            w.write_key("corrupt_lines"); w.write_int(g.corrupt);
+            w.write_key("latest_at"); w.write_int(latest);
+            w.write_key("max_events"); w.write_int(GRAPH_MAX_EVENTS);
+            w.write_key("max_bytes"); w.write_int(GRAPH_MAX_BYTES);
+            w.write_key("by_relation"); w.write_object() {
+                let rels = ["matches", "clone_of", "corresponds_to", "called_by",
+                            "calls", "references_string", "contained_in",
+                            "changed_in", "same_as", "supports", "contradicts",
+                            "stale"];
+                for r in rels {
+                    w.write_key(r); w.write_int(graph_count_relation(g, r, now));
+                }
+            };
+        };
+        return;
+    }
+
+    if graph_slice_eq(action, "entities") || graph_slice_eq(action, "nodes") {
+        var nodes = GNodeList { .. };
+        graph_collect_nodes(g, now, rel_filter, type_filter, use_since, since, nodes);
+        sort(nodes.nodes) { a, b =>
+            let da = a.indeg + a.outdeg;
+            let db = b.indeg + b.outdeg;
+            if da != db { da > db }
+            else { graph_slice_less(gnode_key(nodes, a), gnode_key(nodes, b)) }
+        };
+        let total = nodes.nodes.len;
+        let lim = min(limit, total);
+        graph_emit_action(action, space) { w =>
+            w.write_key("nodes"); w.write_array() {
+                for i in 0..lim {
+                    graph_write_node(w, nodes, nodes.nodes[i], false, 0);
+                }
+            };
+            w.write_key("total"); w.write_int(total);
+            w.write_key("returned"); w.write_int(lim);
+            w.write_key("truncated"); w.write_bool(total > lim);
+        };
+        return;
+    }
+
+    if graph_slice_eq(action, "explain") {
+        if edge_arg.len == 0 { graph_error("usage", "explain requires --edge <id>"); }
+        var found = false;
+        for i in 0..g.events.len {
+            let ev = g.events[i];
+            if graph_blobs_eq(g, gblob_get(g, ev.id_o, ev.id_l), edge_arg) {
+                found = true;
+                let stale = ev.kind == 0 && graph_event_stale(g, ev);
+                graph_emit_action(action, space) { w =>
+                    w.write_key("edge");
+                    graph_write_event(w, g, ev, stale);
+                };
+                return;
+            }
+        }
+        if !found { graph_error("edge_not_found", "no graph edge has that id"); }
+        return;
+    }
+
+    if graph_slice_eq(action, "expand") {
+        if node_arg.len == 0 { graph_error("usage", "expand requires --node <key-or-label>"); }
+        var nodes = GNodeList { .. };
+        graph_collect_nodes(g, now, "", "", false, 0, nodes);
+        let start = graph_node_find(nodes, node_arg);
+        if start < 0 { graph_error("node_not_found", "no graph node matches that key or label"); }
+        var visited = dictionary<i64, bool> {};
+        var selected = dictionary<i64, bool> {};
+        var frontier: i64[>..] = [];
+        visited.insert(start, true);
+        frontier.push(start);
+        var layer: i64 = 0;
+        while frontier.len > 0 && layer <= depth {
+            if layer == depth {
+                break;
+            }
+            var next: i64[>..] = [];
+            for ei in 0..g.events.len {
+                let ev = g.events[ei];
+                if ev.kind != 0 || !graph_event_live(ev, now) { continue; }
+                if !graph_csv_match(rel_filter, gblob_get(g, ev.rel_o, ev.rel_l)) { continue; }
+                let si = graph_nodes_find_key(nodes, gblob_get(g, ev.skey_o, ev.skey_l));
+                let oi = graph_nodes_find_key(nodes, gblob_get(g, ev.okey_o, ev.okey_l));
+                if si < 0 || oi < 0 { continue; }
+                var touch = false;
+                for fi in 0..frontier.len {
+                    if frontier[fi] == si || frontier[fi] == oi { touch = true; }
+                }
+                if !touch { continue; }
+                selected.insert(ei, true);
+                if !visited.contains(si) {
+                    visited.insert(si, true);
+                    next.push(si);
+                }
+                if !visited.contains(oi) {
+                    visited.insert(oi, true);
+                    next.push(oi);
+                }
+            }
+            frontier.clear(); for x in next { frontier.push(x); }
+            layer++;
+        }
+        var out_nodes: i64[>..] = [];
+        for ni in 0..nodes.nodes.len {
+            if visited.contains(ni) { out_nodes.push(ni); }
+        }
+        var out_edges: i64[>..] = [];
+        for ei in 0..g.events.len {
+            if selected.contains(ei) { out_edges.push(ei); }
+        }
+        let total_n = out_nodes.len;
+        let total_e = out_edges.len;
+        let lim_n = min(limit, total_n);
+        let lim_e = min(limit, total_e);
+        graph_emit_action(action, space) { w =>
+            w.write_key("start"); w.write_string(gnode_key(nodes, nodes.nodes[start]));
+            w.write_key("depth"); w.write_int(depth);
+            w.write_key("nodes"); w.write_array() {
+                for i in 0..lim_n { graph_write_node(w, nodes, nodes.nodes[out_nodes[i]], false, 0); }
+            };
+            w.write_key("edges"); w.write_array() {
+                for i in 0..lim_e {
+                    let ev = g.events[out_edges[i]];
+                    graph_write_event(w, g, ev, graph_event_stale(g, ev));
+                }
+            };
+            w.write_key("node_total"); w.write_int(total_n);
+            w.write_key("edge_total"); w.write_int(total_e);
+            w.write_key("truncated"); w.write_bool(total_n > lim_n || total_e > lim_e);
+        };
+        return;
+    }
+
+    if graph_slice_eq(action, "path") {
+        if from_arg.len == 0 || to_arg.len == 0 {
+            graph_error("usage", "path requires --from <key-or-label> --to <key-or-label>");
+        }
+        var nodes = GNodeList { .. };
+        graph_collect_nodes(g, now, "", "", false, 0, nodes);
+        let start = graph_node_find(nodes, from_arg);
+        if start < 0 { graph_error("node_not_found", "no graph node matches --from"); }
+        let target = graph_node_find(nodes, to_arg);
+        if target < 0 { graph_error("node_not_found", "no graph node matches --to"); }
+        var visited = dictionary<i64, bool> {};
+        var parent = dictionary<i64, i64> {};
+        var pedge = dictionary<i64, i64> {};
+        var frontier: i64[>..] = [];
+        visited.insert(start, true);
+        frontier.push(start);
+        var hops: i64 = 0;
+        var found = start == target;
+        while frontier.len > 0 && !found && hops < max_hops {
+            var next: i64[>..] = [];
+            for ei in 0..g.events.len {
+                let ev = g.events[ei];
+                if ev.kind != 0 || !graph_event_live(ev, now) { continue; }
+                if !graph_csv_match(rel_filter, gblob_get(g, ev.rel_o, ev.rel_l)) { continue; }
+                let si = graph_nodes_find_key(nodes, gblob_get(g, ev.skey_o, ev.skey_l));
+                let oi = graph_nodes_find_key(nodes, gblob_get(g, ev.okey_o, ev.okey_l));
+                if si < 0 || oi < 0 { continue; }
+                var touch = -1;
+                var other = -1;
+                for fi in 0..frontier.len {
+                    if frontier[fi] == si { touch = si; other = oi; }
+                    else if frontier[fi] == oi { touch = oi; other = si; }
+                }
+                if touch < 0 || visited.contains(other) { continue; }
+                visited.insert(other, true);
+                parent.insert(other, touch);
+                pedge.insert(other, ei);
+                next.push(other);
+                if other == target { found = true; }
+            }
+            frontier.clear(); for x in next { frontier.push(x); }
+            hops++;
+        }
+        if !found {
+            graph_emit_action(action, space) { w =>
+                w.write_key("from"); w.write_string(gnode_key(nodes, nodes.nodes[start]));
+                w.write_key("to"); w.write_string(gnode_key(nodes, nodes.nodes[target]));
+                w.write_key("found"); w.write_bool(false);
+                w.write_key("status"); w.write_string("no_evidence");
+                w.write_key("hops"); w.write_int(0);
+                w.write_key("nodes"); w.write_array() {};
+                w.write_key("edges"); w.write_array() {};
+                w.write_key("max_hops"); w.write_int(max_hops);
+            };
+            return;
+        }
+        var rnodes: i64[>..] = [];
+        var redges: i64[>..] = [];
+        var cur = target;
+        while true {
+            rnodes.push(cur);
+            if cur == start { break; }
+            let p = parent.get(cur);
+            let pe = pedge.get(cur);
+            if !p || !pe { break; }
+            redges.push(pe);
+            cur = p;
+        }
+        // reverse both
+        var rev_nodes: i64[>..] = [];
+        var k = rnodes.len - 1;
+        while k >= 0 { rev_nodes.push(rnodes[k]); k--; }
+        var rev_edges: i64[>..] = [];
+        k = redges.len - 1;
+        while k >= 0 { rev_edges.push(redges[k]); k--; }
+        graph_emit_action(action, space) { w =>
+            w.write_key("from"); w.write_string(gnode_key(nodes, nodes.nodes[start]));
+            w.write_key("to"); w.write_string(gnode_key(nodes, nodes.nodes[target]));
+            w.write_key("found"); w.write_bool(true);
+            w.write_key("status"); w.write_string("evidence_found");
+            w.write_key("hops"); w.write_int(rev_edges.len);
+            w.write_key("nodes"); w.write_array() {
+                for i in 0..rev_nodes.len {
+                    graph_write_node(w, nodes, nodes.nodes[rev_nodes[i]], false, 0);
+                }
+            };
+            w.write_key("edges"); w.write_array() {
+                for i in 0..rev_edges.len {
+                    let ev = g.events[rev_edges[i]];
+                    graph_write_event(w, g, ev, graph_event_stale(g, ev));
+                }
+            };
+            w.write_key("max_hops"); w.write_int(max_hops);
+        };
+        return;
+    }
+
+    if graph_slice_eq(action, "connect") {
+        if from_arg.len == 0 { from_arg = node_arg; }
+        if from_arg.len == 0 && binary_arg.len == 0 {
+            graph_error("usage", "connect requires --from <key-or-label> [--to <key-or-label>]");
+        }
+        var nodes = GNodeList { .. };
+        graph_collect_nodes(g, now, "", "", false, 0, nodes);
+        let start = graph_node_find(nodes, from_arg);
+        var target: i64 = -1;
+        if to_arg.len > 0 { target = graph_node_find(nodes, to_arg); }
+        var found = false;
+        var selected_nodes: i64[>..] = [];
+        var selected_edges: i64[>..] = [];
+        if start >= 0 {
+            if to_arg.len == 0 {
+                // local neighborhood up to max_hops
+                var visited = dictionary<i64, bool> {};
+                visited.insert(start, true);
+                var frontier: i64[>..] = [];
+                frontier.push(start);
+                var layer: i64 = 0;
+                let mdepth = min(max_hops, depth);
+                while frontier.len > 0 && layer < mdepth {
+                    var next: i64[>..] = [];
+                    for ei in 0..g.events.len {
+                        let ev = g.events[ei];
+                        if ev.kind != 0 || !graph_event_live(ev, now) { continue; }
+                        if !graph_csv_match(rel_filter, gblob_get(g, ev.rel_o, ev.rel_l)) { continue; }
+                        let si = graph_nodes_find_key(nodes, gblob_get(g, ev.skey_o, ev.skey_l));
+                        let oi = graph_nodes_find_key(nodes, gblob_get(g, ev.okey_o, ev.okey_l));
+                        if si < 0 || oi < 0 { continue; }
+                        var touch = false;
+                        for fi in 0..frontier.len {
+                            if frontier[fi] == si || frontier[fi] == oi { touch = true; }
+                        }
+                        if !touch { continue; }
+                        selected_edges.push(ei);
+                        if !visited.contains(si) { visited.insert(si, true); next.push(si); }
+                        if !visited.contains(oi) { visited.insert(oi, true); next.push(oi); }
+                    }
+                    frontier.clear(); for x in next { frontier.push(x); }
+                    layer++;
+                }
+                if selected_edges.len > 0 {
+                    found = true;
+                    for ni in 0..nodes.nodes.len {
+                        if visited.contains(ni) { selected_nodes.push(ni); }
+                    }
+                }
+            } else if target >= 0 {
+                var visited = dictionary<i64, bool> {};
+                var parent = dictionary<i64, i64> {};
+                var pedge = dictionary<i64, i64> {};
+                var frontier: i64[>..] = [];
+                visited.insert(start, true);
+                frontier.push(start);
+                var hops: i64 = 0;
+                found = start == target;
+                while frontier.len > 0 && !found && hops < max_hops {
+                    var next: i64[>..] = [];
+                    for ei in 0..g.events.len {
+                        let ev = g.events[ei];
+                        if ev.kind != 0 || !graph_event_live(ev, now) { continue; }
+                        if !graph_csv_match(rel_filter, gblob_get(g, ev.rel_o, ev.rel_l)) { continue; }
+                        let si = graph_nodes_find_key(nodes, gblob_get(g, ev.skey_o, ev.skey_l));
+                        let oi = graph_nodes_find_key(nodes, gblob_get(g, ev.okey_o, ev.okey_l));
+                        if si < 0 || oi < 0 { continue; }
+                        var touch = -1;
+                        var other = -1;
+                        for fi in 0..frontier.len {
+                            if frontier[fi] == si { touch = si; other = oi; }
+                            else if frontier[fi] == oi { touch = oi; other = si; }
+                        }
+                        if touch < 0 || visited.contains(other) { continue; }
+                        visited.insert(other, true);
+                        parent.insert(other, touch);
+                        pedge.insert(other, ei);
+                        next.push(other);
+                        if other == target { found = true; }
+                    }
+                    frontier.clear(); for x in next { frontier.push(x); }
+                    hops++;
+                }
+                if found {
+                    var cur = target;
+                    while true {
+                        selected_nodes.push(cur);
+                        if cur == start { break; }
+                        let p = parent.get(cur);
+                        let pe = pedge.get(cur);
+                        if !p || !pe { break; }
+                        selected_edges.push(pe);
+                        cur = p;
+                    }
+                    var rn: i64[>..] = [];
+                    var k = selected_nodes.len - 1;
+                    while k >= 0 { rn.push(selected_nodes[k]); k--; }
+                    selected_nodes.clear(); for x in rn { selected_nodes.push(x); }
+                    var re: i64[>..] = [];
+                    k = selected_edges.len - 1;
+                    while k >= 0 { re.push(selected_edges[k]); k--; }
+                    selected_edges.clear(); for x in re { selected_edges.push(x); }
+                }
+            }
+        }
+        if found {
+            graph_emit_action(action, space) { w =>
+                w.write_key("status"); w.write_string("evidence_found");
+                w.write_key("connected"); w.write_bool(true);
+                w.write_key("local_first"); w.write_bool(true);
+                w.write_key("engine_calls"); w.write_int(0);
+                w.write_key("from"); w.write_string(if start >= 0 { gnode_key(nodes, nodes.nodes[start]) } else { from_arg });
+                if to_arg.len > 0 { w.write_key("to"); w.write_string(to_arg); }
+                w.write_key("nodes"); w.write_array() {
+                    for i in 0..selected_nodes.len {
+                        graph_write_node(w, nodes, nodes.nodes[selected_nodes[i]], false, 0);
+                    }
+                };
+                w.write_key("edges"); w.write_array() {
+                    for i in 0..selected_edges.len {
+                        let ev = g.events[selected_edges[i]];
+                        graph_write_event(w, g, ev, graph_event_stale(g, ev));
+                    }
+                };
+            };
+            return;
+        }
+        // Cache miss: retrieve with the optional real zword lens when a binary
+        // was supplied.  Local-first behavior above stays zero-engine-call.
+        if binary_arg.len > 0 {
+            var cache_path: u8[>..] = [];
+            if cache_arg.len > 0 {
+                cache_path.append(cache_arg);
+            } else if root_arg.len > 0 {
+                cache_path = default_cache_path(root_arg);
+            }
+            zg_graph_connect_retrieve(g, space, root_arg, cache_path,
+                                      binary_arg, query_arg, from_arg,
+                                      to_arg, to_arg, max_functions, offset,
+                                      bounded_engine, limit, ttl,
+                                      record_negative, analysis_complete, now);
+            return;
+        }
+        // no local evidence: never infer a negative unless explicitly complete.
+        if record_negative {
+            if !analysis_complete {
+                graph_error("analysis_incomplete", "no_evidence is only recorded after complete analysis; pass --complete");
+            }
+            if start < 0 || target < 0 || to_arg.len == 0 {
+                graph_error("node_not_found", "recording no_evidence requires existing --from and --to nodes");
+            }
+            var inp = GInput { .. };
+            inp.kind = 1;
+            inp.rel.append("no_evidence");
+            gs_set_str(inp.subj, gnode_label(nodes, nodes.nodes[start]));
+            gs_set_str(inp.skey, gnode_key(nodes, nodes.nodes[start]));
+            gs_set_str(inp.stype, gnode_type(nodes, nodes.nodes[start]));
+            gs_set_str(inp.obj, gnode_label(nodes, nodes.nodes[target]));
+            gs_set_str(inp.okey, gnode_key(nodes, nodes.nodes[target]));
+            gs_set_str(inp.otype, gnode_type(nodes, nodes.nodes[target]));
+            gs_set_str(inp.source_root, "");
+            gs_set_str(inp.source_path, "");
+            inp.expires_at = now + ttl;
+            let before = g.events.len;
+            let ok = graph_add_event(g, inp);
+            var neg_id = "";
+            var neg_idx: i64 = -1;
+            if ok && g.events.len > before {
+                neg_idx = g.events.len - 1;
+                neg_id = "recorded";
+            }
+            graph_emit_action(action, space) { w =>
+                w.write_key("status"); w.write_string(if ok { "no_evidence_recorded" } else { "no_evidence" });
+                w.write_key("connected"); w.write_bool(false);
+                w.write_key("local_first"); w.write_bool(true);
+                w.write_key("engine_calls"); w.write_int(0);
+                w.write_key("from"); w.write_string(gnode_key(nodes, nodes.nodes[start]));
+                w.write_key("to"); w.write_string(gnode_key(nodes, nodes.nodes[target]));
+                w.write_key("recorded"); w.write_bool(ok);
+                w.write_key("negative_evidence_recorded"); w.write_bool(ok);
+                w.write_key("negative_ttl"); w.write_int(ttl);
+                w.write_key("expires_at"); w.write_int(now + ttl);
+                if neg_idx >= 0 {
+                    w.write_key("negative_evidence");
+                    graph_write_event(w, g, g.events[neg_idx], false);
+                }
+                w.write_key("nodes"); w.write_array() {};
+                w.write_key("edges"); w.write_array() {};
+            };
+            return;
+        }
+        graph_emit_action(action, space) { w =>
+            w.write_key("status"); w.write_string("no_evidence");
+            w.write_key("connected"); w.write_bool(false);
+            w.write_key("local_first"); w.write_bool(true);
+            w.write_key("engine_calls"); w.write_int(0);
+            w.write_key("from"); w.write_string(if start >= 0 { gnode_key(nodes, nodes.nodes[start]) } else { from_arg });
+            if to_arg.len > 0 { w.write_key("to"); w.write_string(to_arg); }
+            w.write_key("retrieval"); w.write_object() {
+                w.write_key("engine"); w.write_string("zword");
+                w.write_key("status"); w.write_string("zword_unavailable");
+                w.write_key("available"); w.write_bool(false);
+                w.write_key("skipped"); w.write_bool(true);
+                w.write_key("reason"); w.write_string("binary lens not configured; no negative evidence recorded");
+            };
+            w.write_key("negative_evidence_recorded"); w.write_bool(false);
+            w.write_key("nodes"); w.write_array() {};
+            w.write_key("edges"); w.write_array() {};
+        };
+        return;
+    }
+
+    if graph_slice_eq(action, "contradictions") {
+        var count: i64 = 0;
+        var truncated = false;
+        // We need to stream items; build JSON string? Easier precompute pairs.
+        // Use arrays of (kind, ev1, ev2).
+        var c_rule: i32[>..] = [];
+        var c_a: i64[>..] = [];
+        var c_b: i64[>..] = [];
+        for i in 0..g.events.len {
+            let ev = g.events[i];
+            if ev.kind != 0 || !graph_event_live(ev, now) { continue; }
+            if graph_slice_eq(gblob_get(g, ev.rel_o, ev.rel_l), "contradicts") {
+                if c_rule.len < limit {
+                    c_rule.push(0); c_a.push(i); c_b.push(-1);
+                } else { truncated = true; }
+            }
+        }
+        // live no_evidence vs positive relation sharing endpoints (either order)
+        for i in 0..g.events.len {
+            let nev = g.events[i];
+            if nev.kind != 1 || !graph_event_live(nev, now) { continue; }
+            for j in 0..g.events.len {
+                let pev = g.events[j];
+                if pev.kind != 0 || !graph_event_live(pev, now) { continue; }
+                let pr = gblob_get(g, pev.rel_o, pev.rel_l);
+                if !graph_positive_relation(pr) { continue; }
+                let same = (graph_key_eq_ev(g, nev.skey_o, nev.skey_l, pev.skey_o, pev.skey_l) &&
+                            graph_key_eq_ev(g, nev.okey_o, nev.okey_l, pev.okey_o, pev.okey_l)) ||
+                           (graph_key_eq_ev(g, nev.skey_o, nev.skey_l, pev.okey_o, pev.okey_l) &&
+                            graph_key_eq_ev(g, nev.okey_o, nev.okey_l, pev.skey_o, pev.skey_l));
+                if !same { continue; }
+                if c_rule.len < limit {
+                    c_rule.push(1); c_a.push(i); c_b.push(j);
+                } else { truncated = true; }
+            }
+        }
+        // functional same_as conflicting claims
+        for i in 0..g.events.len {
+            let aev = g.events[i];
+            if aev.kind != 0 || !graph_event_live(aev, now) { continue; }
+            if !graph_slice_eq(gblob_get(g, aev.rel_o, aev.rel_l), "same_as") { continue; }
+            for j in i + 1..g.events.len {
+                let bev = g.events[j];
+                if bev.kind != 0 || !graph_event_live(bev, now) { continue; }
+                if !graph_slice_eq(gblob_get(g, bev.rel_o, bev.rel_l), "same_as") { continue; }
+                if !graph_key_eq_ev(g, aev.skey_o, aev.skey_l, bev.skey_o, bev.skey_l) { continue; }
+                if graph_key_eq_ev(g, aev.okey_o, aev.okey_l, bev.okey_o, bev.okey_l) { continue; }
+                if c_rule.len < limit {
+                    c_rule.push(2); c_a.push(i); c_b.push(j);
+                } else { truncated = true; }
+            }
+        }
+        count = c_rule.len;
+        graph_emit_action(action, space) { w =>
+            w.write_key("count"); w.write_int(count);
+            w.write_key("truncated"); w.write_bool(truncated);
+            w.write_key("contradictions"); w.write_array() {
+                for k in 0..count {
+                    w.write_object() {
+                        w.write_key("rule");
+                        if c_rule[k] == 0 { w.write_string("explicit_contradicts"); }
+                        else if c_rule[k] == 1 { w.write_string("no_evidence_conflict"); }
+                        else { w.write_string("functional_same_as_conflict"); }
+                        w.write_key("evidence"); w.write_array() {
+                            let ea = g.events[c_a[k]];
+                            graph_write_event(w, g, ea, ea.kind == 0 && graph_event_stale(g, ea));
+                            if c_b[k] >= 0 {
+                                let eb = g.events[c_b[k]];
+                                graph_write_event(w, g, eb, eb.kind == 0 && graph_event_stale(g, eb));
+                            }
+                        };
+                    };
+                }
+            };
+        };
+        return;
+    }
+
+    if graph_slice_eq(action, "diff") {
+        if old_binary_arg.len > 0 || new_binary_arg.len > 0 {
+            if old_binary_arg.len == 0 || new_binary_arg.len == 0 {
+                graph_error("usage", "diff --binary-old and --binary-new must be used together");
+            }
+            if root_arg.len == 0 {
+                graph_error("usage", "diff --binary-old/--binary-new requires --root <dir>");
+            }
+            var droot: const u8[:] = root_arg;
+            while droot.len > 1 && droot[droot.len - 1] == '/' { droot = droot[..droot.len - 1]; }
+            if !is_dir(droot) { graph_error("root_missing", "root is not a directory"); }
+            var dcache: u8[>..] = [];
+            if cache_arg.len > 0 {
+                for b in cache_arg { dcache.push(b); }
+            } else {
+                dcache = default_cache_path(droot);
+            }
+            zg_graph_diff_impact(space, droot, dcache[0..dcache.len],
+                                 old_binary_arg, new_binary_arg, offset,
+                                 limit, max_functions, bounded_engine, g);
+            return;
+        }
+        var new_edges: i64[>..] = [];
+        var stale_edges: i64[>..] = [];
+        for i in 0..g.events.len {
+            let ev = g.events[i];
+            if ev.kind != 0 || !graph_event_live(ev, now) { continue; }
+            if use_since && ev.observed_at < since { continue; }
+            let rel = gblob_get(g, ev.rel_o, ev.rel_l);
+            if graph_event_stale(g, ev) || graph_slice_eq(rel, "stale") {
+                stale_edges.push(i);
+            } else if !use_since || ev.observed_at >= since {
+                new_edges.push(i);
+            }
+        }
+        let total_n = new_edges.len;
+        let total_s = stale_edges.len;
+        let lim_n = min(limit, total_n);
+        let lim_s = min(limit, total_s);
+        graph_emit_action(action, space) { w =>
+            w.write_key("since"); w.write_int(since);
+            w.write_key("new_count"); w.write_int(total_n);
+            w.write_key("stale_count"); w.write_int(total_s);
+            w.write_key("new_edges"); w.write_array() {
+                for i in 0..lim_n {
+                    let ev = g.events[new_edges[i]];
+                    graph_write_event(w, g, ev, false);
+                }
+            };
+            w.write_key("stale_edges"); w.write_array() {
+                for i in 0..lim_s {
+                    let ev = g.events[stale_edges[i]];
+                    graph_write_event(w, g, ev, true);
+                }
+            };
+            w.write_key("truncated"); w.write_bool(total_n > lim_n || total_s > lim_s);
+        };
+        return;
+    }
+
+    if graph_slice_eq(action, "export") {
+        if !graph_slice_eq(fmt_arg, "json") && !graph_slice_eq(fmt_arg, "jsonl") &&
+           !graph_slice_eq(fmt_arg, "mermaid") {
+            graph_error("usage", "--format expects json, jsonl, or mermaid");
+        }
+        if graph_slice_eq(fmt_arg, "jsonl") {
+            var out: u8[>..] = [];
+            for i in 0..g.events.len {
+                graph_ev_json(g, g.events[i], out);
+                out.push('\n');
+            }
+            write_stdout(out);
+            return;
+        }
+        var nodes = GNodeList { .. };
+        graph_collect_nodes(g, now, "", "", false, 0, nodes);
+        var edges: i64[>..] = [];
+        for i in 0..g.events.len {
+            let ev = g.events[i];
+            if ev.kind != 0 || !graph_event_live(ev, now) { continue; }
+            edges.push(i);
+        }
+        if graph_slice_eq(fmt_arg, "mermaid") {
+            var idx = dictionary<const u8[:], i64> {};
+            for ni in 0..nodes.nodes.len {
+                idx.insert(gnode_key(nodes, nodes.nodes[ni]), ni);
+            }
+            let ln = min(limit, nodes.nodes.len);
+            let le = min(limit, edges.len);
+            var out: u8[>..] = [];
+            out.append("graph LR\n");
+            for ni in 0..ln {
+                out.append("  n"); append_dec(out, ni);
+                out.append("[\"");
+                for b in gnode_label(nodes, nodes.nodes[ni]) {
+                    if b == '"' { out.push('\''); } else { out.push(b); }
+                }
+                out.append("\"]\n");
+            }
+            for k in 0..le {
+                let ev = g.events[edges[k]];
+                let si = idx.get(gblob_get(g, ev.skey_o, ev.skey_l));
+                let oi = idx.get(gblob_get(g, ev.okey_o, ev.okey_l));
+                if !si || !oi { continue; }
+                out.append("  n"); append_dec(out, si);
+                out.append(" -->|");
+                out.append(gblob_get(g, ev.rel_o, ev.rel_l));
+                out.append("| n"); append_dec(out, oi);
+                out.push('\n');
+            }
+            write_stdout(out);
+            return;
+        }
+        let total_n = nodes.nodes.len;
+        let total_e = edges.len;
+        let lim_n = min(limit, total_n);
+        let lim_e = min(limit, total_e);
+        graph_emit_action(action, space) { w =>
+            w.write_key("format"); w.write_string("json");
+            w.write_key("nodes"); w.write_array() {
+                for i in 0..lim_n { graph_write_node(w, nodes, nodes.nodes[i], false, 0); }
+            };
+            w.write_key("edges"); w.write_array() {
+                for i in 0..lim_e {
+                    let ev = g.events[edges[i]];
+                    graph_write_event(w, g, ev, graph_event_stale(g, ev));
+                }
+            };
+            w.write_key("node_total"); w.write_int(total_n);
+            w.write_key("edge_total"); w.write_int(total_e);
+            w.write_key("events_total"); w.write_int(g.events.len);
+            w.write_key("truncated"); w.write_bool(total_n > lim_n || total_e > lim_e);
+        };
+        return;
+    }
+}
+
+
 // ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
@@ -8619,6 +11701,66 @@ fn render_structural_ansi(out: u8[>..]&, root: const u8[:],
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Phase 3 query/patch --binary lens preparation
+// ---------------------------------------------------------------------------
+
+fn zg_cli_binary_lens_prepare(root: const u8[:], cache_path: const u8[:],
+                              binary_path: const u8[:],
+                              in_text: const u8[:], in_lang: i32,
+                              stem: const u8[:], top: i64,
+                              max_fns: i64, offset: i64, bounded: bool,
+                              graph_on_flag: bool, g: Graph&,
+                              space: const u8[:],
+                              info: ZWordInfo&, ctx: ZCtx&,
+                              sl: ZSrcList&, ll: ZLinkList&,
+                              rawll: ZLinkList&, link_total: i64&,
+                              added_out: i64&, dstatus_out: u8[>..]&) {
+    added_out = 0;
+    ctx.max_functions = max_fns;
+    ctx.start_offset = offset;
+    ctx.bounded = bounded;
+    zw_import_binary(info, binary_path, ctx);
+    if !ctx.imported { return; }
+    if in_text.len == 0 { ctx.analysis_complete = false; return; }
+    var kw = dictionary<const u8[:], u32> {};
+    gprobe_init_kw(kw);
+    var qnorm: u32[>..] = [];
+    var qroff: i32[>..] = [];
+    var qrlen: i32[>..] = [];
+    let qnt = zg_tokenize_text(in_text, in_lang, kw, qnorm, qroff, qrlen);
+    if qnt <= 0 || qnorm.len == 0 {
+        ctx.analysis_complete = false;
+        return;
+    }
+    var qout = QOut { .. };
+    var verified: i64 = 0;
+    if zg_source_query(root, cache_path, in_text, in_lang, min(top, 12),
+                       0.55, qout, verified) {
+        zsrc_from_qout(sl, root, qout, min(top, qout.matches.len));
+    }
+    var fl = ZFnList { .. };
+    zg_link_scan(info, ctx, max_fns, offset, in_text, qnorm[0..qnorm.len],
+                 qroff[0..qroff.len], qrlen[0..qrlen.len], stem,
+                 sl, fl, rawll);
+    var eligible_ll = ZLinkList { .. };
+    zg_filter_links(rawll, eligible_ll, ZWORD_LENS_MIN_SCORE, rawll.links.len);
+    link_total = eligible_ll.links.len;
+    zg_filter_links(rawll, ll, ZWORD_LENS_MIN_SCORE,
+                    min(top, ZWORD_LINK_LIMIT));
+    if graph_on_flag && ll.links.len > 0 && sl.path_o.len > 0 {
+        var snap: u8[>..] = [];
+        var rhash: u8[>..] = [];
+        zg_snapshot_for_root(root, cache_path, snap, rhash);
+        let g_before = g.events.len;
+        zg_ingest_links(info, g, root, rhash[0..rhash.len],
+                        snap[0..snap.len], ctx, sl, ll,
+                        ll.links.len, false);
+        added_out = g.events.len - g_before;
+    }
+}
+
 fn main() {
     let t0 = clock_ns();
     let a = args();
@@ -8636,8 +11778,12 @@ fn main() {
         zword_main(copy(a));
         return;
     }
+    if cmd == "link" {
+        link_main(copy(a));
+        return;
+    }
     if cmd != "index" && cmd != "query" && cmd != "patch" {
-        emit_error("usage", "unknown command; expected index, query, patch, graph, zword, or version");
+        emit_error("usage", "unknown command; expected index, query, patch, link, graph, zword, or version");
     }
 
     var kw = dictionary<const u8[:], u32> {};
@@ -8698,6 +11844,10 @@ fn main() {
     var graph_on = false;
     var graph_seen = false;
     var graph_space_arg: const u8[:] = "";
+    var binary_arg: const u8[:] = "";
+    var bounded_engine = false;
+    var max_functions: i64 = ZWORD_DEFAULT_MAX_FUNCTIONS;
+    var offset_arg: i64 = 0;
     var i = 2;
     while i < a.len {
         let arg = a[i];
@@ -8741,6 +11891,27 @@ fn main() {
             i += 2;
         } else if arg == "--after" && i + 1 < a.len {
             after_arg = a[i + 1];
+            i += 2;
+        } else if arg == "--binary" && i + 1 < a.len {
+            binary_arg = a[i + 1];
+            i += 2;
+        } else if arg == "--bounded-engine" {
+            bounded_engine = true;
+            i++;
+        } else if arg == "--max-functions" && i + 1 < a.len {
+            let n, ok = parse_int(a[i + 1]);
+            if !ok || n < 1 || n > ZWORD_MAX_FUNCTIONS {
+                emit_error("usage", "--max-functions expects 1..256");
+            }
+            max_functions = n;
+            bounded_engine = true;
+            i += 2;
+        } else if arg == "--offset" && i + 1 < a.len {
+            let n, ok = parse_int(a[i + 1]);
+            if !ok || n < 0 {
+                emit_error("usage", "--offset expects a non-negative integer");
+            }
+            offset_arg = n;
             i += 2;
         } else if arg == "--mode" && i + 1 < a.len {
             if a[i + 1] == "structural" || a[i + 1] == "semantic" ||
@@ -8819,7 +11990,8 @@ fn main() {
                   arg == "--min-shape" || arg == "--min-score" || arg == "--mode" ||
                   arg == "--before" || arg == "--after" ||
                   arg == "--format" || arg == "--per-file" || arg == "--context" ||
-                  arg == "--graph" || arg == "--graph-space" {
+                  arg == "--graph" || arg == "--graph-space" ||
+                  arg == "--binary" || arg == "--max-functions" || arg == "--offset" {
             emit_error("usage", "option requires a value");
         } else if arg.len > 0 && arg[0] == '-' {
             emit_error("usage", "unknown option");
@@ -8831,6 +12003,37 @@ fn main() {
         }
     }
     if root.len == 0 { emit_error("usage", "missing <root>"); }
+    if binary_arg.len > 0 && cmd != "query" && cmd != "patch" {
+        emit_error("usage", "--binary is only valid with query or patch");
+    }
+    if (bounded_engine || offset_arg > 0) && cmd == "index" {
+        emit_error("usage", "--bounded-engine/--max-functions/--offset are only valid with query or patch");
+    }
+    if (bounded_engine || offset_arg > 0) && binary_arg.len == 0 {
+        emit_error("usage", "--bounded-engine/--max-functions/--offset require --binary");
+    }
+    if !graph_seen {
+        var eg: u8[>..] = [];
+        if env("GPROBE_GRAPH", eg) {
+            if graph_slice_eq(eg[0..eg.len], "on") {
+                graph_on = true;
+                graph_seen = true;
+            } else if graph_slice_eq(eg[0..eg.len], "off") {
+                graph_on = false;
+                graph_seen = true;
+            }
+        }
+    }
+    var graph_space_buf: u8[>..] = [];
+    if graph_space_arg.len > 0 {
+        for b in graph_space_arg { graph_space_buf.push(b); }
+    } else if graph_on {
+        var es: u8[>..] = [];
+        if env("GPROBE_GRAPH_SPACE", es) && es.len > 0 {
+            for b in es { graph_space_buf.push(b); }
+        }
+    }
+    let gspace: const u8[:] = graph_space_buf[0..graph_space_buf.len];
     let has_diff = diff_arg.len > 0;
     let has_ba = before_arg.len > 0 || after_arg.len > 0;
     if cmd == "patch" {
@@ -8868,10 +12071,10 @@ fn main() {
         emit_error("usage", "--graph is only valid with query or patch");
     }
     if graph_on {
-        if graph_space_arg.len == 0 {
+        if gspace.len == 0 {
             emit_error("usage", "--graph on requires --graph-space <name>");
         }
-        if !graph_space_valid(graph_space_arg) {
+        if !graph_space_valid(gspace) {
             emit_error("usage", "--graph-space expects 1..32 chars from letters, digits, dot, underscore or hyphen");
         }
         if format_ansi {
@@ -8888,6 +12091,9 @@ fn main() {
     }
     if (context_set || receipt_flag) && format_ansi {
         emit_error("usage", "--context/--receipt require JSON output");
+    }
+    if binary_arg.len > 0 && format_ansi {
+        emit_error("usage", "--binary requires JSON output");
     }
     if diff_flag { explain_flag = true; }
     if incremental && trust { emit_error("usage", "--incremental and --trust conflict"); }
@@ -9184,11 +12390,41 @@ fn main() {
     var graph_ok = false;
     var graph_ingested: i64 = 0;
     if graph_on {
-        graph_ensure_dirs(graph_space_arg);
-        graph_load(g, graph_space_arg);
+        graph_ensure_dirs(gspace);
+        graph_load(g, gspace);
         graph_ok = true;
     }
     let root_hash = graph_root_hash(root, idx_hash);
+
+    var bl_info = ZWordInfo { .. };
+    var bl_ctx = ZCtx { .. };
+    var bl_sl = ZSrcList { .. };
+    var bl_ll = ZLinkList { .. };
+    var bl_raw = ZLinkList { .. };
+    var bl_total: i64 = 0;
+    var bl_added: i64 = 0;
+    var bl_dstatus: u8[>..] = [];
+    if binary_arg.len > 0 {
+        var stem: u8[>..] = [];
+        if cmd == "patch" {
+            zg_stem(if has_diff { diff_arg } else { after_arg }, stem);
+            zg_cli_binary_lens_prepare(root, cache_path[0..cache_path.len],
+                binary_arg, p_after[0..p_after.len], p_lang,
+                stem[0..stem.len], top, max_functions, offset_arg,
+                bounded_engine, graph_on, g, gspace,
+                bl_info, bl_ctx, bl_sl, bl_ll, bl_raw,
+                bl_total, bl_added, bl_dstatus);
+        } else {
+            zg_stem(qpath, stem);
+            zg_cli_binary_lens_prepare(root, cache_path[0..cache_path.len],
+                binary_arg, qtext[0..qtext.len], qlang,
+                stem[0..stem.len], top, max_functions, offset_arg,
+                bounded_engine, graph_on, g, gspace,
+                bl_info, bl_ctx, bl_sl, bl_ll, bl_raw,
+                bl_total, bl_added, bl_dstatus);
+        }
+        if graph_on { graph_ingested += bl_added; }
+    }
 
     var bloom_cache = BloomCache { .. };
     load_bloom_cache(cache_path, root, bloom_cache);
@@ -9309,9 +12545,15 @@ fn main() {
                 w.write_key("returned"); w.write_int(min(top, pout.matches.len));
                 w.write_key("elapsed_ms"); w.write_number(elapsed_ms);
             };
+            if binary_arg.len > 0 {
+                w.write_key("binary_lens");
+                zg_write_binary_lens(w, bl_info, bl_ctx, bl_sl, bl_ll,
+                                     max_functions, offset_arg,
+                                     bounded_engine, top, bl_total);
+            }
             if graph_on {
                 w.write_key("graph");
-                graph_write_summary(w, g, graph_space_arg, graph_ingested, graph_ok);
+                graph_write_summary(w, g, gspace, graph_ingested, graph_ok);
             }
         };
         out.push('\n');
@@ -9439,9 +12681,15 @@ fn main() {
                 w.write_key("returned"); w.write_int(min(top, pat.matches.len));
                 w.write_key("elapsed_ms"); w.write_number(elapsed_ms);
             };
+            if binary_arg.len > 0 {
+                w.write_key("binary_lens");
+                zg_write_binary_lens(w, bl_info, bl_ctx, bl_sl, bl_ll,
+                                     max_functions, offset_arg,
+                                     bounded_engine, top, bl_total);
+            }
             if graph_on {
                 w.write_key("graph");
-                graph_write_summary(w, g, graph_space_arg, graph_ingested, graph_ok);
+                graph_write_summary(w, g, gspace, graph_ingested, graph_ok);
             }
         };
         out.push('\n');
@@ -9564,9 +12812,15 @@ fn main() {
                 w.write_key("returned"); w.write_int(min(top, sem.matches.len));
                 w.write_key("elapsed_ms"); w.write_number(elapsed_ms);
             };
+            if binary_arg.len > 0 {
+                w.write_key("binary_lens");
+                zg_write_binary_lens(w, bl_info, bl_ctx, bl_sl, bl_ll,
+                                     max_functions, offset_arg,
+                                     bounded_engine, top, bl_total);
+            }
             if graph_on {
                 w.write_key("graph");
-                graph_write_summary(w, g, graph_space_arg, graph_ingested, graph_ok);
+                graph_write_summary(w, g, gspace, graph_ingested, graph_ok);
             }
         };
         out.push('\n');
@@ -9879,9 +13133,15 @@ fn main() {
             w.write_key("returned"); w.write_int(min(top, qout.matches.len));
             w.write_key("elapsed_ms"); w.write_number(elapsed_ms);
         };
+        if binary_arg.len > 0 {
+            w.write_key("binary_lens");
+            zg_write_binary_lens(w, bl_info, bl_ctx, bl_sl, bl_ll,
+                                 max_functions, offset_arg,
+                                 bounded_engine, top, bl_total);
+        }
         if graph_on {
             w.write_key("graph");
-            graph_write_summary(w, g, graph_space_arg, graph_ingested, graph_ok);
+            graph_write_summary(w, g, gspace, graph_ingested, graph_ok);
         }
     };
     out.push('\n');

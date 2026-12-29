@@ -1,6 +1,6 @@
 # gprobe
 
-**Query-by-example structural clone search, relational shape patterns, a deterministic lexical-semantic mode, fix-sibling patch search, explainable drift diff, cross-language role shapes, agent context/receipts, and an opt-in delta index sidecar, built in Goose and embedded as a typed OpenCode tool (plus a thin MCP stdio wrapper).**
+**Query-by-example structural clone search, relational shape patterns, a deterministic lexical-semantic mode, fix-sibling patch search, explainable drift diff, cross-language role shapes, agent context/receipts, an opt-in headless proof-carrying evidence graph, and an optional external zword binary lens, built in Goose and embedded as typed OpenCode and MCP tools.**
 
 `gprobe` takes a code block and finds files with the same **token structure** — exact copies, renamed copies, and close partial clones — ranked by shape and literal similarity. It also has `--mode pattern`, a language-agnostic relational token-shape pattern mode with metavariable captures and scope-aware gaps (for questions like “find recursive functions that call themselves”), `--mode semantic`, a deterministic lexical-term cosine similarity search over canonical identifier/keyword terms (**not** neural embeddings), and `gprobe patch`, which infers the pre-fix shape and fix delta from a unified diff or before/after files to find unfixed structural siblings for review. Structural queries can opt into explainable token drift over grammar-free block context (`--explain`, bare `--diff`), multiple non-overlapping matches per file (`--per-file N`), human-readable ANSI output (`--format ansi` / `--ansi`), and `--cross-language` role normalization (reporting both `token_shape` and `role_shape` with an explicit *not semantic equivalence* caveat). It has a persistent versioned fingerprint index with incremental per-file metadata reuse and an opt-in append-only delta sidecar, a language-aware heuristic lexer covering 20 language profiles, optional match context windows (`--context 0..20`) and deterministic query/patch receipts (`--receipt`), and exposes results through the first-class OpenCode tool `gprobe_search` and a thin stdio MCP wrapper (`mcp/gprobe_mcp.py`). Pattern, semantic, and patch modes keep a live-scan correctness contract, with a v1.4 advisory per-file bloom sidecar that lets unchanged files proven non-matching be skipped without losing live-edit detection.
 
@@ -23,6 +23,9 @@ $ gprobe query tree --query query.ts --cache index.gpb --top 3
 - [Build from source](#build-from-source)
 - [Install](#install)
 - [CLI usage](#cli-usage)
+- [Headless evidence graph](#headless-evidence-graph-gprobegraphv1)
+- [Optional zword binary lens](#optional-zword-binary-lens-gprobezwordv1)
+- [Cross-domain HGC retrieval](#cross-domain-hgc-retrieval-phase-3)
 - [Pattern mode](#relational-shape-pattern-mode)
 - [Explainable drift and multi-match](#explainable-drift-blocks-and-multi-match-v16)
 - [Cross-language role shapes](#cross-language-role-shapes-v17)
@@ -98,7 +101,8 @@ See [Prior art and scope](#prior-art-and-scope) for an honest discussion of what
 - **Opt-in delta index sidecar (v1.8)** — `gprobe index ... --delta` leaves the base `GPIDX003` file byte-identical and writes a bounded sidecar at `cache + ".delta"` (`GPDLT001`: base cache hash, directory overlay, up to 256 sequential upsert/delete ops, 1 MiB cap, FNV-1a 64-bit footer). Queries auto-detect and apply a valid matching sidecar; corrupt, mismatched-base, or over-limit deltas are ignored. Directory-layout changes, overflow, or sidecar write failure fall back to a canonical index rewrite and remove the stale sidecar. This is a CLI-only option (the plugin/MCP do not expose it).
 - **Agent context and receipts (v1.8)** — structural queries can add `--context 0..20` to include the matched span line range and surrounding source lines (`span`, `context` with line numbers, text truncated to ~240 bytes, and a `matched` flag), and queries/patches can add `--receipt` for a deterministic audit block (`deterministic`, ordering, index format/version/snapshot/bytes/files/dirs, prefilter strategy/candidates/verified/skipped). Both are additive and gated; receipts combine base and delta hashes when a delta is active and are rejected with ANSI output.
 - **Optional zword binary-lens bridge (v1.10)** — `gprobe zword status` and `gprobe zword call` discover an external `zword` (`ZWORD_BIN`/`PATH`), verify the `0.2.x >= 0.2.6` version and required read-only CLI capabilities, use an isolated store under the gprobe cache, and invoke an allowlisted command through a bounded argv-only process adapter (no shell, timeout with process-group kill, stdout/stderr caps). The bridge returns raw engine status/response with explicit non-negative-evidence flags and never turns `preparing`/`partial`/`unsupported`/`failed`/`busy` into graph negatives. gprobe remains fully functional without zword.
-- **Thin MCP stdio wrapper** — `mcp/gprobe_mcp.py` exposes `gprobe_search` over newline-delimited JSON-RPC 2.0 (`initialize`, `ping`, `tools/list`, `tools/call`) using the same input schema as the OpenCode plugin, invoking the compiled binary as a subprocess (`GPROBE_BIN` or `~/.local/bin/gprobe`) with no network access.
+- **Cross-domain HGC retrieval and candidate binary lens** — `gprobe query --binary` and `gprobe patch --binary` add a typed `binary_lens` (`gprobe.binary_lens.v1`) connecting source matches to bounded, resumable zword function sweeps (`--bounded-engine`, `--max-functions 1..256`, `--offset`). `gprobe link --root --binary (--query | --function)` performs explicit source↔binary or binary-function→source candidate retrieval with one receipt per edge; `gprobe graph connect --binary` retrieves on a local cache miss, and `gprobe graph diff --binary-old --binary-new --root` maps changed binary functions to candidate source regions and fix-sibling patch impact. Source↔binary links are always `candidate`/`inferred`, never proven equivalence; uncertain zword states never produce `no_evidence`.
+- **Thin MCP stdio wrapper** — `mcp/gprobe_mcp.py` exposes typed `gprobe_search` and `gprobe_graph` tools over newline-delimited JSON-RPC 2.0 (`initialize`, `ping`, `tools/list`, `tools/call`) using the same input schemas as the OpenCode plugin, invoking the compiled binary as a subprocess (`GPROBE_BIN` or `~/.local/bin/gprobe`) with no network access. Graph agent output is capped at 25 nodes, 50 edges and 16 KiB with explicit `caps`/`truncated` markers.
 - **Rare-fingerprint filtering** — only fingerprints appearing in at most 128 indexed files are kept as index keys/postings.
 - **Exact verification** — KMP full normalized containment, else longest-common-substring DP over normalized tokens; raw-token agreement contributes to score and classification.
 - **Adaptive partial threshold** — `14` tokens for normal queries (`qlen >= 14`); `ceil(0.65 * qlen)` for short queries (`qlen < 14`), at least 3 at the 4-token floor.
@@ -106,7 +110,7 @@ See [Prior art and scope](#prior-art-and-scope) for an honest discussion of what
 - **Structured JSON** with stable schema tags (`gprobe.result.v1`, `gprobe.index.v1`) and structured error codes. Additive `mode: "patch"` results include a `disclaimer`, changed-span metadata, and `shape`/`raw` scores.
 - **Cache validation** — directory manifest (mtime + ctime) + validated per-file metadata and acyclic posting chains; `--trust` skips directory validation for the fastest snapshot query but still rejects structurally corrupt caches.
 - **No external search process** — the hot path never invokes `rg`, `fd`, `grep`, or `find`. Only a small POSIX adapter for directory traversal/stat is written in C.
-- **OpenCode V2 plugin** — registers the typed tool `gprobe_search` in the `gprobe` namespace with mode, incremental, full/refresh, snippet, score, explain/diff/per-file/format, cross-language role shapes, context/receipt, and patch (`diff_path` or `before_path`+`after_path`) options.
+- **OpenCode V2 plugin** — registers typed `gprobe_search` (mode, incremental, full/refresh, snippet, score, explain/diff/per-file/format, cross-language role shapes, context/receipt, patch inputs, and Phase 3 binary-lens/graph options) and `gprobe_graph` (headless graph actions with 25-node/50-edge/16 KiB caps and Markdown rendering) in the `gprobe` namespace.
 
 ---
 
@@ -584,13 +588,21 @@ gprobe query <root> --query <file> [--cache <file>] [--top N]
                     [--cross-language] [--context 0..20] [--receipt]
                     [--ansi] [--format json|ansi]
                     [--graph on|off --graph-space <name>]
+                    [--binary <path>] [--bounded-engine]
+                    [--max-functions 1..256] [--offset N]
                     [--refresh] [--full] [--incremental] [--trust]
 gprobe patch <root> (--diff <file> | --before <file> --after <file>)
                     [--cache <file>] [--top N]
                     [--min-shape 0.65] [--min-score 0.15]
                     [--receipt]
                     [--graph on|off --graph-space <name>]
+                    [--binary <path>] [--bounded-engine]
+                    [--max-functions 1..256] [--offset N]
                     [--refresh] [--full] [--incremental] [--trust]
+gprobe link --root <dir> --binary <path> (--query <file> | --function <name-or-address>)
+                    [--cache <file>] [--space <name>] [--top N]
+                    [--min-shape 0.55] [--min-score 0.45]
+                    [--bounded-engine] [--max-functions 1..256] [--offset N]
 gprobe graph <stats|entities|nodes|expand|path|connect|explain|contradictions|diff|export|forget>
                     [--space <name>] [--node <key-or-label>]
                     [--from <key-or-label>] [--to <key-or-label>]
@@ -598,6 +610,9 @@ gprobe graph <stats|entities|nodes|expand|path|connect|explain|contradictions|di
                     [--depth N] [--max-hops N] [--since <epoch>] [--limit N]
                     [--format json|jsonl|mermaid]
                     [--record-negative --complete --ttl <seconds>]
+                    [--root <dir>] [--binary <path>] [--query <file>]
+                    [--binary-old <path> --binary-new <path>]
+                    [--bounded-engine] [--max-functions 1..256] [--offset N]
 gprobe zword status [--timeout-ms N]
 gprobe zword call [--timeout-ms N] <read-only-command> [args...]
 gprobe version
@@ -631,6 +646,12 @@ There is no `--help` flag; `gprobe` with no arguments or `gprobe help` returns a
 | `--trust` | off | Query only: skip directory-manifest validation and query the cached snapshot immediately (fastest, possibly stale). Still validates cache structure/root (including posting-chain acyclicity and metadata bounds) and rebuilds if missing/corrupt/incompatible. Conflicts with `--incremental`. |
 | `--graph on\|off` | `off` | Query and patch only: opt in to appending proof-carrying source evidence to the headless evidence graph (`gprobe.graph.v1`). When `on`, the result gains an additive top-level `graph` summary; the default `gprobe.result.v1` keys and behavior are unchanged when `off`. Requires `--graph-space` and JSON output; rejected for `index`. |
 | `--graph-space <name>` | none | Graph space name when `--graph on`: 1–32 characters from letters, digits, `.`, `_`, `-`. Stored at `$GPROBE_CACHE_DIR/graph/<space>/events.jsonl` (fallback `$HOME/.cache/gprobe/graph/<space>/events.jsonl`). Providing it without `--graph on` returns `usage`. |
+| `--binary <path>` | none | Query/patch: add a candidate `binary_lens` (`gprobe.binary_lens.v1`) using an optional compatible `zword`. `link`: binary to link. `graph connect`: retrieve on local graph cache miss. Missing/incompatible zword returns a typed `zword_unavailable`/`zword_incompatible` lens without failing source search or writing negative evidence. |
+| `--bounded-engine` | off | Bound zword function sweeps to `--max-functions` and report `next_offset` for resumable paging. A bounded or incomplete sweep is never eligible for `no_evidence`. |
+| `--max-functions N` | `25` | Maximum binary functions per zword sweep (`1..256`; implies `--bounded-engine`). Decompilation/link work is further capped internally (≤8 functions, ≤64 KiB pseudocode). |
+| `--offset N` | `0` | Resume offset for bounded zword function sweeps or binary diff paging. |
+
+Environment: `GPROBE_GRAPH=on|off` and `GPROBE_GRAPH_SPACE=<name>` provide defaults when the explicit flags are absent (explicit flags win); `GPROBE_GRAPH_SPACE` always requires graph persistence to be on. Graph/zword paths still honor `GPROBE_CACHE_DIR`.
 
 Notes on flag scope/precedence:
 
@@ -675,7 +696,18 @@ ZWORD_BIN=/opt/zword/bin/zword gprobe zword call decompile bin-demo check
 - **No negative evidence from uncertain engine states.** `gprobe zword call` wraps the engine's JSON as `schema: "gprobe.zword.v1"` with `transport_status`, verbatim `engine_status`, `retryable` (`preparing`/`busy`), `analysis_complete` (`complete`/`ok`), and explicit `negative_evidence_eligible: false` / `negative_evidence_recorded: false`. `preparing`, `partial`, `unsupported`, `failed`, `busy`, `dirty` and unknown states never become graph `no_evidence`; this bridge layer does not itself append any graph edges. Engine output fields are returned as the engine's JSON (`response`), with source/binary provenance kept separate from gprobe heuristic scores.
 - **Status schema.** `gprobe zword status` returns `schema: "gprobe.zword.v1"`, `ok: true`, `status` (`ready`, `zword_unavailable`, `zword_incompatible`, `zword_timeout`, `zword_output_capped`, `zword_failed`), `ready`/`available`/`compatible`, discovery source, parsed `version`, version range, isolated store path, `capabilities_probed`, per-command `capabilities`, `required_capabilities`, `missing_capabilities`, `allowed_commands`, denied command classes, and the negative-evidence policy. Status probing does not create the store or graph log.
 - **Exit codes.** Usage and bridge failures print a `gprobe.zword.v1` error object with exit code 2 and a structured `code` (for example `zword_command_denied`, `zword_capability_unavailable`, `zword_timeout`, `zword_output_capped`, `zword_invalid_json`, `zword_unavailable`, `zword_incompatible`, `zword_failed`).
-- **Scope.** This bridge exposes and policy-checks the optional engine; the actual cross-domain graph linking, source↔binary candidates, binary diff-to-patch-impact workflows and plugin/MCP graph fields are layered on top in later phases. zword's own `inferred` pseudocode remains inferred and must never be labelled observed source or proven equivalence.
+- **Scope.** This bridge exposes and policy-checks the optional engine; cross-domain graph linking, source↔binary candidates, binary diff-to-patch-impact workflows and plugin/MCP graph fields are layered on top as described next. zword's own `inferred` pseudocode remains inferred and must never be labelled observed source or proven equivalence.
+
+### Cross-domain HGC retrieval (Phase 3)
+
+All cross-domain flows are optional and additive; default `query`/`patch` JSON remains `gprobe.result.v1` byte-compatible outside `elapsed_ms`. They require a compatible external `zword`; without one, commands still succeed where source search is involved and report typed `zword_unavailable` with no negative evidence.
+
+- **Query/patch binary lens.** `gprobe query <root> --query q --binary app.bin` and `gprobe patch <root> --before old --after new --binary app.bin` append a top-level `binary_lens` object (`schema: "gprobe.binary_lens.v1"`) beside the normal source result. The lens imports the binary, runs a bounded function sweep (default 25, `--bounded-engine --max-functions N --offset N` for resumable paging), decompiles up to 8 prioritized functions (names containing the query file stem first), scores decompiled pseudocode against the source query and source regions with the deterministic shape/lexical scorer, and emits `links` that are always `candidate`/`inferred`. Source shape/lexical scores and zword symbol/DWARF-name evidence (`symbol_name_evidence`) are reported separately. With `--graph on --graph-space S`, each link adds `contained_in` (function/artifact→binary, observed) and `corresponds_to` (source region↔binary function, candidate/inferred) edges with full receipts, including binary file hash and pseudocode evidence hash. `--offset` resumes from `functions.next_offset`; `--bounded-engine`/`--max-functions` set `analysis_complete: false` when the sweep is truncated.
+- **Explicit `gprobe link`.** `gprobe link --root R --binary B --query Q [--space S]` scores the current bounded function sweep against `Q` and matching source regions; `gprobe link --root R --binary B --function NAME_OR_ADDRESS [--space S]` resolves the binary function via `find-function`/`function-at`, decompiles it, and matches its pseudocode to source regions. Output is `gprobe.graph.v1` with `action: "link"`, `mode` (`source_to_binary` or `binary_function_to_source`), `candidate: true`, `links`, `retrieval`, `graph`, `edges`, and explicit `caps`. Every graph edge carries one receipt. The uniqueness wording is limited to this exact source/binary/query combination, never general binary-to-source equivalence.
+- **Local-first `graph connect` and binary retrieval.** `graph connect --from ... --to ...` returns stored evidence with `engine_calls: 0` and `local_first: true` (no zword probe/call, including after graph replay). On a cache miss, supply `--binary B` with `--root R` plus either `--query Q` (source query→binary) or `--to <function>` (binary function→source) to retrieve through the real zword lens and ingest candidate edges. Negative `no_evidence` is only written with `--record-negative --complete --ttl N` after a complete (non-bounded), fully imported/decompiled analysis and existing endpoints; `partial`, `preparing`, `unsupported`, `failed`, `busy` or bounded sweeps are never negative evidence. Negative records expire at `expires_at` and are then reported expired by `graph stats`/`contradictions`.
+- **Binary diff → changed function → source region → patch impact.** `gprobe graph diff --space S --root R --binary-old OLD --binary-new NEW [--cache C] [--limit N] [--offset N]` imports both binaries, reads zword `diff` summary + changed rows, verifies/decompiles each changed function on both sides, persists observed `contained_in`/`changed_in` edges, matches old/new pseudocode to candidate source regions (`source_candidates`, candidate/inferred), runs patch-sibling impact over the changed pseudocode (`patch_impact.fix_siblings`, candidate/inferred), and returns `binary_diff: true` with `old`/`new` binary metadata, `summary`, `changed_functions`, `retrieval`, `graph`, `edges`, and `caps`. Changed functions, source candidates and fix siblings are capped (25/5/10 per output) with explicit truncation fields.
+- **Staleness, contradictions and replay.** Source↔binary and source edges are checked against source root/path/file-hash/span changes and binary file hash/identity; changed source/binary content marks dependent edges `stale: true` instead of silently trusting them. `graph contradictions` reports explicit `contradicts`, live `no_evidence` conflicting with a positive relation, and conflicting functional `same_as` claims with receipts. Repeated identical retrieval/ingestion is deduplicated by observation identity and local `connect` replay uses zero zword calls.
+- **Agent surfaces.** The OpenCode plugin exposes `gprobe_search` graph/binary options and a typed `gprobe_graph` tool; `mcp/gprobe_mcp.py` mirrors both schemas and actions (`stats`, `entities`/`nodes`, `expand`, `path`, `connect`, `explain`, `contradictions`, `diff`, `export`, `forget`). Graph outputs are capped at 25 nodes, 50 edges and 16 KiB with `caps`, `nodes_returned`/`edge_total`, `truncated`/`output_truncated` markers; Markdown rendering shows compact paths, edges with receipt summaries, and changed-function candidates.
 
 ### Fresh captured examples
 
@@ -1005,20 +1037,20 @@ The single-file global install at `~/.config/opencode/plugins/gprobe.ts` was ori
 
 ## MCP stdio wrapper
 
-`mcp/gprobe_mcp.py` is a **thin protocol adapter** (Python 3, standard library only): all indexing, matching, ranking, and JSON output stay in the compiled Goose binary. It speaks newline-delimited JSON-RPC 2.0 over stdio and exposes one tool, `gprobe_search`, with the same argument names, validation, JSON results, and Markdown rendering as the OpenCode plugin (`mcp/gprobe_mcp.py`'s schema mirrors `opencode-plugin/index.ts`). It makes no network requests and invokes the binary with an argument vector, never a shell command string.
+`mcp/gprobe_mcp.py` is a **thin protocol adapter** (Python 3, standard library only): all indexing, matching, ranking, and JSON output stay in the compiled Goose binary. It speaks newline-delimited JSON-RPC 2.0 over stdio and exposes `gprobe_search` (with the same argument names, validation, JSON results, and Markdown rendering as the OpenCode plugin) and `gprobe_graph` (graph actions with 25-node/50-edge/16 KiB caps, truncation markers, and compact Markdown rendering); the schemas mirror `opencode-plugin/index.ts`. It makes no network requests and invokes the binary with an argument vector, never a shell command string.
 
 ```text
-initialize                     -> protocolVersion (echoed), capabilities.tools, serverInfo gprobe-mcp 1.8.0
+initialize                     -> protocolVersion (echoed), capabilities.tools, serverInfo gprobe-mcp 1.11.0
 notifications/initialized      -> no response
 ping                           -> {}
-tools/list                     -> one gprobe_search tool + input schema
+tools/list                     -> gprobe_search and gprobe_graph tools + input schemas
 tools/call {name, arguments}   -> MCP content [{type:text, text: JSON or Markdown}]
 ```
 
 Configuration:
 
 - Binary resolution: `GPROBE_BIN` environment variable, else `~/.local/bin/gprobe`. If it cannot be spawned, the tool result is an `isError: true` structured JSON error (`gprobe_unavailable`).
-- Arguments: `root` (defaults to the wrapper process's current working directory), `query_path`/`snippet` or patch `diff_path`/`before_path`+`after_path`, `mode`, `refresh`/`full`/`incremental`/`trust_index`, `top` (1–100), `min_shape`, `min_score`, `explain`, `diff`, `per_file`, `cross_language`, `context` (0–20), `receipt`, and `format` (`json`|`markdown`). There is no `--cache` option; the binary uses its default cache directory (`$GPROBE_CACHE_DIR` or `~/.cache/gprobe/...`).
+- Arguments: `root` (defaults to the wrapper process's current working directory), `query_path`/`snippet` or patch `diff_path`/`before_path`+`after_path`, `mode`, `refresh`/`full`/`incremental`/`trust_index`, `top` (1–100), `min_shape`, `min_score`, `explain`, `diff`, `per_file`, `cross_language`, `context` (0–20), `receipt`, and `format` (`json`|`markdown`). Search arguments also accept `binary_path`, `graph`, `graph_space`, `bounded_engine`, `max_functions`, and `offset` (same caps as the plugin). `gprobe_graph` accepts `action` (`stats`, `entities`/`nodes`, `expand`, `path`, `connect`, `explain`, `contradictions`, `diff`, `export`, `forget`) plus `space`, `root`, `query_path`, `snippet`, `binary_path`, `binary_old`, `binary_new`, `cache_dir`, `node`, `from`, `to`, `edge`, `type`, `relations`, `depth`, `max_hops`, `limit`, `since`, `ttl`, `record_negative`, `complete`, `bounded_engine`, `max_functions`, `offset`, `format` (`json`|`markdown`), and `export_format` (`json`|`jsonl`|`mermaid`). Graph agent outputs are capped at 25 nodes, 50 edges and 16384 bytes with explicit `caps`, `truncated` and `output_truncated` markers. There is no `--cache` option for source search; binary/graph calls use `cache_dir`/`$GPROBE_CACHE_DIR` or the default cache directory (`~/.cache/gprobe/...`).
 - Relative `query_path`/patch paths are resolved against `root`, then the wrapper's working directory; an inline `snippet` is written to a temporary file and removed after the call (same behavior as the plugin).
 - The wrapper does not add `--delta`; delta remains CLI-only. Errors from the CLI (`ok:false`) are returned as structured JSON content with `isError: true`; unknown tools/methods return JSON-RPC errors (`-32602`/`-32601`).
 
@@ -1032,7 +1064,7 @@ printf '%s\n' \
   | python3 mcp/gprobe_mcp.py
 ```
 
-The first response is `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"gprobe-mcp","version":"1.8.0"}}}`; the second wraps the `gprobe.result.v1` JSON (including `receipt`) in `content[0].text`. Configure an MCP client to run `python3 /path/to/mcp/gprobe_mcp.py` (optionally with `GPROBE_BIN`).
+The first response is `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"gprobe-mcp","version":"1.11.0"}}}`; the second wraps the `gprobe.result.v1` JSON (including `receipt`) in `content[0].text`. Configure an MCP client to run `python3 /path/to/mcp/gprobe_mcp.py` (optionally with `GPROBE_BIN`).
 
 ---
 
@@ -1043,7 +1075,7 @@ goose build gprobe.goose
 python3 tests/run_tests.py
 ```
 
-The suite has **51 tests** and compares output with `tests/ref_impl.py`, an independent brute-force Python implementation of the query semantics (including language-aware lexer rules, interpreter-basename shebangs, shell `#` word rules, adaptive partial floor, deterministic semantic search with score snapping, and relational pattern compilation/matching).
+The suite has **60 tests** and compares output with `tests/ref_impl.py`, an independent brute-force Python implementation of the query semantics (including language-aware lexer rules, interpreter-basename shebangs, shell `#` word rules, adaptive partial floor, deterministic semantic search with score snapping, and relational pattern compilation/matching).
 
 Coverage includes:
 
@@ -1076,6 +1108,9 @@ Coverage includes:
 - hidden files, empty/blank files, newline in filename
 - common-fingerprint fallback (140 identical files pushing all fingerprints above `df <= 128`, top cap enforced)
 - CLI edge validation and output schema stability: schema key sets, trailing-slash trimming, missing option values, numeric ranges, mode validation, 4000/4001 query-token boundary
+- headless HGC graph core: `query --graph on --graph-space S`/`GPROBE_GRAPH` opt-in, append-only locked JSONL events with exact receipt/source/binary key sets, one receipt per edge, `stats`/`entities`/`nodes`/`expand`/`path`/`connect`/`explain`/`contradictions`/`diff`/`export`/`forget`, local-first zero-engine-call replay, TTL-expiring explicit `no_evidence` gating, contradictions/conflicts, staleness on source and binary hash changes, caps/compaction, corrupt-line recovery, and forget
+- optional zword bridge: discovery via `ZWORD_BIN`/`PATH`, `0.2.x >= 0.2.6` version and required CLI capability probing, isolated store path and `--store` rejection, read/analysis command allowlist excluding debugger/patch_write/emulation/execution, bounded argv-only process adapter with timeout process-group kill/stdout+stderr caps/stdin EOF, uncertainty-state mapping that never becomes negative evidence, and no graph writes from `gprobe zword call`
+- Phase 3 cross-domain HGC: query/patch `binary_lens` bounded/resumable sweeps and complete sweeps, candidate source↔binary links and receipts, explicit `link` source-query and binary-function modes, local-first `graph connect` replay and cache-miss binary retrieval/sweep-only modes, `--cache-dir`/env space handling, negative-evidence gating/TTL expiry and contradictions, binary diff→changed function→source candidate→fix-sibling patch impact with paging/partial states, stale source/binary invalidation, and MCP/plugin graph tools with 25-node/50-edge/16 KiB caps, truncation markers, Markdown rendering and validation
 
 The permission-denied test requires `setpriv` and a readable copy of the binary; it passes when run as root or as a user allowed to use `setpriv`.
 
@@ -1187,6 +1222,39 @@ python3 bench/scaling_bench.py --gprobe ./gprobe \
   --report-out /tmp/gprobe-scaling.md
 ```
 
+### HGC flat retrieval vs graph replay (2026-12-29)
+
+`bench/hgc_bench.py` compares repeated flat `query --binary` calls (which
+invoke the external binary engine each time) with local-first `graph connect`
+replay over an ingested evidence space, and gates receipt completeness,
+staleness, TTL negative-evidence expiry, and binary-diff/patch-impact output.
+The final local run (`--runs 5 --warmup 1 --space bench`) used
+`tests/zword_contract_double.py` as the engine because a live zword binary and
+Rust toolchain were unavailable in this environment; it validates gprobe
+workflows/gates with deterministic contract responses, not zword runtime
+performance.
+
+| Path | Median (ms) | p95 (ms) | Engine calls/call | zword processes/call |
+| --- | ---: | ---: | ---: | ---: |
+| Flat `query --binary` | 3,947.772 | 4,135.136 | 5 | 7 |
+| Graph `connect` replay | 67.179 | 97.932 | 0 | 0 |
+
+Graph ingestion (6 events, 2 candidate links) took 5,073.989 ms. Replay was
+local-first, returned `evidence_found` with zero engine/zword calls, and was a
+**58.765×** median speedup on this fixture. Gates passed **6/6**: receipt
+completeness 1.0 (6/6 events; 4 observed `contained_in`, 2 inferred
+`corresponds_to`), stale edges after source edit 0 → 2/6 (0.3333),
+TTL negative evidence recorded/conflicted/expired (1 before expiry, 0 after,
+1 expired, 0 active), and diff impact complete with 2 changed functions, 5
+source candidates, and 5 fix siblings. Timings are sandbox-specific; see
+[`docs/REPORT.md`](docs/REPORT.md) §5.6 for details.
+
+```sh
+python3 bench/hgc_bench.py --gprobe ./gprobe \
+  --zword-bin tests/zword_contract_double.py \
+  --runs 5 --warmup 1 --space bench --out /tmp/hgc-bench-final
+```
+
 An extended design/evaluation report is in [`docs/REPORT.md`](docs/REPORT.md).
 
 ---
@@ -1263,7 +1331,7 @@ Bloom false positives only cost an extra live read; false negatives cannot occur
 - **Output/format** — scores are rounded to 4 decimals in JSON; `stats.total_matches` is pre-`--top`, `returned` is post-cap. CLI `--top` accepts 1–1000 while the plugin/MCP schemas cap at 100. The plugin and MCP wrapper do not expose `--cache` or `--delta`. ANSI output (`--ansi`/`--format ansi`) is a human-readable terminal rendering for structural queries only; `--format ansi` with `--explain` prints drift lines, while `--ansi` alone does not enable drift. `--context` and `--receipt` require JSON output and are rejected with ANSI.
 - **Tie ordering** — matches with equal score (and dot product/semantic tie or exactness) are ordered by internal index file id, which follows directory traversal order and can change across rebuilds.
 - **Platform** — POSIX-only C adapter with a 4096-byte path buffer; compiled for Linux aarch64 in the reference environment. Not Windows-portable as written.
-- **MCP wrapper scope** — the stdio wrapper is a thin local adapter with one tool (`gprobe_search`), stdio newline-delimited JSON-RPC only (no HTTP/SSE, resources, prompts, or server-initiated requests), and a 600-second subprocess timeout per call. It trusts the local `GPROBE_BIN` path and inherits the CLI's cache/security model; it has no authentication or sandboxing of its own. Live MCP client interoperability beyond the in-repo stdio test is not claimed.
+- **MCP wrapper scope** — the stdio wrapper is a thin local adapter with two tools (`gprobe_search`, `gprobe_graph`), stdio newline-delimited JSON-RPC only (no HTTP/SSE, resources, prompts, or server-initiated requests), and a 600-second subprocess timeout per call. It trusts the local `GPROBE_BIN` path and inherits the CLI's cache/security model; it has no authentication or sandboxing of its own. Live MCP client interoperability beyond the in-repo stdio test is not claimed.
 - **Benchmark provenance** — the 30,000-file fixture numbers in this repo were captured on the earlier `GPIDX001` build and were not re-run; treat them as historical baselines, not current measurements. The v1.4 real-repository comparison and v1.8 scaling benchmark are current for the listed commits/environment but are not general performance guarantees. `bench/scaling_gates.json` contains sandbox-specific regression ceilings, not portable speed targets.
 - **Advisory bloom sidecar** — the sidecar is optional and advisory; missing/unreadable/corrupt/stale sidecars fall back to live scans. Its FNV-1a checksum detects accidental corruption only, not tampering. A maliciously crafted valid sidecar could cause false-negative skips (it is local cache data under the same trust model as the index); rebuild with `--full`/`--refresh` for a clean cache. Sidecar generation adds index-build work and disk space (~5.4 MB for the 4,950-file Django tree vs 6.45 MB index). `stats.scanned` means files actually re-read/tokenized after preflight, not all indexed files.
 - **Headless evidence graph is advisory evidence, not proof** — `gprobe.graph.v1` records deterministic observations and candidate heuristic links; it does not prove source/binary equivalence and performs no binary analysis by itself. JSONL logs are capped and compacted by rewriting under the append lock (concurrent readers/compaction are not a transaction); corrupt or truncated lines are skipped and counted in `corrupt_lines`. Staleness uses FNV-1a file/quote hashes, which detect accidental changes but are not cryptographic authentication. Negative `no_evidence` records are only written by explicit complete-analysis calls, expire by TTL, and never treat partial/unsupported/failed/busy engine states as negative evidence. The graph core works without `zword`; binary-lens actions remain typed `zword_unavailable` until an optional compatible engine is configured. The v1.10 `gprobe zword` bridge is a bounded, read-only process adapter with an interaction allowlist, not a sandbox: it trusts the configured zword executable and its output within the caps, does not yet itself publish binary graph edges, and does not prove source/binary equivalence. zword is optional, external, and not bundled; compatibility is enforced only for the declared `0.2.x >= 0.2.6` CLI/capability contract, not for arbitrary zword or MCP APIs.
@@ -1298,12 +1366,12 @@ A non-exhaustive public search on 2026-12-22 (GitHub repository search, Sourcegr
 ├── sys.c                     # POSIX directory/stat, locked graph append, bounded argv-only process adapter
 ├── gprobe.build              # Goose build manifest
 ├── opencode-plugin/
-│   └── index.ts              # OpenCode V2 typed `gprobe_search` tool
+│   └── index.ts              # OpenCode V2 typed `gprobe_search` and `gprobe_graph` tools
 ├── mcp/
 │   └── gprobe_mcp.py         # Thin MCP stdio JSON-RPC wrapper (stdlib only)
 ├── tests/
-│   ├── run_tests.py          # 57 correctness tests
-│   ├── fake_zword.py         # Deterministic zword CLI fixture for Phase 2 tests
+│   ├── run_tests.py          # 60 correctness tests
+│   ├── zword_contract_double.py         # Deterministic zword CLI contract test double for tests
 │   └── ref_impl.py           # Independent brute-force structural + pattern + semantic reference
 ├── bench/
 │   ├── gen_fixture.py        # Synthetic 30k-file corpus generator
@@ -1316,6 +1384,8 @@ A non-exhaustive public search on 2026-12-22 (GitHub repository search, Sourcegr
 │   ├── real_repo_semantic.py # Semantic query for real_repo_bench.sh
 │   ├── scaling_bench.py      # v1.8 pinned-repo scaling/RSS/no-op benchmark + gates
 │   ├── scaling_gates.json    # Regression ceilings for pinned Flask/Django commits
+│   ├── hgc_bench.py          # HGC flat-vs-graph-replay benchmark, receipt/stale/negative/diff gates
+│   ├── hgc_gates.json        # HGC benchmark gate thresholds
 │   ├── summarize.py          # Median/p95 table generator
 │   └── results/              # Saved hyperfine JSON exports (pre-upgrade capture)
 └── docs/
