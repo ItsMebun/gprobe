@@ -557,7 +557,6 @@ SHELL_TOP = """<!doctype html>
           </div>
 
           <div class="agent-foot">
-            <span class="agent-foot-status"><span class="agent-live-dot" aria-hidden="true"></span> local · deterministic · no network</span>
             <span class="agent-loop-state" data-agent-state>ready</span>
           </div>
         </div>
