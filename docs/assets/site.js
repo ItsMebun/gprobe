@@ -57,7 +57,7 @@
     return ok;
   }
 
-  /* ---------- color grading ---------- */
+  /* ---------- color themes ---------- */
   var GRADES = ['paper', 'studio', 'blueprint'];
   var GRADE_META = { paper: '#eee9df', studio: '#101214', blueprint: '#08245e' };
   var gradeButtons = $$('[data-grade-set]');
@@ -81,25 +81,7 @@
   });
   applyGrade(root.getAttribute('data-grade') || 'paper', false);
 
-  /* ---------- material cards ---------- */
-  var materialCards = $$('.material-card');
-  var materialNote = $('#material-note');
-  function selectMaterial(card) {
-    materialCards.forEach(function (c) { c.setAttribute('aria-pressed', c === card ? 'true' : 'false'); });
-    if (!materialNote) return;
-    var num = $('.material-index', card);
-    var label = document.createElement('span');
-    label.className = 'material-note-label';
-    label.textContent = (num ? num.textContent.trim() : '') + ' / 0' + materialCards.length;
-    materialNote.textContent = '';
-    materialNote.appendChild(label);
-    materialNote.appendChild(document.createTextNode(' ' + (card.getAttribute('data-note') || '')));
-  }
-  materialCards.forEach(function (card) {
-    card.addEventListener('click', function () { selectMaterial(card); });
-  });
-
-  /* ---------- procedural 2D token lattice ---------- */
+  /* ---------- 2D token lattice ---------- */
   var canvas = $('#lattice-canvas');
   var readout = $('#lattice-readout');
   var seedLabel = $('#lattice-seed');

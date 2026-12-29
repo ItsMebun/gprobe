@@ -428,10 +428,10 @@ SHELL_TOP = """<!doctype html>
         <kbd data-shortcut-hint>Ctrl K</kbd>
       </button>
 
-      <div class="grade-picker" role="group" aria-label="Color grade">
-        <button class="grade-swatch grade-swatch--paper" type="button" data-grade-set="paper" aria-pressed="true" title="Color grade: Paper"><span class="sr-only">Paper color grade</span></button>
-        <button class="grade-swatch grade-swatch--studio" type="button" data-grade-set="studio" aria-pressed="false" title="Color grade: Studio"><span class="sr-only">Studio color grade</span></button>
-        <button class="grade-swatch grade-swatch--blueprint" type="button" data-grade-set="blueprint" aria-pressed="false" title="Color grade: Blueprint"><span class="sr-only">Blueprint color grade</span></button>
+      <div class="grade-picker" role="group" aria-label="Color theme">
+        <button class="grade-swatch grade-swatch--paper" type="button" data-grade-set="paper" aria-pressed="true" title="Theme: Paper"><span class="sr-only">Paper theme</span></button>
+        <button class="grade-swatch grade-swatch--studio" type="button" data-grade-set="studio" aria-pressed="false" title="Theme: Studio"><span class="sr-only">Studio theme</span></button>
+        <button class="grade-swatch grade-swatch--blueprint" type="button" data-grade-set="blueprint" aria-pressed="false" title="Theme: Blueprint"><span class="sr-only">Blueprint theme</span></button>
       </div>
 
       <a class="top-github" href="https://github.com/ItsMebun/gprobe" target="_blank" rel="noopener noreferrer" aria-label="gprobe on GitHub">
@@ -471,13 +471,13 @@ SHELL_TOP = """<!doctype html>
       </div>
 
       <div class="hero-visual">
-        <div class="lattice-frame clearcoat">
+        <div class="lattice-frame">
           <div class="lattice-head">
-            <div class="lattice-title"><span class="rec-dot" aria-hidden="true"></span> PROCEDURAL LATTICE</div>
+            <div class="lattice-title"><span class="rec-dot" aria-hidden="true"></span> TOKEN LATTICE</div>
             <button class="mini-btn" type="button" data-lattice-reseed>New sample</button>
           </div>
           <div class="lattice-canvas-wrap">
-            <canvas id="lattice-canvas" width="640" height="400" role="img" aria-label="Procedural 2D lattice of normalized code tokens with a highlighted matching shape. Move the pointer over cells to inspect them."></canvas>
+            <canvas id="lattice-canvas" width="640" height="400" role="img" aria-label="2D lattice of normalized code tokens with a highlighted matching shape. Move the pointer over cells to inspect them."></canvas>
             <div class="lattice-overlay" aria-hidden="true"><span>shape 0.912</span><span>candidate / inferred</span></div>
           </div>
           <div class="lattice-foot">
@@ -486,61 +486,6 @@ SHELL_TOP = """<!doctype html>
           </div>
         </div>
       </div>
-      </div>
-    </section>
-
-    <section class="material-section" aria-labelledby="material-title" data-material-strip>
-      <div class="material-inner">
-      <div class="section-head">
-        <p class="eyebrow">Surface study · seven rendering ideas, flattened to 2D</p>
-        <h2 id="material-title">No WebGL. Still material.</h2>
-        <p class="section-intro">The visual language translates seven real-time rendering ideas into plain HTML, CSS, SVG and Canvas 2D. Pick a specimen to see how it is built.</p>
-      </div>
-      <div class="material-grid" role="group" aria-label="Design material specimens">
-        <button class="material-card clearcoat" type="button" data-material="instancing" aria-pressed="true" data-note="One seeded rule, repeated with variance. The hero lattice is drawn from a deterministic PRNG and redrawn on resize — no image files, no WebGL.">
-          <span class="material-index">01</span>
-          <span class="specimen specimen--instancing" aria-hidden="true"></span>
-          <span class="material-name">Procedural instancing</span>
-          <span class="material-sub">seeded lattice</span>
-        </button>
-        <button class="material-card clearcoat" type="button" data-material="pbr" aria-pressed="false" data-note="Inline SVG turbulence grain and layered CSS gradients give panels a tactile finish without bitmap assets. The noise is one cached data URI, not a JS particle system.">
-          <span class="material-index">02</span>
-          <span class="specimen specimen--pbr" aria-hidden="true"></span>
-          <span class="material-name">PBR textures</span>
-          <span class="material-sub">grain + layers</span>
-        </button>
-        <button class="material-card clearcoat" type="button" data-material="clearcoat" aria-pressed="false" data-note="A thin translucent highlight sits above surfaces. Hover or focus the cards and frames and a soft sheen slides across the top layer.">
-          <span class="material-index">03</span>
-          <span class="specimen specimen--clearcoat" aria-hidden="true"></span>
-          <span class="material-name">Clear coat</span>
-          <span class="material-sub">top-layer sheen</span>
-        </button>
-        <button class="material-card clearcoat" type="button" data-material="reflection" aria-pressed="false" data-note="Planar reflections are faked in 2D: the ghost GPROBE wordmark is a mirrored copy, masked and faded out. No reflection render pass required.">
-          <span class="material-index">04</span>
-          <span class="specimen specimen--reflection" aria-hidden="true"></span>
-          <span class="material-name">Planar reflections</span>
-          <span class="material-sub">mirrored + masked</span>
-        </button>
-        <button class="material-card clearcoat" type="button" data-material="bloom" aria-pressed="false" data-note="Active navigation, focus rings and the current section cast a soft halo using layered shadows and accent colour — emissive, quiet, and never animated on a loop.">
-          <span class="material-index">05</span>
-          <span class="specimen specimen--bloom" aria-hidden="true"></span>
-          <span class="material-name">Emissive bloom</span>
-          <span class="material-sub">layered halo</span>
-        </button>
-        <button class="material-card clearcoat" type="button" data-material="volumetric" aria-pressed="false" data-note="Blurred conic and linear light shafts sit behind the hero and the documentation rail. They are fixed 2D gradients with pointer-events disabled.">
-          <span class="material-index">06</span>
-          <span class="specimen specimen--volumetric" aria-hidden="true"></span>
-          <span class="material-name">Volumetric lights</span>
-          <span class="material-sub">soft light shafts</span>
-        </button>
-        <button class="material-card clearcoat" type="button" data-material="grading" aria-pressed="false" data-note="Three hand-tuned grades — Paper, Studio and Blueprint — recolour every surface, text token, glow and code panel through CSS custom properties. Your choice is saved locally.">
-          <span class="material-index">07</span>
-          <span class="specimen specimen--grading" aria-hidden="true"></span>
-          <span class="material-name">Color grading</span>
-          <span class="material-sub">three CSS palettes</span>
-        </button>
-      </div>
-      <p class="material-note" id="material-note" aria-live="polite"><span class="material-note-label">01 / 07</span> One seeded rule, repeated with variance. The hero lattice is drawn from a deterministic PRNG and redrawn on resize — no image files, no WebGL.</p>
       </div>
     </section>
 

@@ -1,7 +1,4 @@
-/* gprobe README site — no frameworks, no external fonts, no trackers.
-   Seven rendering ideas translated to 2D:
-   procedural instancing, PBR textures, clear coat, planar reflections,
-   emissive bloom, volumetric lights, color grading. */
+/* gprobe README site — no frameworks, no external fonts, no trackers. */
 
 :root {
   color-scheme: light;
@@ -40,7 +37,7 @@ html[data-grade="paper"] {
   --code-muted: #9d9587;
   --shadow: rgba(24, 22, 19, 0.16);
   --grid-line: rgba(24, 22, 19, 0.075);
-  --clearcoat: rgba(255, 255, 255, 0.28);
+  --sheen: rgba(255, 255, 255, 0.28);
   --grain-opacity: 0.075;
 }
 
@@ -70,7 +67,7 @@ html[data-grade="studio"] {
   --code-muted: #858b92;
   --shadow: rgba(0, 0, 0, 0.42);
   --grid-line: rgba(242, 238, 229, 0.065);
-  --clearcoat: rgba(255, 255, 255, 0.13);
+  --sheen: rgba(255, 255, 255, 0.13);
   --grain-opacity: 0.055;
 }
 
@@ -100,7 +97,7 @@ html[data-grade="blueprint"] {
   --code-muted: #8eaad9;
   --shadow: rgba(0, 0, 0, 0.38);
   --grid-line: rgba(237, 245, 255, 0.075);
-  --clearcoat: rgba(255, 255, 255, 0.18);
+  --sheen: rgba(255, 255, 255, 0.18);
   --grain-opacity: 0.065;
 }
 
@@ -353,7 +350,7 @@ kbd {
 }
 .btn::before {
   content: ""; position: absolute; inset: 0;
-  background: linear-gradient(118deg, var(--clearcoat), transparent 36%);
+  background: linear-gradient(118deg, var(--sheen), transparent 36%);
   pointer-events: none;
 }
 .btn:hover { transform: translateY(-2px); }
@@ -407,14 +404,6 @@ kbd {
     16px 16px 0 -7px var(--rule),
     0 32px 60px -34px var(--shadow);
 }
-.clearcoat { position: relative; }
-.clearcoat::after {
-  content: ""; position: absolute; inset: 0; z-index: 3; pointer-events: none;
-  background: linear-gradient(122deg, var(--clearcoat) 0%, transparent 24%, transparent 72%, color-mix(in srgb, var(--clearcoat) 45%, transparent) 100%);
-  opacity: 0.7;
-  transition: opacity 0.25s ease;
-}
-.clearcoat:hover::after, .clearcoat:focus-visible::after { opacity: 1; }
 .lattice-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
 .lattice-title {
   display: flex; align-items: center; gap: 7px;
@@ -459,152 +448,6 @@ kbd {
 .lattice-seed {
   font-family: var(--font-mono); font-size: 9px; letter-spacing: 0.06em;
   color: var(--muted); white-space: nowrap;
-}
-
-/* ---------- material study ---------- */
-.material-section {
-  background: var(--surface); border-bottom: 1px solid var(--rule);
-  padding: clamp(38px, 4.8vw, 58px) clamp(20px, 4vw, 56px);
-  position: relative; overflow: hidden;
-}
-.material-section::before {
-  content: ""; position: absolute; inset: 0; pointer-events: none;
-  background-image: var(--noise); background-size: 180px 180px; opacity: 0.38; mix-blend-mode: soft-light;
-}
-.material-inner {
-  position: relative; z-index: 1;
-  max-width: var(--max-width); margin: 0 auto;
-}
-.section-head { max-width: 760px; margin-bottom: 24px; }
-.section-head h2 {
-  margin: 8px 0 10px; color: var(--ink);
-  font-family: var(--font-display); font-weight: 800;
-  font-size: clamp(1.75rem, 3vw, 2.75rem); line-height: 1.02; letter-spacing: -0.045em;
-}
-.section-intro { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.65; max-width: 66ch; }
-.material-grid {
-  display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 9px;
-}
-.material-card {
-  position: relative; overflow: hidden;
-  display: flex; flex-direction: column; align-items: flex-start; gap: 7px;
-  min-height: 172px; padding: 10px 10px 12px;
-  border: 1px solid var(--rule); border-radius: var(--radius);
-  background: var(--bg); color: var(--ink); text-align: left; cursor: pointer;
-  transition: transform 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease, background 0.18s ease;
-}
-.material-card:hover { transform: translateY(-3px); border-color: var(--rule-strong); box-shadow: 0 16px 30px -20px var(--shadow); }
-.material-card[aria-pressed="true"] {
-  border-color: var(--accent);
-  background: var(--surface-2);
-  box-shadow: 0 0 0 1px var(--accent), 0 0 28px -14px var(--glow);
-}
-.material-index {
-  font-family: var(--font-mono); font-size: 8.5px; letter-spacing: 0.08em;
-  color: var(--muted);
-}
-.material-card[aria-pressed="true"] .material-index { color: var(--accent-deep); }
-.specimen {
-  display: block; width: 100%; height: 70px;
-  border: 1px solid var(--rule); border-radius: 2px;
-  background-color: var(--bg-deep); overflow: hidden;
-  position: relative;
-}
-.specimen--instancing {
-  background-image:
-    radial-gradient(var(--accent) 1.15px, transparent 1.3px),
-    radial-gradient(var(--ink-soft) 0.7px, transparent 0.85px);
-  background-size: 10px 10px, 10px 10px;
-  background-position: 0 0, 5px 5px;
-  -webkit-mask-image: linear-gradient(135deg, #000 45%, rgba(0,0,0,0.35));
-  mask-image: linear-gradient(135deg, #000 45%, rgba(0,0,0,0.35));
-}
-.specimen--pbr {
-  background:
-    radial-gradient(circle at 26% 28%, var(--glow), transparent 45%),
-    linear-gradient(140deg, var(--surface-3), var(--surface) 45%, var(--bg-deep));
-}
-.specimen--pbr::before {
-  content: ""; position: absolute; inset: 0;
-  background-image: var(--noise); background-size: 120px 120px; opacity: 0.65; mix-blend-mode: overlay;
-}
-.specimen--pbr::after {
-  content: ""; position: absolute; left: -20%; top: 40%; width: 140%; height: 18px;
-  background: linear-gradient(90deg, transparent, var(--clearcoat), transparent);
-  transform: rotate(-18deg); filter: blur(4px);
-}
-.specimen--clearcoat {
-  background: linear-gradient(150deg, var(--surface-3), var(--surface) 52%, var(--surface-2));
-}
-.specimen--clearcoat::before {
-  content: ""; position: absolute; inset: 0;
-  background: linear-gradient(115deg, color-mix(in srgb, var(--clearcoat) 190%, transparent) 0 18%, transparent 18.5% 100%);
-}
-.specimen--clearcoat::after {
-  content: ""; position: absolute; right: 12px; bottom: 12px; width: 32px; height: 32px;
-  border-radius: 50%; border: 1px solid var(--clearcoat);
-  background: radial-gradient(circle at 34% 26%, var(--clearcoat), transparent 46%);
-}
-.specimen--reflection {
-  background:
-    linear-gradient(180deg, transparent 0 48%, var(--rule) 48% 49%, transparent 49%),
-    linear-gradient(180deg, var(--bg-deep) 0 48%, var(--surface) 49% 100%);
-}
-.specimen--reflection::before {
-  content: "gprobe"; position: absolute; left: 9px; top: 15px;
-  font-family: var(--font-display); font-weight: 800; font-size: 17px; letter-spacing: -0.05em;
-  line-height: 1; color: var(--ink); text-transform: lowercase;
-}
-.specimen--reflection::after {
-  content: "gprobe"; position: absolute; left: 9px; top: 36px;
-  font-family: var(--font-display); font-weight: 800; font-size: 17px; letter-spacing: -0.05em;
-  line-height: 1; color: var(--accent); text-transform: lowercase;
-  transform: scaleY(-1);
-  -webkit-mask-image: linear-gradient(180deg, rgba(0,0,0,0.7), transparent 82%);
-  mask-image: linear-gradient(180deg, rgba(0,0,0,0.7), transparent 82%);
-}
-.specimen--bloom { background: radial-gradient(circle at 50% 52%, var(--bg-deep) 0 32%, transparent 72%); }
-.specimen--bloom::before {
-  content: ""; position: absolute; left: 50%; top: 50%; width: 15px; height: 15px;
-  transform: translate(-50%, -50%); border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 22%, transparent), 0 0 20px 7px var(--glow), 0 0 42px 14px var(--glow-2);
-}
-.specimen--volumetric { background: var(--bg-deep); }
-.specimen--volumetric::before {
-  content: ""; position: absolute; inset: -35%;
-  background: conic-gradient(from 205deg at 26% 0%, transparent 0deg, var(--glow) 12deg, transparent 25deg, transparent 41deg, var(--glow-2) 54deg, transparent 68deg);
-  filter: blur(7px);
-}
-.specimen--grading {
-  background: linear-gradient(90deg, #eee9df 0 33.33%, #171a1e 33.33% 66.66%, #0c2f74 66.66% 100%);
-}
-.specimen--grading::before {
-  content: ""; position: absolute; left: 10px; right: 10px; bottom: 10px; height: 5px;
-  background: linear-gradient(90deg, #df451b, #d7ff45, #ffd43b);
-  border: 1px solid rgba(0,0,0,0.2);
-}
-.specimen--grading::after {
-  content: ""; position: absolute; left: 12px; top: 13px; width: 18px; height: 18px;
-  border-radius: 50%; background: #0e6654; border: 1px solid rgba(255,255,255,0.35);
-}
-.material-name {
-  font-family: var(--font-display); font-weight: 700; font-size: 11.5px;
-  line-height: 1.25; letter-spacing: -0.01em; color: var(--ink);
-}
-.material-sub {
-  margin-top: auto; font-family: var(--font-mono); font-size: 8px;
-  letter-spacing: 0.07em; text-transform: uppercase; color: var(--muted);
-}
-.material-note {
-  margin: 17px 0 0; padding: 11px 14px;
-  display: flex; align-items: baseline; gap: 12px;
-  border-left: 2px solid var(--accent); background: var(--bg);
-  color: var(--ink-soft); font-size: 12.5px; line-height: 1.6;
-}
-.material-note-label {
-  flex-shrink: 0; font-family: var(--font-mono); font-size: 9px; font-weight: 700;
-  letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent-deep);
 }
 
 /* ---------- docs layout ---------- */
@@ -931,10 +774,6 @@ kbd {
 .sidebar-backdrop { display: none; }
 
 /* ---------- responsive ---------- */
-@media (max-width: 1240px) {
-  .material-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .material-card { min-height: 164px; }
-}
 @media (max-width: 1080px) {
   .docs-shell { grid-template-columns: minmax(0, 1fr); padding-top: 28px; }
   .sidebar {
@@ -963,7 +802,6 @@ kbd {
   .hero-wordmark { right: -10px; opacity: 0.2; }
 }
 @media (max-width: 820px) {
-  .material-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .footer-grid { grid-template-columns: 1fr 1fr; }
   .footer-grid > div:first-child { grid-column: 1 / -1; }
 }
@@ -982,8 +820,6 @@ kbd {
   .hero-actions { gap: 8px; }
   .text-link { margin-left: 0; width: 100%; padding-top: 2px; }
   .hero-wordmark { display: none; }
-  .material-grid { gap: 8px; }
-  .material-note { flex-direction: column; gap: 5px; }
   .readme { font-size: 15px; }
   .readme h2 { margin-top: 54px; padding-top: 22px; }
   .readme p:first-child { padding-left: 12px; font-size: 1rem; }
@@ -999,9 +835,6 @@ kbd {
   .lattice-overlay { font-size: 7.5px; }
   .lattice-readout { max-width: 66%; font-size: 9px; }
   .menu-toggle > span:last-child { display: none; }
-  .material-grid { grid-template-columns: 1fr; }
-  .material-card { min-height: 150px; }
-  .specimen { height: 82px; }
   .heading-anchor { opacity: 0.45; transform: none; }
   .to-top { right: 14px; bottom: 14px; width: 38px; height: 38px; }
 }
