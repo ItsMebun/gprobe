@@ -16,12 +16,12 @@
     return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   }
   function scrollToEl(el, offset) {
-    if (!el) return;
     var behavior = reduceMotion ? 'auto' : 'smooth';
     if (offset === 0) {
       window.scrollTo({ top: 0, behavior: behavior });
       return;
     }
+    if (!el) return;
     el.scrollIntoView({ behavior: behavior, block: 'start' });
   }
 
@@ -56,30 +56,6 @@
     document.body.removeChild(ta);
     return ok;
   }
-
-  /* ---------- color themes ---------- */
-  var GRADES = ['paper', 'studio', 'blueprint'];
-  var GRADE_META = { paper: '#eee9df', studio: '#101214', blueprint: '#08245e' };
-  var gradeButtons = $$('[data-grade-set]');
-  function applyGrade(name, persist) {
-    if (GRADES.indexOf(name) === -1) name = 'paper';
-    root.setAttribute('data-grade', name);
-    gradeButtons.forEach(function (btn) {
-      btn.setAttribute('aria-pressed', btn.getAttribute('data-grade-set') === name ? 'true' : 'false');
-    });
-    var meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute('content', GRADE_META[name]);
-    if (persist) {
-      try { localStorage.setItem('gprobe-grade', name); } catch (e) {}
-    }
-    window.dispatchEvent(new CustomEvent('gprobe-grade', { detail: name }));
-  }
-  gradeButtons.forEach(function (btn) {
-    btn.addEventListener('click', function () {
-      applyGrade(btn.getAttribute('data-grade-set'), true);
-    });
-  });
-  applyGrade(root.getAttribute('data-grade') || 'paper', false);
 
   /* ---------- 2D token lattice ---------- */
   var canvas = $('#lattice-canvas');
@@ -329,7 +305,6 @@
     } else {
       window.addEventListener('resize', resize);
     }
-    window.addEventListener('gprobe-grade', function () { draw(); });
     lattice = { resize: resize, draw: draw };
     resize();
     if (seedLabel) seedLabel.textContent = hexSeed(state.seed);

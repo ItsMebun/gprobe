@@ -378,24 +378,14 @@ def build_toc_html(toc: list[dict]) -> str:
 
 
 SHELL_TOP = """<!doctype html>
-<html lang="en" data-grade="paper">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="gprobe — structural code retrieval engine: clone search, relational patterns, fix-sibling patch search, proof-carrying evidence graph, and optional zword binary lens.">
-  <meta name="theme-color" content="#eee9df">
+  <meta name="theme-color" content="#101214">
   <title>gprobe — Structural Retrieval Engine</title>
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
-  <script>
-    (function () {
-      try {
-        var g = localStorage.getItem('gprobe-grade');
-        if (g === 'paper' || g === 'studio' || g === 'blueprint') {
-          document.documentElement.setAttribute('data-grade', g);
-        }
-      } catch (e) {}
-    })();
-  </script>
   <link rel="stylesheet" href="assets/site.css">
 </head>
 <body>
@@ -428,12 +418,6 @@ SHELL_TOP = """<!doctype html>
         <kbd data-shortcut-hint>Ctrl K</kbd>
       </button>
 
-      <div class="grade-picker" role="group" aria-label="Color theme">
-        <button class="grade-swatch grade-swatch--paper" type="button" data-grade-set="paper" aria-pressed="true" title="Theme: Paper"><span class="sr-only">Paper theme</span></button>
-        <button class="grade-swatch grade-swatch--studio" type="button" data-grade-set="studio" aria-pressed="false" title="Theme: Studio"><span class="sr-only">Studio theme</span></button>
-        <button class="grade-swatch grade-swatch--blueprint" type="button" data-grade-set="blueprint" aria-pressed="false" title="Theme: Blueprint"><span class="sr-only">Blueprint theme</span></button>
-      </div>
-
       <a class="top-github" href="https://github.com/ItsMebun/gprobe" target="_blank" rel="noopener noreferrer" aria-label="gprobe on GitHub">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 .5a12 12 0 0 0-3.8 23.4c.6.1.8-.3.8-.6v-2.2c-3.3.7-4-1.6-4-1.6-.6-1.4-1.4-1.8-1.4-1.8-1.1-.7.1-.7.1-.7 1.2.1 1.9 1.3 1.9 1.3 1.1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.4-5.5-6.1 0-1.3.5-2.4 1.3-3.2-.1-.3-.6-1.6.1-3.2 0 0 1-.3 3.3 1.3a11.5 11.5 0 0 1 6 0C17.4 5.2 18.4 5.5 18.4 5.5c.7 1.6.2 2.9.1 3.2.8.8 1.3 1.9 1.3 3.2 0 4.7-2.8 5.8-5.5 6.1.4.4.8 1.1.8 2.3v3.5c0 .3.2.7.8.6A12 12 0 0 0 12 .5Z"/></svg>
       </a>
@@ -453,7 +437,7 @@ SHELL_TOP = """<!doctype html>
 
       <div class="hero-inner">
       <div class="hero-copy">
-        <p class="eyebrow"><span class="status-dot" aria-hidden="true"></span> v1.10 · Goose native · Linux/POSIX</p>
+        <p class="eyebrow">v1.10 · Goose native · Linux/POSIX</p>
         <h1 id="hero-title">Find the code that <em>looks like</em> this.</h1>
         <p class="hero-lead">gprobe matches code by <strong>token structure</strong> — exact copies, renamed copies, and close partial clones — then ranks them by shape and literal similarity. A single native binary with a persistent index, relational patterns, fix-sibling review, and a proof-carrying evidence graph that can read binaries through optional <code>zword</code>.</p>
         <div class="hero-actions">

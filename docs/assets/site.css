@@ -1,7 +1,7 @@
 /* gprobe README site — no frameworks, no external fonts, no trackers. */
 
 :root {
-  color-scheme: light;
+  color-scheme: dark;
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
   --font-display: "Helvetica Neue", "Avenir Next", "Segoe UI", Arial, sans-serif;
   --font-serif: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif;
@@ -9,40 +9,6 @@
   --max-width: 1480px;
   --radius: 3px;
   --noise: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180' viewBox='0 0 180 180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.86' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23n)' opacity='0.5'/%3E%3C/svg%3E");
-}
-
-html[data-grade="paper"] {
-  color-scheme: light;
-  --bg: #eee9df;
-  --bg-deep: #e3dccd;
-  --surface: #f7f3ea;
-  --surface-2: #e8e1d4;
-  --surface-3: #d9d0bf;
-  --ink: #181613;
-  --ink-soft: #37332d;
-  --muted: #6a6358;
-  --rule: #ccc3b3;
-  --rule-strong: #a99e8b;
-  --accent: #df451b;
-  --accent-deep: #ad2f0b;
-  --accent-ink: #fff8ef;
-  --accent-2: #0e6654;
-  --link: #ad2f0b;
-  --glow: rgba(223, 69, 27, 0.27);
-  --glow-2: rgba(14, 102, 84, 0.16);
-  --selection: #ffd6b3;
-  --code-bg: #171512;
-  --code-head: #221f1a;
-  --code-ink: #f2ece0;
-  --code-muted: #9d9587;
-  --shadow: rgba(24, 22, 19, 0.16);
-  --grid-line: rgba(24, 22, 19, 0.075);
-  --sheen: rgba(255, 255, 255, 0.28);
-  --grain-opacity: 0.075;
-}
-
-html[data-grade="studio"] {
-  color-scheme: dark;
   --bg: #101214;
   --bg-deep: #0a0b0d;
   --surface: #171a1e;
@@ -71,36 +37,6 @@ html[data-grade="studio"] {
   --grain-opacity: 0.055;
 }
 
-html[data-grade="blueprint"] {
-  color-scheme: dark;
-  --bg: #08245e;
-  --bg-deep: #061a45;
-  --surface: #0c2f74;
-  --surface-2: #123c8c;
-  --surface-3: #1847a1;
-  --ink: #edf5ff;
-  --ink-soft: #c8dbf5;
-  --muted: #9ab7e4;
-  --rule: #345fae;
-  --rule-strong: #5c84cf;
-  --accent: #ffd43b;
-  --accent-deep: #eaba27;
-  --accent-ink: #061a45;
-  --accent-2: #7ce3ff;
-  --link: #ffd43b;
-  --glow: rgba(124, 227, 255, 0.26);
-  --glow-2: rgba(255, 212, 59, 0.16);
-  --selection: #24509f;
-  --code-bg: #051437;
-  --code-head: #0b2254;
-  --code-ink: #eff6ff;
-  --code-muted: #8eaad9;
-  --shadow: rgba(0, 0, 0, 0.38);
-  --grid-line: rgba(237, 245, 255, 0.075);
-  --sheen: rgba(255, 255, 255, 0.18);
-  --grain-opacity: 0.065;
-}
-
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
 html { scroll-behavior: smooth; scroll-padding-top: 92px; -webkit-text-size-adjust: 100%; }
@@ -125,10 +61,8 @@ body::after {
   background-image: var(--noise);
   background-size: 180px 180px;
   opacity: var(--grain-opacity);
-  mix-blend-mode: multiply;
+  mix-blend-mode: screen;
 }
-html[data-grade="studio"] body::after,
-html[data-grade="blueprint"] body::after { mix-blend-mode: screen; }
 ::selection { background: var(--selection); color: var(--ink); }
 a { color: var(--link); }
 button, input { font: inherit; }
@@ -223,21 +157,6 @@ kbd {
   background: var(--bg); color: var(--muted);
   font-family: var(--font-mono); font-size: 9px; line-height: 1; letter-spacing: 0.02em;
 }
-.grade-picker {
-  display: inline-flex; align-items: center; gap: 4px;
-  height: 36px; padding: 0 5px;
-  border: 1px solid var(--rule); border-radius: 2px; background: var(--surface);
-}
-.grade-swatch {
-  width: 17px; height: 17px; padding: 0; border-radius: 50%;
-  border: 1px solid rgba(0, 0, 0, 0.25); cursor: pointer;
-  transition: transform 0.15s ease, box-shadow 0.15s ease;
-}
-.grade-swatch:hover { transform: scale(1.12); }
-.grade-swatch[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--bg), 0 0 0 3.5px var(--accent); }
-.grade-swatch--paper { background: linear-gradient(135deg, #f7f3ea 50%, #df451b 50%); }
-.grade-swatch--studio { background: linear-gradient(135deg, #171a1e 50%, #d7ff45 50%); }
-.grade-swatch--blueprint { background: linear-gradient(135deg, #0c2f74 50%, #ffd43b 50%); }
 .top-github {
   display: inline-flex; align-items: center; justify-content: center;
   width: 36px; height: 36px; border: 1px solid transparent; border-radius: 2px;
@@ -304,16 +223,6 @@ kbd {
   margin: 0;
   font-family: var(--font-mono); font-size: 10px; font-weight: 600;
   letter-spacing: 0.13em; text-transform: uppercase; color: var(--accent-deep);
-}
-.status-dot {
-  display: inline-block; width: 7px; height: 7px; margin-right: 7px;
-  border-radius: 50%; background: var(--accent-2);
-  box-shadow: 0 0 0 3px var(--glow-2), 0 0 12px var(--glow-2);
-  animation: status-pulse 3.6s ease-in-out infinite;
-}
-@keyframes status-pulse {
-  0%, 100% { opacity: 0.72; }
-  50% { opacity: 1; }
 }
 .hero h1 {
   margin: 18px 0 22px; max-width: 12.5ch;
@@ -699,12 +608,12 @@ kbd {
   width: 42px; height: 42px; padding: 0;
   border: 1px solid var(--rule-strong); border-radius: 50%;
   background: var(--surface); color: var(--ink); cursor: pointer;
-  opacity: 0; transform: translateY(8px); pointer-events: none;
+  opacity: 0; visibility: hidden; transform: translateY(8px); pointer-events: none;
   box-shadow: 0 10px 28px -16px var(--shadow);
-  transition: opacity 0.2s ease, transform 0.2s ease, border-color 0.15s ease, box-shadow 0.15s ease, color 0.15s ease;
+  transition: opacity 0.2s ease, transform 0.2s ease, visibility 0.2s ease, border-color 0.15s ease, box-shadow 0.15s ease, color 0.15s ease;
 }
 .to-top svg { width: 18px; height: 18px; }
-.to-top.is-visible { opacity: 1; transform: none; pointer-events: auto; }
+.to-top.is-visible { opacity: 1; visibility: visible; transform: none; pointer-events: auto; }
 .to-top:hover { border-color: var(--accent); color: var(--accent); box-shadow: 0 0 24px -8px var(--glow); }
 
 .toast {
@@ -811,8 +720,6 @@ kbd {
   .search-trigger span, .search-trigger kbd { display: none; }
   .search-trigger { width: 36px; padding: 0; justify-content: center; }
   .top-actions { gap: 6px; }
-  .grade-picker { padding: 0 4px; gap: 3px; }
-  .grade-swatch { width: 15px; height: 15px; }
   .top-github { display: none; }
   .menu-toggle { padding: 0 8px; }
   .hero { padding-top: 38px; }
