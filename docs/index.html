@@ -27,6 +27,7 @@
     </a>
 
     <nav class="topnav" aria-label="Primary">
+      <a href="#before-after">Before / after</a>
       <a href="#content">Manual</a>
       <a href="#headless-evidence-graph-gprobegraphv1">Graph</a>
       <a href="#optional-zword-binary-lens-gprobezwordv1">Binary lens</a>
@@ -194,6 +195,138 @@
         </div>
         <p class="sr-only">Simulated OpenCode session: a user asks the agent to search query.ts with gprobe and show graph receipts. The agent calls gprobe_search, finds exact, renamed, and partial matches, then calls gprobe_graph and reports two edges with deterministic receipts.</p>
       </div>
+      </div>
+    </section>
+
+    <section class="compare" id="before-after" aria-labelledby="compare-title">
+      <div class="compare-inner">
+        <div class="compare-head">
+          <div>
+            <p class="eyebrow">Before / after</p>
+            <h2 id="compare-title" class="compare-title">Same logic.<br>Different names.<br><span>Only gprobe finds both.</span></h2>
+          </div>
+          <div class="compare-head-copy">
+            <p class="compare-lead">Text search matches the exact words you type. gprobe compares <strong>token structure</strong> instead — so a renamed copy still lights up, with a similarity score and a deterministic receipt.</p>
+            <a class="text-link compare-jump" href="#content">See the full manual <span aria-hidden="true">↓</span></a>
+          </div>
+        </div>
+
+        <div class="compare-demo" id="compare-demo" data-compare-demo role="region" aria-label="Animated before and after comparison of text search and gprobe structural search">
+          <div class="compare-topbar">
+            <div class="compare-brand" aria-hidden="true">
+              <span class="compare-logo">
+                <svg viewBox="0 0 20 20"><rect x="2.5" y="4" width="6" height="12" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M9.5 10h2.5M12 10l-1.3-1.3M12 10l-1.3 1.3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/><rect x="13.5" y="4" width="4" height="12" rx="1.5" fill="currentColor"/></svg>
+              </span>
+              <span class="compare-brand-name">before / after</span>
+              <span class="compare-brand-sep">/</span>
+              <span class="compare-brand-tag">same logic · renamed</span>
+            </div>
+            <div class="agent-controls compare-controls" data-compare-controls>
+              <button class="agent-ctrl" type="button" data-compare-toggle aria-label="Pause comparison" title="Pause comparison">
+                <svg class="agent-icon agent-icon--pause" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3.5v9M11 3.5v9" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
+                <svg class="agent-icon agent-icon--play" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3.5 12 8l-7 4.5z" fill="currentColor"/></svg>
+              </button>
+              <button class="agent-ctrl" type="button" data-compare-replay aria-label="Replay comparison" title="Replay comparison">
+                <svg class="agent-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.6-3.7M13 2.8v3h-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="compare-steps" aria-hidden="true">
+            <span class="compare-step is-done" data-compare-step="1"><b>01</b><span>Query</span></span>
+            <span class="compare-step is-done" data-compare-step="2"><b>02</b><span>Text search</span></span>
+            <span class="compare-step is-done" data-compare-step="3"><b>03</b><span>gprobe</span></span>
+          </div>
+
+          <div class="compare-stage" aria-hidden="true">
+            <div class="compare-query">
+              <span class="compare-query-label">You have</span>
+              <span class="compare-query-field"><code class="compare-query-code" data-compare-query>function totalPrice(items) { ... }</code><span class="compare-caret" data-compare-caret></span></span>
+            </div>
+
+            <div class="compare-panels">
+              <div class="compare-panel compare-panel--before is-done" data-compare-panel="before">
+                <div class="compare-panel-head">
+                  <div>
+                    <span class="compare-kicker">Before</span>
+                    <h3>Traditional text search</h3>
+                  </div>
+                  <span class="compare-verdict compare-verdict--miss" data-compare-verdict="before">missed 1 copy</span>
+                </div>
+                <div class="compare-searchbar">
+                  <span class="compare-search-icon"><svg viewBox="0 0 20 20"><circle cx="8.5" cy="8.5" r="5.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="m13 13 4 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"/></svg></span>
+                  <code class="compare-search-term">"totalPrice"</code>
+                  <span class="compare-search-count" data-compare-count="before">1 of 2 files</span>
+                </div>
+                <div class="compare-files">
+                  <div class="compare-file is-match" data-compare-file="before-original">
+                    <div class="compare-file-head">
+                      <span class="compare-file-name">src/cart.ts</span>
+                      <span class="compare-file-badge" data-compare-file-badge="before-original">1 match</span>
+                    </div>
+                    <pre><code>function <mark class="lit-hit">totalPrice</mark>(items) {
+  return items.reduce((a, b) =&gt; a + b.price, 0);
+}</code></pre>
+                  </div>
+                  <div class="compare-file is-miss" data-compare-file="before-renamed">
+                    <div class="compare-file-head">
+                      <span class="compare-file-name">src/order.ts</span>
+                      <span class="compare-file-badge" data-compare-file-badge="before-renamed">0 literal matches</span>
+                    </div>
+                    <pre><code>function computeTotal(entries) {
+  return entries.reduce((a, b) =&gt; a + b.cost, 0);
+}</code></pre>
+                  </div>
+                </div>
+                <p class="compare-explain" data-compare-explain="before">The renamed copy has the same logic, but none of the words you searched for. Literal search stops at <strong>1 of 2 files</strong>.</p>
+              </div>
+
+              <div class="compare-panel compare-panel--after is-done" data-compare-panel="after">
+                <div class="compare-panel-head">
+                  <div>
+                    <span class="compare-kicker">After</span>
+                    <h3>gprobe structural search</h3>
+                  </div>
+                  <span class="compare-verdict compare-verdict--found" data-compare-verdict="after">found both</span>
+                </div>
+                <div class="compare-searchbar">
+                  <span class="compare-search-icon"><svg viewBox="0 0 20 20"><rect x="2.5" y="2.5" width="6" height="6" rx="1" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="11.5" y="2.5" width="6" height="6" rx="1" fill="currentColor"/><rect x="2.5" y="11.5" width="6" height="6" rx="1" fill="currentColor"/><path d="M11.5 14.5h6M14.5 11.5v6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/></svg></span>
+                  <span class="compare-shape">
+                    <i>fn</i><i class="is-id">id</i><i>(</i><i class="is-id">id</i><i>)</i><i>{</i><i>return</i><i class="is-id">id</i><i>.</i><i class="is-id">id</i><i>(</i><i class="is-id">…</i><i>)</i><i>}</i>
+                  </span>
+                  <span class="compare-search-count" data-compare-count="after">2 of 2 files</span>
+                </div>
+                <div class="compare-files">
+                  <div class="compare-file is-match" data-compare-file="after-original">
+                    <div class="compare-file-head">
+                      <span class="compare-file-name">src/cart.ts</span>
+                      <span class="compare-file-badge" data-compare-file-badge="after-original">1.0000 exact</span>
+                    </div>
+                    <pre><code><mark class="shape-hit">function</mark> totalPrice(items) {
+  <mark class="shape-hit">return</mark> items.reduce((a, b) <mark class="shape-hit">=&gt;</mark> a <mark class="shape-hit">+</mark> b.price, 0);
+}</code></pre>
+                  </div>
+                  <div class="compare-file is-match" data-compare-file="after-renamed">
+                    <div class="compare-file-head">
+                      <span class="compare-file-name">src/order.ts</span>
+                      <span class="compare-file-badge" data-compare-file-badge="after-renamed">0.9350 · renamed</span>
+                    </div>
+                    <pre><code><mark class="shape-hit">function</mark> computeTotal(entries) {
+  <mark class="shape-hit">return</mark> entries.reduce((a, b) <mark class="shape-hit">=&gt;</mark> a <mark class="shape-hit">+</mark> b.cost, 0);
+}</code></pre>
+                  </div>
+                </div>
+                <p class="compare-explain" data-compare-explain="after">Names changed, token structure did not. Both files match — the renamed copy at <strong>0.9350</strong>, with a deterministic receipt.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="compare-foot">
+            <span class="compare-foot-note">Illustrative example · identifiers renamed, logic unchanged</span>
+            <span class="compare-state" data-compare-state>complete</span>
+          </div>
+        </div>
+        <p class="sr-only">Before and after comparison: you have a function named totalPrice. Traditional text search for "totalPrice" finds only the original file and misses a copy where the function is renamed computeTotal. gprobe structural search reports both files: the original at 1.0000 and the renamed copy at 0.9350 with a receipt.</p>
       </div>
     </section>
 

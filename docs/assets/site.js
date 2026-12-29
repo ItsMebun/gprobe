@@ -276,6 +276,237 @@
     }
   }
 
+  /* ---------- before/after comparison demo ---------- */
+  var compareDemo = $('[data-compare-demo]');
+  if (compareDemo) initCompareDemo(compareDemo);
+
+  function initCompareDemo(demo) {
+    var QUERY = 'function totalPrice(items) { ... }';
+    var T = {
+      typeStart: 250,
+      typeEnd: 1900,
+      textScanStart: 2050,
+      textOriginalHit: 2700,
+      textRenamedMiss: 3300,
+      textVerdict: 3550,
+      gprobeScanStart: 4300,
+      gprobeOriginalHit: 4950,
+      gprobeRenamedHit: 5500,
+      gprobeVerdict: 6000,
+      holdEnd: 12200
+    };
+
+    var queryEl = $('[data-compare-query]', demo);
+    var stateEl = $('[data-compare-state]', demo);
+    var controls = $('[data-compare-controls]', demo);
+    var toggleBtn = $('[data-compare-toggle]', demo);
+    var replayBtn = $('[data-compare-replay]', demo);
+    var step1 = $('[data-compare-step="1"]', demo);
+    var step2 = $('[data-compare-step="2"]', demo);
+    var step3 = $('[data-compare-step="3"]', demo);
+    var panels = {
+      before: $('[data-compare-panel="before"]', demo),
+      after: $('[data-compare-panel="after"]', demo)
+    };
+    var files = {
+      beforeOriginal: $('[data-compare-file="before-original"]', demo),
+      beforeRenamed: $('[data-compare-file="before-renamed"]', demo),
+      afterOriginal: $('[data-compare-file="after-original"]', demo),
+      afterRenamed: $('[data-compare-file="after-renamed"]', demo)
+    };
+    var badges = {
+      beforeOriginal: $('[data-compare-file-badge="before-original"]', demo),
+      beforeRenamed: $('[data-compare-file-badge="before-renamed"]', demo),
+      afterOriginal: $('[data-compare-file-badge="after-original"]', demo),
+      afterRenamed: $('[data-compare-file-badge="after-renamed"]', demo)
+    };
+    var counts = {
+      before: $('[data-compare-count="before"]', demo),
+      after: $('[data-compare-count="after"]', demo)
+    };
+    var verdicts = {
+      before: $('[data-compare-verdict="before"]', demo),
+      after: $('[data-compare-verdict="after"]', demo)
+    };
+    var explains = {
+      before: $('[data-compare-explain="before"]', demo),
+      after: $('[data-compare-explain="after"]', demo)
+    };
+
+    var playing = !reduceMotion;
+    var visible = true;
+    var elapsed = 0;
+    var rafId = 0;
+    var lastTs = 0;
+    var lastElapsed = -1;
+    var shown = {};
+    var texts = {};
+
+    function setVisible(el, key, isVisible) {
+      if (!el || shown[key] === isVisible) return false;
+      shown[key] = isVisible;
+      el.hidden = !isVisible;
+      if (isVisible) {
+        el.classList.remove('is-in');
+        void el.offsetWidth;
+        el.classList.add('is-in');
+      } else {
+        el.classList.remove('is-in');
+      }
+      return true;
+    }
+    function setClass(el, key, className, active) {
+      if (!el || shown[key] === active) return false;
+      shown[key] = active;
+      el.classList.toggle(className, active);
+      return true;
+    }
+    function setText(el, key, value) {
+      if (!el || texts[key] === value) return false;
+      texts[key] = value;
+      el.textContent = value;
+      return true;
+    }
+    function setStep(el, key, active, done) {
+      var changed = false;
+      changed = setClass(el, key + ':active', 'is-active', active) || changed;
+      changed = setClass(el, key + ':done', 'is-done', done) || changed;
+      return changed;
+    }
+    function typedCount(text, now, start, end) {
+      if (now < start) return 0;
+      if (now >= end) return text.length;
+      return Math.floor(((now - start) / (end - start)) * text.length);
+    }
+
+    function render(now) {
+      if (lastElapsed === -1 || now < lastElapsed) {
+        shown = {};
+        texts = {};
+      }
+      lastElapsed = now;
+
+      var typed = typedCount(QUERY, now, T.typeStart, T.typeEnd);
+      setText(queryEl, 'query', QUERY.slice(0, typed));
+
+      var beforeActive = now >= T.textScanStart && now < T.textVerdict;
+      var beforeDone = now >= T.textVerdict;
+      var afterActive = now >= T.gprobeScanStart && now < T.gprobeVerdict;
+      var afterDone = now >= T.gprobeVerdict;
+
+      setClass(panels.before, 'beforePanel:active', 'is-active', beforeActive);
+      setClass(panels.before, 'beforePanel:done', 'is-done', beforeDone);
+      setClass(panels.after, 'afterPanel:active', 'is-active', afterActive);
+      setClass(panels.after, 'afterPanel:done', 'is-done', afterDone);
+
+      setStep(step1, 'step1', now < T.typeEnd, now >= T.typeEnd);
+      setStep(step2, 'step2', now >= T.textScanStart && now < T.textVerdict, now >= T.textVerdict);
+      setStep(step3, 'step3', now >= T.gprobeScanStart && now < T.gprobeVerdict, now >= T.gprobeVerdict);
+
+      var beforeOriginalHit = now >= T.textOriginalHit;
+      var beforeRenamedMiss = now >= T.textRenamedMiss;
+      setClass(files.beforeOriginal, 'beforeOriginal', 'is-match', beforeOriginalHit);
+      setClass(files.beforeRenamed, 'beforeRenamed', 'is-miss', beforeRenamedMiss);
+      setText(badges.beforeOriginal, 'badgeBeforeOriginal', beforeOriginalHit ? '1 match' : 'pending');
+      setText(badges.beforeRenamed, 'badgeBeforeRenamed', beforeRenamedMiss ? '0 literal matches' : 'pending');
+
+      var afterOriginalHit = now >= T.gprobeOriginalHit;
+      var afterRenamedHit = now >= T.gprobeRenamedHit;
+      setClass(files.afterOriginal, 'afterOriginal', 'is-match', afterOriginalHit);
+      setClass(files.afterRenamed, 'afterRenamed', 'is-match', afterRenamedHit);
+      setText(badges.afterOriginal, 'badgeAfterOriginal', afterOriginalHit ? '1.0000 exact' : 'pending');
+      setText(badges.afterRenamed, 'badgeAfterRenamed', afterRenamedHit ? '0.9350 · renamed' : 'pending');
+
+      var beforeCount = now < T.textScanStart ? 'queued' : (now < T.textVerdict ? 'scanning…' : '1 of 2 files');
+      var afterCount = now < T.gprobeScanStart ? 'queued' : (now < T.gprobeVerdict ? 'scanning…' : '2 of 2 files');
+      setText(counts.before, 'countBefore', beforeCount);
+      setText(counts.after, 'countAfter', afterCount);
+
+      setVisible(verdicts.before, 'verdictBefore', now >= T.textVerdict);
+      setVisible(explains.before, 'explainBefore', now >= T.textVerdict);
+      setVisible(verdicts.after, 'verdictAfter', now >= T.gprobeVerdict);
+      setVisible(explains.after, 'explainAfter', now >= T.gprobeVerdict);
+
+      var status;
+      if (now < T.typeStart) status = 'ready';
+      else if (now < T.typeEnd) status = 'typing';
+      else if (now < T.textScanStart) status = 'query ready';
+      else if (now < T.textVerdict) status = 'text search';
+      else if (now < T.gprobeScanStart) status = 'text search · 1 of 2';
+      else if (now < T.gprobeVerdict) status = 'gprobe · matching';
+      else status = 'complete';
+      setText(stateEl, 'state', status);
+    }
+
+    function frame(ts) {
+      if (!playing || !visible) { rafId = 0; lastTs = 0; return; }
+      if (!lastTs) lastTs = ts;
+      var delta = Math.min(120, ts - lastTs);
+      lastTs = ts;
+      elapsed += delta;
+      if (elapsed >= T.holdEnd) elapsed = 0;
+      render(elapsed);
+      rafId = window.requestAnimationFrame(frame);
+    }
+    function startLoop() {
+      if (reduceMotion || rafId) return;
+      lastTs = 0;
+      rafId = window.requestAnimationFrame(frame);
+    }
+    function stopLoop() {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      rafId = 0;
+      lastTs = 0;
+    }
+    function syncControls() {
+      demo.classList.toggle('is-paused', !playing);
+      if (toggleBtn) {
+        var label = playing ? 'Pause comparison' : 'Resume comparison';
+        toggleBtn.setAttribute('aria-label', label);
+        toggleBtn.setAttribute('title', label);
+        toggleBtn.setAttribute('aria-pressed', playing ? 'false' : 'true');
+      }
+    }
+
+    if (reduceMotion) {
+      if (controls) controls.hidden = true;
+      demo.classList.add('is-paused');
+      return;
+    }
+
+    render(0);
+    syncControls();
+
+    if (toggleBtn) {
+      toggleBtn.addEventListener('click', function () {
+        playing = !playing;
+        if (playing) startLoop(); else stopLoop();
+        syncControls();
+      });
+    }
+    if (replayBtn) {
+      replayBtn.addEventListener('click', function () {
+        stopLoop();
+        elapsed = 0;
+        lastElapsed = -1;
+        playing = true;
+        render(0);
+        startLoop();
+        syncControls();
+      });
+    }
+
+    if ('IntersectionObserver' in window) {
+      new IntersectionObserver(function (entries) {
+        var entry = entries[0];
+        visible = !!(entry && entry.isIntersecting);
+        if (visible) startLoop(); else stopLoop();
+      }, { threshold: 0.12 }).observe(demo);
+    } else {
+      startLoop();
+    }
+  }
+
   /* ---------- copy code buttons ---------- */
   document.addEventListener('click', function (event) {
     var btn = event.target.closest ? event.target.closest('[data-copy-code]') : null;
