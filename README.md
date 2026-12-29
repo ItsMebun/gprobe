@@ -35,6 +35,7 @@ $ gprobe query tree --query query.ts --cache index.gpb --top 3
 - [Incremental index updates](#incremental-index-updates)
 - [Delta index sidecar](#delta-index-sidecar-v18)
 - [OpenCode integration](#opencode-integration)
+- [AI-agent setup prompts](#set-up-with-an-ai-agent-copy-paste-prompts)
 - [MCP stdio wrapper](#mcp-stdio-wrapper)
 - [Tests](#tests)
 - [Benchmarks](#benchmarks)
@@ -985,6 +986,35 @@ Copy it to `~/.config/opencode/plugins/gprobe.ts` (or a project's `.opencode/plu
 Registered tool: **`gprobe_search`** in namespace **`gprobe`**.
 
 Binary resolution: plugin option `binary` (passed via `ctx.options`, e.g. `{ "binary": "/path/to/gprobe" }`), else environment `GPROBE_BIN`, else `~/.local/bin/gprobe`. The plugin runs `gprobe` with structured argv via `execFile` (no shell), honors `context.signal` for cancellation, parses JSON stdout, verifies `schema === "gprobe.result.v1"` / `ok` / `matches` shape, and returns the JSON as tool content. CLI errors with `ok: false` are returned as structured JSON.
+
+### Set up with an AI agent (copy-paste prompts)
+
+Paste one of these prompts into an OpenCode chat that can run shell commands. The agent will check prerequisites, run the commands, and report what it installed. Reload or restart OpenCode afterward so the plugin loads; the tools appear as `gprobe_search` and `gprobe_graph`.
+
+**1. Full setup from scratch (machine-wide)**
+
+```text
+Set up gprobe from https://github.com/ItsMebun/gprobe on this machine for OpenCode, following its README. Check for git, python3, make, a C compiler, and Goose (goose --version). If Goose is missing, install an official Goose release under ~/.local/bin or build it from source; ask me before any command that needs sudo. Clone gprobe to ~/gprobe (do not overwrite an existing checkout without asking), then run goose check gprobe.goose, goose build gprobe.goose, python3 tests/run_tests.py, and make install. make install must place the binary at ~/.local/bin/gprobe and the OpenCode plugin at ~/.config/opencode/plugins/gprobe.ts. Verify gprobe version works and ~/.local/bin is on PATH. Do not install optional zword or modify system-wide files unless I ask. Report installed paths, the test result, and remind me to restart/reload OpenCode so the gprobe_search and gprobe_graph tools appear.
+```
+
+**2. Add gprobe to an existing OpenCode project (project-scoped plugin)**
+
+```text
+Add gprobe to this OpenCode project using a project-scoped plugin. Locate a local gprobe checkout or clone https://github.com/ItsMebun/gprobe to a directory outside my project (ask before overwriting any existing checkout), so you have opencode-plugin/index.ts. Use the gprobe binary from GPROBE_BIN or ~/.local/bin/gprobe; if neither exists, build it in that checkout with goose check gprobe.goose and goose build gprobe.goose (ask me for help if Goose is missing) and install it to ~/.local/bin with make install. Copy opencode-plugin/index.ts to .opencode/plugins/gprobe.ts in this project; if that file already exists, back it up and ask me before replacing it. OpenCode auto-discovers the plugin, so do not edit opencode.jsonc. Verify the plugin file and binary exist and are readable/executable. Do not modify files outside this project or system-wide configuration. Report what you changed and remind me to reload/restart OpenCode and confirm the gprobe_search and gprobe_graph tools are available.
+```
+
+**3. Optional zword binary lens**
+
+```text
+Enable and verify the optional zword binary lens for gprobe. zword is external and must not be vendored. Check zword --version and ZWORD_BIN; gprobe requires zword 0.2.x with patch >= 0.2.6 and the read-only analysis commands listed in the gprobe README. If no compatible zword is installed, download an official prebuilt release for this OS/architecture from https://github.com/sai2fast/zword and put the binary at ~/.local/bin/zword or ~/zword-bin/zword (ask before building from source or using sudo). Set ZWORD_BIN to its path or ensure it is on PATH. Run gprobe zword status and verify status is ready, the version is compatible, and required capabilities are true. If I have not given you a test root, query file, and binary, ask me for them, then smoke-test with gprobe query ROOT --query FILE --binary BINARY --bounded-engine --max-functions 5 and confirm partial/incomplete analysis is reported accurately and no_evidence is not written. Do not enable graph persistence or change system-wide configuration unless I ask.
+```
+
+Tips:
+
+- Run the prompt from the directory where you want the agent to work; review each command it proposes if you are cautious about installs.
+- The project-scoped prompt still needs a working `gprobe` executable (`GPROBE_BIN` or `~/.local/bin/gprobe`); it only avoids the global OpenCode plugin install.
+- The zword prompt is optional and independent: gprobe source search, patch, and graph workflows work without zword.
+- If the agent gets stuck, point it to the [Build from source](#build-from-source), [Install](#install), [OpenCode integration](#opencode-integration), and [MCP stdio wrapper](#mcp-stdio-wrapper) sections of this README.
 
 ### Input schema
 
