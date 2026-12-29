@@ -43,6 +43,80 @@ def plain_inline(text: str) -> str:
     return html.unescape(text).strip()
 
 
+PIXEL_FONT = {
+    "A": ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
+    "C": ["01110", "10001", "10000", "10000", "10000", "10001", "01110"],
+    "D": ["11110", "10001", "10001", "10001", "10001", "10001", "11110"],
+    "E": ["11111", "10000", "10000", "11110", "10000", "10000", "11111"],
+    "F": ["11111", "10000", "10000", "11110", "10000", "10000", "10000"],
+    "H": ["10001", "10001", "10001", "11111", "10001", "10001", "10001"],
+    "I": ["01110", "00100", "00100", "00100", "00100", "00100", "01110"],
+    "K": ["10001", "10010", "10100", "11000", "10100", "10010", "10001"],
+    "L": ["10000", "10000", "10000", "10000", "10000", "10000", "11111"],
+    "N": ["10001", "11001", "10101", "10101", "10011", "10001", "10001"],
+    "O": ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
+    "S": ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
+    "T": ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
+    ".": ["00000", "00000", "00000", "00000", "00000", "00110", "00110"],
+}
+PIXEL_TITLE_LINES = (
+    ("FIND THE", "ink"),
+    ("CODE THAT", "ink"),
+    ("LOOKS LIKE", "accent"),
+    ("THIS.", "ink"),
+)
+
+
+def pixel_game_title() -> str:
+    """Render the hero phrase as original pixel-art SVG (no webfont needed)."""
+    unit = 6
+
+    def glyph_path(ch: str, col: int, row: int) -> str:
+        parts: list[str] = []
+        for r, glyph_row in enumerate(PIXEL_FONT[ch]):
+            c = 0
+            while c < len(glyph_row):
+                if glyph_row[c] == "1":
+                    end = c
+                    while end < len(glyph_row) and glyph_row[end] == "1":
+                        end += 1
+                    parts.append(
+                        f"M{(col + c) * unit} {(row + r) * unit}"
+                        f"h{(end - c) * unit}v{unit}h-{(end - c) * unit}z"
+                    )
+                    c = end
+                else:
+                    c += 1
+        return "".join(parts)
+
+    ink: list[str] = []
+    accent: list[str] = []
+    for line_index, (text, style) in enumerate(PIXEL_TITLE_LINES):
+        col = 0
+        row = line_index * 10
+        for ch in text:
+            if ch == " ":
+                col += 3
+                continue
+            path = glyph_path(ch, col, row)
+            (accent if style == "accent" else ink).append(path)
+            col += 4 if ch == "." else 6
+
+    ink_path = "".join(ink)
+    accent_path = "".join(accent)
+    all_paths = ink_path + accent_path
+    cursor_x = 6 + 30 * unit
+    cursor_y = 6 + 32 * unit
+    return f"""<svg class="pixel-title" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 354 240" width="354" height="240" aria-hidden="true" focusable="false">
+            <g transform="translate(12 12)" class="pixel-title__shadow"><path d="{all_paths}"/></g>
+            <g transform="translate(6 6)">
+              <path class="pixel-title__ink" d="{ink_path}"/>
+              <path class="pixel-title__accent" d="{accent_path}"/>
+              <rect class="pixel-title__cursor" x="{cursor_x}" y="{cursor_y}" width="{2 * unit}" height="{5 * unit}"/>
+            </g>
+          </svg>"""
+
+
 def split_table_row(line: str) -> list[str]:
     line = line.strip()
     if line.startswith("|"):
@@ -439,7 +513,10 @@ SHELL_TOP = """<!doctype html>
       <div class="hero-inner">
       <div class="hero-copy">
         <p class="eyebrow">v1.10 · Goose native · Linux/POSIX</p>
-        <h1 id="hero-title">Find the code that <em>looks like</em> this.</h1>
+        <h1 id="hero-title" class="hero-title">
+          <span class="sr-only">Find the code that looks like this.</span>
+          <!--PIXEL_TITLE-->
+        </h1>
         <p class="hero-lead">gprobe matches code by <strong>token structure</strong> — exact copies, renamed copies, and close partial clones — then ranks them by shape and literal similarity. A single native binary with a persistent index, relational patterns, fix-sibling review, and a proof-carrying evidence graph that can read binaries through optional <code>zword</code>.</p>
         <div class="hero-actions">
           <a class="btn btn--primary" href="#content">Read the manual <span aria-hidden="true">↓</span></a>
@@ -675,7 +752,7 @@ def main() -> int:
     renderer = Renderer()
     body_html = renderer.render_blocks(prepared.splitlines())
     toc_html = build_toc_html(renderer.toc)
-    page = SHELL_TOP + toc_html + SHELL_MID + body_html + SHELL_BOTTOM
+    page = SHELL_TOP.replace("<!--PIXEL_TITLE-->", pixel_game_title()) + toc_html + SHELL_MID + body_html + SHELL_BOTTOM
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(page, encoding="utf-8")
     print(f"wrote {OUT.relative_to(ROOT)} ({len(page):,} bytes, {len(renderer.toc)} TOC entries)")
