@@ -39,18 +39,30 @@
 
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
-html { scroll-behavior: smooth; scroll-padding-top: 92px; -webkit-text-size-adjust: 100%; }
+html { background: var(--bg); scroll-behavior: smooth; scroll-padding-top: 92px; -webkit-text-size-adjust: 100%; }
 body {
+  position: relative;
   margin: 0;
   min-width: 320px;
-  background: var(--bg);
+  background: transparent;
   color: var(--ink-soft);
   font-family: var(--font-sans);
   font-size: 16px;
   line-height: 1.65;
   -webkit-font-smoothing: antialiased;
   overflow-x: hidden;
-  transition: background-color 0.22s ease, color 0.22s ease;
+}
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse at 50% 28%, transparent 34%, rgba(5, 7, 9, 0.55) 100%),
+    linear-gradient(180deg, rgba(8, 10, 12, 0.72) 0%, rgba(8, 10, 12, 0.82) 55%, rgba(8, 10, 12, 0.92) 100%),
+    url("anime-night-bg.svg") center 24% / cover no-repeat,
+    var(--bg);
 }
 body::after {
   content: "";
@@ -179,7 +191,11 @@ kbd {
 .hero {
   position: relative; overflow: hidden;
   border-bottom: 1px solid var(--rule);
-  background: linear-gradient(180deg, var(--bg) 0%, var(--bg-deep) 100%);
+  background:
+    linear-gradient(180deg, rgba(8, 10, 12, 0) 55%, rgba(10, 11, 13, 0.55) 100%),
+    linear-gradient(90deg, rgba(8, 10, 12, 0.86) 0%, rgba(8, 10, 12, 0.58) 44%, rgba(8, 10, 12, 0.28) 100%),
+    url("anime-night-bg.svg") center 35% / cover no-repeat,
+    var(--bg);
   padding: clamp(44px, 6.4vw, 84px) clamp(20px, 4vw, 56px) clamp(44px, 5.5vw, 68px);
 }
 .hero-grid {
