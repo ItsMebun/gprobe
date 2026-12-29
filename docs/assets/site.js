@@ -2,7 +2,6 @@
 (function () {
   'use strict';
 
-  var root = document.documentElement;
   var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   var $ = function (sel, ctx) { return (ctx || document).querySelector(sel); };
   var $$ = function (sel, ctx) { return Array.prototype.slice.call((ctx || document).querySelectorAll(sel)); };
@@ -57,257 +56,224 @@
     return ok;
   }
 
-  /* ---------- 2D token lattice ---------- */
-  var canvas = $('#lattice-canvas');
-  var readout = $('#lattice-readout');
-  var seedLabel = $('#lattice-seed');
-  var reseedBtn = $('[data-lattice-reseed]');
-  var lattice = null;
+  /* ---------- simulated OpenCode agent demo ---------- */
+  var agentDemo = $('[data-agent-demo]');
+  if (agentDemo) initAgentDemo(agentDemo);
 
-  function mulberry32(seed) {
-    var a = seed >>> 0;
-    return function () {
-      a |= 0; a = (a + 0x6D2B79F5) | 0;
-      var t = Math.imul(a ^ (a >>> 15), 1 | a);
-      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  function initAgentDemo(demo) {
+    var PROMPT = 'Search query.ts with gprobe and show the graph receipts.';
+    var TEXT1 = 'Found 3 returned matches. src/renamed.ts:1 is a renamed clone at score 0.9350.';
+    var TEXT2 = '2 edges, 2 receipts. Source matches are observed; binary links stay candidate/inferred.';
+    var T = {
+      typeStart: 250,
+      submit: 2000,
+      think1: 2200,
+      tool1: 2550,
+      tool1Done: 3850,
+      text1: 4000,
+      text1End: 5450,
+      think2: 5550,
+      tool2: 5850,
+      tool2Done: 7050,
+      text2: 7200,
+      text2End: 8750,
+      holdEnd: 12500
     };
-  }
+    var FINAL_ELAPSED = T.text2End + 300;
 
-  var TOKENS = [
-    ['fn', 'FUNC_DECL'], ['if', 'BRANCH'], ['return', 'RETURN'], ['for', 'LOOP'],
-    ['match', 'BRANCH'], ['try', 'TRY'], ['let', 'ID'], ['value', 'ID'],
-    ['token', 'ID'], ['count', 'ID'], ['42', 'LITERAL_NUM'], ['"ok"', 'LITERAL_STR'],
-    ['true', 'LITERAL_BOOL'], ['null', 'LITERAL_NULL'], ['{', 'PUNCT'], ['}', 'PUNCT'],
-    ['(', 'PUNCT'], [')', 'PUNCT'], ['=', 'ASSIGN'], ['call', 'CALL'],
-    ['+', 'PUNCT'], ['->', 'PUNCT'], ['...', 'GAP'], ['$x', 'META']
-  ];
+    var screen = $('[data-agent-screen]', demo);
+    var user = $('[data-agent-user]', demo);
+    var userText = $('[data-agent-user-text]', demo);
+    var assistant = $('[data-agent-assistant]', demo);
+    var think1 = $('[data-agent-thinking="1"]', demo);
+    var think2 = $('[data-agent-thinking="2"]', demo);
+    var toolSearch = $('[data-agent-tool="search"]', demo);
+    var toolGraph = $('[data-agent-tool="graph"]', demo);
+    var searchTime = $('[data-agent-tool-time]', toolSearch);
+    var graphTime = $('[data-agent-tool-time]', toolGraph);
+    var searchResult = $('[data-agent-tool-result]', toolSearch);
+    var graphResult = $('[data-agent-tool-result]', toolGraph);
+    var text1El = $('[data-agent-text="1"]', demo);
+    var text2El = $('[data-agent-text="2"]', demo);
+    var controls = $('[data-agent-controls]', demo);
+    var toggleBtn = $('[data-agent-toggle]', demo);
+    var replayBtn = $('[data-agent-replay]', demo);
+    var inputEl = $('[data-agent-input]', demo);
+    var placeholderEl = $('[data-agent-placeholder]', demo);
+    var hintEl = $('[data-agent-hint]', demo);
+    var stateEl = $('[data-agent-state]', demo);
 
-  function initLattice() {
-    if (!canvas) return;
-    var ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    var state = {
-      seed: 0x7a31,
-      cells: [],
-      cols: 0,
-      rows: 0,
-      cellW: 0,
-      cellH: 0,
-      cssW: 0,
-      cssH: 0,
-      hover: -1,
-      primary: [],
-      secondary: []
-    };
+    var playing = !reduceMotion;
+    var visible = true;
+    var elapsed = reduceMotion ? FINAL_ELAPSED : 0;
+    var rafId = 0;
+    var lastTs = 0;
+    var lastElapsed = -1;
+    var shown = {};
+    var texts = {};
 
-    function readColors() {
-      var cs = getComputedStyle(root);
-      function v(name) { return cs.getPropertyValue(name).trim(); }
-      return {
-        bg: v('--bg-deep'),
-        ink: v('--ink'),
-        soft: v('--ink-soft'),
-        muted: v('--muted'),
-        rule: v('--rule'),
-        accent: v('--accent'),
-        accentInk: v('--accent-ink') || '#fff',
-        accentDeep: v('--accent-deep'),
-        accent2: v('--accent-2'),
-        surface: v('--surface'),
-        surface2: v('--surface-2'),
-        mono: v('--font-mono') || 'monospace'
-      };
+    function setVisible(el, key, visibleNow) {
+      if (!el || shown[key] === visibleNow) return false;
+      shown[key] = visibleNow;
+      el.hidden = !visibleNow;
+      if (visibleNow) {
+        el.classList.remove('is-in');
+        void el.offsetWidth;
+        el.classList.add('is-in');
+      } else {
+        el.classList.remove('is-in');
+      }
+      return true;
+    }
+    function setClass(el, key, className, active) {
+      if (!el || shown[key] === active) return false;
+      shown[key] = active;
+      el.classList.toggle(className, active);
+      return true;
+    }
+    function setText(el, key, value) {
+      if (!el || texts[key] === value) return false;
+      texts[key] = value;
+      el.textContent = value;
+      return true;
+    }
+    function typedCount(text, now, start, end) {
+      if (now < start) return 0;
+      if (now >= end) return text.length;
+      return Math.floor(((now - start) / (end - start)) * text.length);
     }
 
-    function hexSeed(seed) {
-      return 'seed 0x' + (seed >>> 0).toString(16).padStart(4, '0');
-    }
+    function render(now) {
+      var changed = false;
+      var reset = lastElapsed === -1 || now < lastElapsed;
+      lastElapsed = now;
 
-    function buildCells() {
-      var rand = mulberry32(state.seed);
-      state.cells = [];
-      for (var i = 0; i < state.cols * state.rows; i++) {
-        var pick = TOKENS[Math.floor(rand() * TOKENS.length)];
-        state.cells.push({ token: pick[0], kind: pick[1], weight: rand() });
+      var inputValue = now < T.submit ? PROMPT.slice(0, typedCount(PROMPT, now, T.typeStart, T.submit - 250)) : '';
+      changed = setText(inputEl, 'input', inputValue) || changed;
+      changed = setVisible(placeholderEl, 'placeholder', now < T.typeStart || now >= FINAL_ELAPSED) || changed;
+
+      var busy = now >= T.think1 && now < T.text2End;
+      changed = setText(hintEl, 'hint', busy ? 'esc interrupt' : 'enter send') || changed;
+
+      var userVisible = now >= T.submit;
+      changed = setVisible(user, 'user', userVisible) || changed;
+      if (userVisible) changed = setText(userText, 'userText', PROMPT) || changed;
+
+      var assistantVisible = now >= T.think1;
+      changed = setVisible(assistant, 'assistant', assistantVisible) || changed;
+
+      changed = setVisible(think1, 'think1', now >= T.think1 && now < T.tool1) || changed;
+
+      var tool1Visible = now >= T.tool1;
+      var tool1Done = now >= T.tool1Done;
+      changed = setVisible(toolSearch, 'toolSearch', tool1Visible) || changed;
+      changed = setClass(toolSearch, 'searchDone', 'is-done', tool1Done) || changed;
+      changed = setVisible(searchResult, 'searchResult', tool1Done) || changed;
+      if (tool1Visible) changed = setText(searchTime, 'searchTime', tool1Done ? '412 ms' : 'running') || changed;
+
+      var text1Visible = now >= T.text1;
+      changed = setVisible(text1El, 'text1Visible', text1Visible) || changed;
+      if (text1Visible) {
+        var text1Count = typedCount(TEXT1, now, T.text1, T.text1End);
+        changed = setText(text1El, 'text1', TEXT1.slice(0, text1Count)) || changed;
       }
-      state.primary = [];
-      state.secondary = [];
-      if (state.rows < 3 || state.cols < 6) return;
-      var row1 = Math.max(1, Math.floor(state.rows * (0.32 + rand() * 0.22)));
-      var start1 = Math.max(1, Math.floor(state.cols * (0.1 + rand() * 0.08)));
-      var len1 = Math.max(4, Math.floor(state.cols * (0.45 + rand() * 0.14)));
-      for (var c1 = start1; c1 < Math.min(state.cols - 1, start1 + len1); c1++) state.primary.push(row1 * state.cols + c1);
-      var row2 = Math.max(1, Math.min(state.rows - 2, row1 + (rand() > 0.5 ? 2 : -2)));
-      var start2 = Math.max(1, Math.floor(state.cols * (0.2 + rand() * 0.2)));
-      var len2 = Math.max(3, Math.floor(state.cols * (0.28 + rand() * 0.1)));
-      for (var c2 = start2; c2 < Math.min(state.cols - 1, start2 + len2); c2++) {
-        var idx = row2 * state.cols + c2;
-        if (state.primary.indexOf(idx) === -1) state.secondary.push(idx);
+
+      changed = setVisible(think2, 'think2', now >= T.think2 && now < T.tool2) || changed;
+
+      var tool2Visible = now >= T.tool2;
+      var tool2Done = now >= T.tool2Done;
+      changed = setVisible(toolGraph, 'toolGraph', tool2Visible) || changed;
+      changed = setClass(toolGraph, 'graphDone', 'is-done', tool2Done) || changed;
+      changed = setVisible(graphResult, 'graphResult', tool2Done) || changed;
+      if (tool2Visible) changed = setText(graphTime, 'graphTime', tool2Done ? '286 ms' : 'running') || changed;
+
+      var text2Visible = now >= T.text2;
+      changed = setVisible(text2El, 'text2Visible', text2Visible) || changed;
+      if (text2Visible) {
+        var text2Count = typedCount(TEXT2, now, T.text2, T.text2End);
+        changed = setText(text2El, 'text2', TEXT2.slice(0, text2Count)) || changed;
       }
-    }
 
-    function resize() {
-      var rect = canvas.getBoundingClientRect();
-      var dpr = Math.min(window.devicePixelRatio || 1, 2);
-      var w = Math.max(1, Math.round(rect.width));
-      var h = Math.max(1, Math.round(rect.height));
-      if (state.cssW === w && state.cssH === h) return;
-      state.cssW = w;
-      state.cssH = h;
-      canvas.width = Math.round(w * dpr);
-      canvas.height = Math.round(h * dpr);
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      var cols = Math.max(10, Math.floor((w - 12) / 24));
-      var rows = Math.max(6, Math.floor((h - 12) / 19));
-      if (cols !== state.cols || rows !== state.rows) {
-        state.cols = cols;
-        state.rows = rows;
-        buildCells();
-      }
-      state.cellW = (w - 12) / state.cols;
-      state.cellH = (h - 12) / state.rows;
-      draw();
-    }
+      var status = now >= T.text2End
+        ? 'complete'
+        : (now >= T.submit && now < T.text2End ? 'working' : (now >= T.typeStart && now < T.submit ? 'typing' : 'ready'));
+      changed = setText(stateEl, 'state', status) || changed;
 
-    function draw() {
-      var colors = readColors();
-      var w = state.cssW, h = state.cssH;
-      ctx.clearRect(0, 0, w, h);
-      ctx.fillStyle = colors.bg;
-      ctx.fillRect(0, 0, w, h);
-      if (!state.cols || !state.rows) return;
-      var cw = state.cellW, ch = state.cellH;
-      var fontSize = Math.max(7, Math.min(10.5, ch * 0.46));
-      var monoFont = '500 ' + fontSize.toFixed(1) + 'px ' + colors.mono;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.lineWidth = 1;
-
-      // grid
-      ctx.strokeStyle = colors.rule;
-      ctx.globalAlpha = 0.35;
-      ctx.beginPath();
-      for (var c = 0; c <= state.cols; c++) {
-        var gx = 6 + c * cw;
-        ctx.moveTo(gx + 0.5, 6);
-        ctx.lineTo(gx + 0.5, 6 + state.rows * ch);
-      }
-      for (var r = 0; r <= state.rows; r++) {
-        var gy = 6 + r * ch;
-        ctx.moveTo(6, gy + 0.5);
-        ctx.lineTo(6 + state.cols * cw, gy + 0.5);
-      }
-      ctx.stroke();
-      ctx.globalAlpha = 1;
-
-      for (var i = 0; i < state.cells.length; i++) {
-        var col = i % state.cols;
-        var row = Math.floor(i / state.cols);
-        var x = 6 + col * cw;
-        var y = 6 + row * ch;
-        var cell = state.cells[i];
-        var isPrimary = state.primary.indexOf(i) !== -1;
-        var isSecondary = state.secondary.indexOf(i) !== -1;
-        var isHover = i === state.hover;
-        var isDim = cell.weight < 0.22 && !isPrimary && !isSecondary;
-
-        if (isPrimary) {
-          ctx.save();
-          ctx.shadowColor = colors.accent;
-          ctx.shadowBlur = 10;
-          ctx.fillStyle = colors.accent;
-          ctx.globalAlpha = 0.92;
-          ctx.fillRect(x + 2.5, y + 2.5, cw - 5, ch - 5);
-          ctx.restore();
-          ctx.globalAlpha = 1;
-        } else if (isSecondary) {
-          ctx.strokeStyle = colors.accent2;
-          ctx.globalAlpha = 0.65;
-          ctx.strokeRect(x + 2.5, y + 2.5, cw - 5, ch - 5);
-          ctx.globalAlpha = 1;
-        }
-        if (isHover) {
-          ctx.strokeStyle = colors.ink;
-          ctx.lineWidth = 1.5;
-          ctx.strokeRect(x + 1.2, y + 1.2, cw - 2.4, ch - 2.4);
-          ctx.lineWidth = 1;
-        }
-
-        ctx.font = monoFont;
-        if (isPrimary) {
-          ctx.fillStyle = colors.accentInk;
-          ctx.globalAlpha = 1;
-        } else {
-          ctx.fillStyle = isSecondary ? colors.accent2 : colors.soft;
-          ctx.globalAlpha = isDim ? 0.28 : (isHover ? 1 : 0.68);
-        }
-        ctx.fillText(cell.token, x + cw / 2, y + ch / 2 + 0.5);
-        ctx.globalAlpha = 1;
+      if (screen) {
+        if (reset) screen.scrollTop = 0;
+        else if (changed && now >= T.submit) screen.scrollTop = screen.scrollHeight;
       }
     }
 
-    function inspectCell(clientX, clientY) {
-      var rect = canvas.getBoundingClientRect();
-      var px = clientX - rect.left;
-      var py = clientY - rect.top;
-      var col = Math.floor((px - 6) / state.cellW);
-      var row = Math.floor((py - 6) / state.cellH);
-      var idx = (col < 0 || row < 0 || col >= state.cols || row >= state.rows) ? -1 : row * state.cols + col;
-      if (idx === state.hover) return;
-      state.hover = idx;
-      if (readout) {
-        if (idx === -1) {
-          readout.textContent = 'Move across the lattice to inspect a token cell.';
-        } else {
-          var cell = state.cells[idx];
-          var role = state.primary.indexOf(idx) !== -1 ? ' · MATCH RUN' : (state.secondary.indexOf(idx) !== -1 ? ' · CANDIDATE' : '');
-          readout.textContent = '';
-          var strong = document.createElement('strong');
-          strong.textContent = cell.kind;
-          readout.appendChild(strong);
-          readout.appendChild(document.createTextNode(' · cell ' + String(row + 1).padStart(2, '0') + ':' + String(col + 1).padStart(2, '0') + ' · ' + cell.token + role));
-        }
+    function frame(ts) {
+      if (!playing || !visible) { rafId = 0; lastTs = 0; return; }
+      if (!lastTs) lastTs = ts;
+      var delta = Math.min(120, ts - lastTs);
+      lastTs = ts;
+      elapsed += delta;
+      if (elapsed >= T.holdEnd) elapsed = 0;
+      render(elapsed);
+      rafId = window.requestAnimationFrame(frame);
+    }
+    function startLoop() {
+      if (reduceMotion || rafId) return;
+      lastTs = 0;
+      rafId = window.requestAnimationFrame(frame);
+    }
+    function stopLoop() {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      rafId = 0;
+      lastTs = 0;
+    }
+    function syncControls() {
+      demo.classList.toggle('is-paused', !playing);
+      if (toggleBtn) {
+        var label = playing ? 'Pause demo' : 'Resume demo';
+        toggleBtn.setAttribute('aria-label', label);
+        toggleBtn.setAttribute('title', label);
+        toggleBtn.setAttribute('aria-pressed', playing ? 'false' : 'true');
       }
-      draw();
     }
 
-    canvas.addEventListener('mousemove', function (e) { inspectCell(e.clientX, e.clientY); });
-    canvas.addEventListener('mouseleave', function () {
-      state.hover = -1;
-      if (readout) readout.textContent = 'Move across the lattice to inspect a token cell.';
-      draw();
-    });
-    canvas.addEventListener('click', function (e) { inspectCell(e.clientX, e.clientY); });
+    if (reduceMotion) {
+      render(elapsed);
+      if (controls) controls.hidden = true;
+      demo.classList.add('is-paused');
+      return;
+    }
 
-    if (reseedBtn) {
-      reseedBtn.addEventListener('click', function () {
-        var next = 0;
-        if (window.crypto && window.crypto.getRandomValues) {
-          var buf = new Uint32Array(1);
-          window.crypto.getRandomValues(buf);
-          next = buf[0] & 0xffff;
-        } else {
-          next = Math.floor(Math.random() * 0xffff);
-        }
-        if (next === state.seed) next = (next + 1) & 0xffff;
-        state.seed = next;
-        state.hover = -1;
-        if (seedLabel) seedLabel.textContent = hexSeed(state.seed);
-        if (readout) readout.textContent = 'New seed. Move across the lattice to inspect a token cell.';
-        buildCells();
-        draw();
+    render(elapsed);
+    syncControls();
+
+    if (toggleBtn) {
+      toggleBtn.addEventListener('click', function () {
+        playing = !playing;
+        if (playing) startLoop(); else stopLoop();
+        syncControls();
+      });
+    }
+    if (replayBtn) {
+      replayBtn.addEventListener('click', function () {
+        stopLoop();
+        elapsed = 0;
+        lastElapsed = -1;
+        playing = true;
+        render(0);
+        if (screen) screen.scrollTop = 0;
+        startLoop();
+        syncControls();
       });
     }
 
-    if (window.ResizeObserver) {
-      new ResizeObserver(function () { resize(); }).observe(canvas);
+    if ('IntersectionObserver' in window) {
+      new IntersectionObserver(function (entries) {
+        var entry = entries[0];
+        visible = !!(entry && entry.isIntersecting);
+        if (visible) startLoop(); else stopLoop();
+      }, { threshold: 0.12 }).observe(demo);
     } else {
-      window.addEventListener('resize', resize);
+      startLoop();
     }
-    lattice = { resize: resize, draw: draw };
-    resize();
-    if (seedLabel) seedLabel.textContent = hexSeed(state.seed);
   }
 
   /* ---------- copy code buttons ---------- */
@@ -691,7 +657,6 @@
   });
 
   /* ---------- boot ---------- */
-  initLattice();
   buildSearchIndex();
   requestScrollUpdate();
   if (window.location.hash) {

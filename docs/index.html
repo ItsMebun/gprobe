@@ -76,20 +76,113 @@
       </div>
 
       <div class="hero-visual">
-        <div class="lattice-frame">
-          <div class="lattice-head">
-            <div class="lattice-title"><span class="rec-dot" aria-hidden="true"></span> TOKEN LATTICE</div>
-            <button class="mini-btn" type="button" data-lattice-reseed>New sample</button>
+        <div class="agent-demo" id="agent-demo" data-agent-demo role="region" aria-label="Simulated OpenCode agent session using the gprobe tool">
+          <div class="agent-topbar">
+            <div class="agent-brand">
+              <span class="agent-logo" aria-hidden="true">
+                <svg viewBox="0 0 20 20"><rect x="2.5" y="4" width="15" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="m6 8 2.2 2L6 12M10.5 12h3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/></svg>
+              </span>
+              <span class="agent-brand-name">opencode</span>
+              <span class="agent-brand-sep" aria-hidden="true">/</span>
+              <span class="agent-brand-tag">gprobe</span>
+            </div>
+            <div class="agent-controls" data-agent-controls>
+              <button class="agent-ctrl" type="button" data-agent-toggle aria-label="Pause demo" title="Pause demo">
+                <svg class="agent-icon agent-icon--pause" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3.5v9M11 3.5v9" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
+                <svg class="agent-icon agent-icon--play" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3.5 12 8l-7 4.5z" fill="currentColor"/></svg>
+              </button>
+              <button class="agent-ctrl" type="button" data-agent-replay aria-label="Replay demo" title="Replay demo">
+                <svg class="agent-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.6-3.7M13 2.8v3h-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/></svg>
+              </button>
+            </div>
           </div>
-          <div class="lattice-canvas-wrap">
-            <canvas id="lattice-canvas" width="640" height="400" role="img" aria-label="2D lattice of normalized code tokens with a highlighted matching shape. Move the pointer over cells to inspect them."></canvas>
-            <div class="lattice-overlay" aria-hidden="true"><span>shape 0.912</span><span>candidate / inferred</span></div>
+
+          <div class="agent-screen" data-agent-screen aria-hidden="true">
+            <div class="agent-log">
+              <div class="agent-user agent-step" data-agent-user hidden>
+                <span class="agent-user-label">You</span>
+                <p class="agent-user-text" data-agent-user-text></p>
+              </div>
+
+              <div class="agent-assistant" data-agent-assistant hidden>
+                <div class="agent-assistant-head">
+                  <span class="agent-avatar" aria-hidden="true">g</span>
+                  <span class="agent-assistant-name">assistant</span>
+                  <span class="agent-assistant-meta">opencode · build</span>
+                </div>
+
+                <div class="agent-thinking" data-agent-thinking="1" hidden>
+                  <span class="agent-spinner" aria-hidden="true"></span>
+                  <span class="agent-thinking-text">Thinking</span><span class="agent-dots" aria-hidden="true"><i>.</i><i>.</i><i>.</i></span>
+                </div>
+
+                <div class="agent-tool" data-agent-tool="search" hidden>
+                  <div class="agent-tool-head">
+                    <span class="agent-tool-state" aria-hidden="true">
+                      <span class="agent-spinner"></span>
+                      <svg class="agent-check" viewBox="0 0 16 16"><path d="m3.5 8.5 3 3 6-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"/></svg>
+                    </span>
+                    <span class="agent-tool-name">gprobe_search</span>
+                    <span class="agent-tool-desc">structural clone search</span>
+                    <span class="agent-tool-time" data-agent-tool-time></span>
+                  </div>
+                  <div class="agent-tool-args"><span class="agent-k">root</span> repo <span class="agent-k">query_path</span> query.ts <span class="agent-k">top</span> 3 <span class="agent-k">receipt</span> true</div>
+                  <div class="agent-tool-result" data-agent-tool-result hidden>
+                    <div class="agent-result"><span class="agent-result-path">src/exact.ts:2</span><span class="agent-result-kind">exact</span><span class="agent-result-score">1.0000</span></div>
+                    <div class="agent-result"><span class="agent-result-path">src/reflow.ts:1</span><span class="agent-result-kind">exact</span><span class="agent-result-score">1.0000</span></div>
+                    <div class="agent-result"><span class="agent-result-path">src/renamed.ts:1</span><span class="agent-result-kind">renamed</span><span class="agent-result-score">0.9350</span></div>
+                    <div class="agent-result-foot">gprobe.result.v1 · 6 files · deterministic receipt</div>
+                  </div>
+                </div>
+
+                <p class="agent-text" data-agent-text="1" hidden></p>
+
+                <div class="agent-thinking" data-agent-thinking="2" hidden>
+                  <span class="agent-spinner" aria-hidden="true"></span>
+                  <span class="agent-thinking-text">Thinking</span><span class="agent-dots" aria-hidden="true"><i>.</i><i>.</i><i>.</i></span>
+                </div>
+
+                <div class="agent-tool" data-agent-tool="graph" hidden>
+                  <div class="agent-tool-head">
+                    <span class="agent-tool-state" aria-hidden="true">
+                      <span class="agent-spinner"></span>
+                      <svg class="agent-check" viewBox="0 0 16 16"><path d="m3.5 8.5 3 3 6-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"/></svg>
+                    </span>
+                    <span class="agent-tool-name">gprobe_graph</span>
+                    <span class="agent-tool-desc">evidence graph</span>
+                    <span class="agent-tool-time" data-agent-tool-time></span>
+                  </div>
+                  <div class="agent-tool-args"><span class="agent-k">action</span> stats <span class="agent-k">space</span> audit</div>
+                  <div class="agent-tool-result" data-agent-tool-result hidden>
+                    <div class="agent-graph-stats">
+                      <span><strong>3</strong> nodes</span>
+                      <span><strong>2</strong> edges</span>
+                      <span><strong>2</strong> receipts</span>
+                    </div>
+                    <div class="agent-result-foot">gprobe.graph.v1 · every edge has a receipt</div>
+                  </div>
+                </div>
+
+                <p class="agent-text" data-agent-text="2" hidden></p>
+              </div>
+            </div>
           </div>
-          <div class="lattice-foot">
-            <p class="lattice-readout" id="lattice-readout" aria-live="polite">Move across the lattice to inspect a token cell.</p>
-            <span class="lattice-seed" id="lattice-seed">seed 0x7a31</span>
+
+          <div class="agent-composer" aria-hidden="true">
+            <span class="agent-composer-prompt">›</span>
+            <span class="agent-composer-field">
+              <span class="agent-input" data-agent-input></span><span class="agent-cursor" aria-hidden="true"></span>
+              <span class="agent-placeholder" data-agent-placeholder>Ask gprobe…</span>
+            </span>
+            <span class="agent-composer-hint" data-agent-hint>enter send</span>
+          </div>
+
+          <div class="agent-foot">
+            <span class="agent-foot-status"><span class="agent-live-dot" aria-hidden="true"></span> local · deterministic · no network</span>
+            <span class="agent-loop-state" data-agent-state>ready</span>
           </div>
         </div>
+        <p class="sr-only">Simulated OpenCode session: a user asks the agent to search query.ts with gprobe and show graph receipts. The agent calls gprobe_search, finds exact, renamed, and partial matches, then calls gprobe_graph and reports two edges with deterministic receipts.</p>
       </div>
       </div>
     </section>
