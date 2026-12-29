@@ -39,11 +39,12 @@
 
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
-html { background: var(--bg); scroll-behavior: smooth; scroll-padding-top: 92px; -webkit-text-size-adjust: 100%; }
+html { width: 100%; background: var(--bg); overflow-x: hidden; overflow-x: clip; scroll-behavior: smooth; scroll-padding-top: 92px; -webkit-text-size-adjust: 100%; }
 body {
   position: relative;
+  width: 100%;
   margin: 0;
-  min-width: 320px;
+  min-width: 0;
   background: transparent;
   color: var(--ink-soft);
   font-family: var(--font-sans);
@@ -51,6 +52,7 @@ body {
   line-height: 1.65;
   -webkit-font-smoothing: antialiased;
   overflow-x: hidden;
+  overflow-x: clip;
 }
 body::before {
   content: "";
@@ -59,9 +61,9 @@ body::before {
   z-index: -1;
   pointer-events: none;
   background:
-    radial-gradient(ellipse at 50% 28%, transparent 34%, rgba(5, 7, 9, 0.55) 100%),
-    linear-gradient(180deg, rgba(8, 10, 12, 0.72) 0%, rgba(8, 10, 12, 0.82) 55%, rgba(8, 10, 12, 0.92) 100%),
-    url("anime-night-bg.svg") center 24% / cover no-repeat,
+    radial-gradient(ellipse at 50% 28%, transparent 34%, rgba(5, 7, 9, 0.5) 100%),
+    linear-gradient(180deg, rgba(8, 10, 12, 0.62) 0%, rgba(8, 10, 12, 0.74) 55%, rgba(8, 10, 12, 0.88) 100%),
+    url("anime-night-bg.svg") center 22% / cover no-repeat,
     var(--bg);
 }
 body::after {
@@ -192,8 +194,8 @@ kbd {
   position: relative; overflow: hidden;
   border-bottom: 1px solid var(--rule);
   background:
-    linear-gradient(180deg, rgba(8, 10, 12, 0) 55%, rgba(10, 11, 13, 0.55) 100%),
-    linear-gradient(90deg, rgba(8, 10, 12, 0.86) 0%, rgba(8, 10, 12, 0.58) 44%, rgba(8, 10, 12, 0.28) 100%),
+    linear-gradient(180deg, rgba(8, 10, 12, 0) 55%, rgba(10, 11, 13, 0.5) 100%),
+    linear-gradient(90deg, rgba(8, 10, 12, 0.76) 0%, rgba(8, 10, 12, 0.46) 44%, rgba(8, 10, 12, 0.16) 100%),
     url("anime-night-bg.svg") center 35% / cover no-repeat,
     var(--bg);
   padding: clamp(44px, 6.4vw, 84px) clamp(20px, 4vw, 56px) clamp(44px, 5.5vw, 68px);
@@ -595,7 +597,7 @@ kbd {
   min-width: 0; max-width: 900px; position: relative; z-index: 1;
   font-size: 15.5px; line-height: 1.68; color: var(--ink-soft);
 }
-.readme p { margin: 0 0 1.05em; max-width: 78ch; }
+.readme p { margin: 0 0 1.05em; max-width: 78ch; overflow-wrap: break-word; }
 .readme p:first-child {
   margin-bottom: 1.2em; padding-left: 16px;
   border-left: 2px solid var(--accent);
@@ -615,7 +617,7 @@ kbd {
   content: "↗"; display: inline-block; margin-left: 0.15em;
   font-size: 0.76em; opacity: 0.62; text-decoration: none;
 }
-.md-heading { position: relative; color: var(--ink); scroll-margin-top: 92px; }
+.md-heading { position: relative; color: var(--ink); scroll-margin-top: 92px; overflow-wrap: anywhere; }
 .md-heading .h-num {
   display: block; margin-bottom: 8px;
   font-family: var(--font-mono); font-size: 9px; font-weight: 700;
@@ -659,7 +661,7 @@ kbd {
 .readme ol > li::marker { font-family: var(--font-mono); font-size: 0.88em; }
 
 .code-block {
-  position: relative; overflow: hidden;
+  position: relative; max-width: 100%; overflow: hidden;
   margin: 20px 0 28px;
   background: var(--code-bg); border: 1px solid var(--rule-strong); border-radius: var(--radius);
   box-shadow: 0 14px 32px -26px var(--shadow), inset 0 1px 0 rgba(255, 255, 255, 0.045);
@@ -695,7 +697,7 @@ kbd {
 }
 
 .table-wrap {
-  margin: 20px 0 28px; overflow-x: auto;
+  max-width: 100%; margin: 20px 0 28px; overflow-x: auto;
   border: 1px solid var(--rule); border-radius: var(--radius);
   background: var(--surface);
   scrollbar-width: thin; scrollbar-color: var(--rule-strong) transparent;
@@ -766,8 +768,8 @@ kbd {
 .toast {
   position: fixed; left: 50%; bottom: 28px; z-index: 450;
   transform: translate(-50%, 12px);
-  padding: 9px 14px; border: 1px solid var(--rule-strong);
-  background: var(--ink); color: var(--bg);
+  max-width: calc(100vw - 28px); padding: 9px 14px; border: 1px solid var(--rule-strong);
+  background: var(--ink); color: var(--bg); text-align: center;
   font-family: var(--font-mono); font-size: 9.5px; letter-spacing: 0.06em; text-transform: uppercase;
   opacity: 0; pointer-events: none;
   transition: opacity 0.18s ease, transform 0.18s ease;
@@ -777,6 +779,7 @@ kbd {
 .search-dialog {
   width: min(720px, calc(100vw - 28px));
   max-height: min(76vh, 640px);
+  max-height: min(76dvh, 640px);
   margin: 12vh auto auto; padding: 0; border: 0; background: transparent; color: var(--ink); overflow: visible;
 }
 .search-dialog::backdrop { background: rgba(5, 6, 8, 0.58); -webkit-backdrop-filter: blur(5px); backdrop-filter: blur(5px); }
@@ -810,7 +813,7 @@ kbd {
 }
 .search-result:hover, .search-result.is-selected { background: var(--surface-2); color: var(--ink); border-left-color: var(--accent); }
 .search-result-num { padding-top: 2px; font-family: var(--font-mono); font-size: 8.5px; color: var(--accent-deep); }
-.search-result-title { font-size: 13px; font-weight: 600; line-height: 1.4; }
+.search-result-title { font-size: 13px; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
 .search-result-meta {
   grid-column: 2; display: block; margin-top: 2px;
   font-family: var(--font-mono); font-size: 9px; line-height: 1.5; color: var(--muted);
@@ -852,6 +855,12 @@ kbd {
 }
 @media (max-width: 1120px) {
   .topnav { display: none; }
+  .hero {
+    background:
+      linear-gradient(180deg, rgba(8, 10, 12, 0.56) 0%, rgba(8, 10, 12, 0.74) 55%, rgba(8, 10, 12, 0.9) 100%),
+      url("anime-night-bg.svg") center 28% / cover no-repeat,
+      var(--bg);
+  }
   .hero-inner { grid-template-columns: minmax(0, 1fr); }
   .hero h1 { max-width: 13ch; }
   .hero-visual { max-width: 700px; }
@@ -891,6 +900,32 @@ kbd {
   .menu-toggle > span:last-child { display: none; }
   .heading-anchor { opacity: 0.45; transform: none; }
   .to-top { right: 14px; bottom: 14px; width: 38px; height: 38px; }
+}
+@media (max-width: 380px) {
+  .topbar { gap: 6px; padding: 0 12px; }
+  .brand-mark { width: 24px; height: 24px; }
+  .brand-name { font-size: 16px; }
+  .search-trigger { width: 34px; height: 34px; }
+  .menu-toggle { height: 34px; padding: 0 7px; }
+  .hero { padding-left: 14px; padding-right: 14px; padding-bottom: 44px; }
+  .hero h1 { font-size: clamp(2.35rem, 13vw, 2.75rem); }
+  .hero-lead { font-size: 0.95rem; }
+  .hero-stats div { padding: 10px 9px; }
+  .hero-stats dt { font-size: 1.3rem; }
+  .hero-stats dd { font-size: 7.5px; }
+  .agent-screen { height: 340px; }
+  .agent-topbar { padding: 0 8px 0 9px; }
+  .agent-log { padding: 12px 10px 16px; }
+  .agent-composer { padding: 8px 10px; }
+  .agent-tool-head { gap: 5px; padding: 8px 8px 6px; }
+  .agent-tool-args { padding: 0 8px 8px 10px; }
+  .agent-tool-result { padding: 7px 8px 8px 10px; }
+  .docs-shell { padding-left: 14px; padding-right: 14px; padding-bottom: 72px; }
+  .readme h2 { font-size: clamp(1.5rem, 7vw, 1.75rem); }
+  .readme h3 { font-size: clamp(1.05rem, 5vw, 1.12rem); }
+  .site-footer { padding-left: 14px; padding-right: 14px; padding-bottom: 18px; }
+  .footer-base { font-size: 7.5px; }
+  .to-top { right: 10px; bottom: 10px; }
 }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }

@@ -381,7 +381,7 @@ SHELL_TOP = """<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, shrink-to-fit=no">
   <meta name="description" content="gprobe — structural code retrieval engine: clone search, relational patterns, fix-sibling patch search, proof-carrying evidence graph, and optional zword binary lens.">
   <meta name="theme-color" content="#101214">
   <title>gprobe — Structural Retrieval Engine</title>
