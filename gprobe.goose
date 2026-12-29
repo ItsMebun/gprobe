@@ -73,6 +73,7 @@ let ZW_CAP_SOURCE_SEARCH = 4096;
 let ZW_CAP_SOURCE_READ = 8192;
 let ZW_CAP_SOURCE_BUILD_SYMBOLS = 16384;
 let ZW_CAP_SOURCE_SYMBOLS = 32768;
+let ZW_CAP_PREVIEW_FUNCTION_INVENTORY = 65536;
 let ZW_CAP_REQUIRED_MASK = 1023;
 let ZW_CAP_SOURCE_MASK = 64512;
 let ZWORD_DEFAULT_MAX_FUNCTIONS = 25;
@@ -7139,11 +7140,20 @@ fn zw_version_parse(raw: const u8[:], ver: u8[>..]&,
     let v2, p2, ok2 = zw_parse_uint_part(raw, p1 + 1, b);
     if !ok2 || p2 >= b || raw[p2] != '.' { return false; }
     let v3, p3, ok3 = zw_parse_uint_part(raw, p2 + 1, b);
-    if !ok3 || p3 != b { return false; }
+    if !ok3 { return false; }
+    // zword 0.2.7 prints "0.2.7 (commit <hash>, <target>)".  Accept a
+    // parenthesized build-detail suffix, while still rejecting pre-release
+    // suffixes such as "-rc1" and trailing unrelated text.
+    if p3 != b {
+        if raw[p3] != ' ' && raw[p3] != '\t' { return false; }
+        var q = p3;
+        while q < b && (raw[q] == ' ' || raw[q] == '\t') { q++; }
+        if q >= b || raw[q] != '(' || raw[b - 1] != ')' { return false; }
+    }
     maj_out = v1;
     min_out = v2;
     pat_out = v3;
-    for i in start..b { ver.push(raw[i]); }
+    for i in start..p3 { ver.push(raw[i]); }
     return true;
 }
 
@@ -7167,6 +7177,7 @@ fn zw_help_has_command(help: const u8[:], name: const u8[:]) -> bool {
 fn zw_command_bit(name: const u8[:]) -> i64 {
     if graph_slice_eq(name, "import") { return ZW_CAP_IMPORT; }
     if graph_slice_eq(name, "functions") { return ZW_CAP_FUNCTIONS; }
+    if graph_slice_eq(name, "preview-function-inventory") { return ZW_CAP_PREVIEW_FUNCTION_INVENTORY; }
     if graph_slice_eq(name, "decompile") { return ZW_CAP_DECOMPILE; }
     if graph_slice_eq(name, "callers") { return ZW_CAP_CALLERS; }
     if graph_slice_eq(name, "callees") { return ZW_CAP_CALLEES; }
@@ -7296,6 +7307,7 @@ fn zword_info_load(info: ZWordInfo&, probe_timeout_ms: i64) {
     var caps: i64 = 0;
     if zw_help_has_command(hr.stdout, "import") { caps = caps | ZW_CAP_IMPORT; }
     if zw_help_has_command(hr.stdout, "functions") { caps = caps | ZW_CAP_FUNCTIONS; }
+    if zw_help_has_command(hr.stdout, "preview-function-inventory") { caps = caps | ZW_CAP_PREVIEW_FUNCTION_INVENTORY; }
     if zw_help_has_command(hr.stdout, "decompile") { caps = caps | ZW_CAP_DECOMPILE; }
     if zw_help_has_command(hr.stdout, "callers") { caps = caps | ZW_CAP_CALLERS; }
     if zw_help_has_command(hr.stdout, "callees") { caps = caps | ZW_CAP_CALLEES; }
@@ -7349,6 +7361,15 @@ fn zw_parse_response(run: ZWordRun&) {
         var stv: u8[>..] = [];
         zw_copy_trimmed_cap(stv, st, 256);
         gs_set_str(run.engine_status, stv);
+    } else if graph_slice_eq(run.command, "import") {
+        // zword 0.2.7 import returns {source,path,binary_id,size} without a
+        // status field; a successful JSON import with a binary_id is complete.
+        let bid, bok = json::as_string(json::member(root, "binary_id"));
+        if bok && bid.len > 0 {
+            gs_set_str(run.engine_status, "ok");
+        } else {
+            gs_set_str(run.engine_status, "unspecified");
+        }
     } else {
         gs_set_str(run.engine_status, "unspecified");
     }
@@ -7438,6 +7459,7 @@ fn zword_error(code: const u8[:], msg: const u8[:]) {
 fn zw_write_caps_obj(w: json::Writer&, caps: i64) {
     w.write_key("import"); w.write_bool((caps & ZW_CAP_IMPORT) != 0);
     w.write_key("functions"); w.write_bool((caps & ZW_CAP_FUNCTIONS) != 0);
+    w.write_key("preview-function-inventory"); w.write_bool((caps & ZW_CAP_PREVIEW_FUNCTION_INVENTORY) != 0);
     w.write_key("decompile"); w.write_bool((caps & ZW_CAP_DECOMPILE) != 0);
     w.write_key("callers"); w.write_bool((caps & ZW_CAP_CALLERS) != 0);
     w.write_key("callees"); w.write_bool((caps & ZW_CAP_CALLEES) != 0);
@@ -7458,6 +7480,7 @@ fn zw_write_allowed_commands(w: json::Writer&) {
     w.write_array() {
         w.write_string("import");
         w.write_string("functions");
+        w.write_string("preview-function-inventory");
         w.write_string("decompile");
         w.write_string("callers");
         w.write_string("callees");
@@ -7549,9 +7572,36 @@ fn zword_emit_status(info: const ZWordInfo&) {
     write_stdout(out);
 }
 
+fn zw_response_analysis_complete(run: const ZWordRun&) -> bool {
+    let st = run.engine_status;
+    if !zw_text_complete(st) { return false; }
+    var doc: json::Node[>..] = [];
+    var dec: u8[>..] = [];
+    let root, perr = json::parse(run.stdout, doc, dec);
+    if !root { return false; }
+    let as_s = zj_str(root, "analysis_status");
+    if as_s.len > 0 && !zw_text_complete(as_s) { return false; }
+    let deco = json::member(root, "decompilation");
+    if deco {
+        let ds = zj_str(deco, "status");
+        if ds.len > 0 && !zw_text_complete(ds) { return false; }
+    }
+    let sw = json::member(root, "sweep");
+    if sw {
+        let ss = zj_str(sw, "status");
+        if ss.len > 0 && !zw_text_complete(ss) { return false; }
+    }
+    let idx = json::member(root, "index");
+    if idx {
+        let is = zj_str(idx, "status");
+        if is.len > 0 && !zw_text_complete(is) { return false; }
+    }
+    return true;
+}
+
 fn zword_emit_call(info: const ZWordInfo&, run: const ZWordRun&) {
     let st = run.engine_status;
-    let complete = graph_slice_eq(st, "complete") || graph_slice_eq(st, "ok");
+    let complete = zw_response_analysis_complete(run);
     let retry = graph_slice_eq(st, "preparing") || graph_slice_eq(st, "busy");
     let a, b = zw_trim_bounds(run.stdout);
     var out: u8[>..] = [];
@@ -7699,6 +7749,49 @@ fn zj_str(n: json::Node?, key: const u8[:]) -> const u8[:] {
     let s, ok = json::as_string(json::member(n, key));
     if !ok { return ""; }
     return s;
+}
+
+// Address fields are hex strings in most zword answers, but functions[] rows
+// in zword 0.2.7 carry the address as a JSON integer.  Normalize either form
+// to a lowercase 0x... address accepted by decompile/xrefs/callers.
+fn zj_addr_into(n: json::Node?, key: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    let m = json::member(n, key);
+    if !m { return false; }
+    let s, sok = json::as_string(m);
+    if sok {
+        if s.len == 0 { return false; }
+        for b in s { out.push(b); }
+        return true;
+    }
+    let v, iok = json::as_i64(m);
+    if !iok { return false; }
+    out.append("0x");
+    if v == 0 { out.push('0'); return true; }
+    let hexd = "0123456789abcdef";
+    var digits: u8[>..] = [];
+    var x = v;
+    while x > 0 {
+        let d = x % 16;
+        digits.push(hexd[d]);
+        x = x / 16;
+    }
+    for i in 0..digits.len {
+        out.push(digits[digits.len - 1 - i]);
+    }
+    return true;
+}
+
+// The decompile reply names the function in an object in zword 0.2.7
+// ({"name":"..."}), while older contract replies used a bare string.
+fn zj_fn_name_field(n: json::Node?, key: const u8[:]) -> const u8[:] {
+    let m = json::member(n, key);
+    if !m { return ""; }
+    let s, sok = json::as_string(m);
+    if sok { return s; }
+    let s2, sok2 = json::as_string(json::member(m, "name"));
+    if sok2 { return s2; }
+    return "";
 }
 
 fn zj_i64_or(n: json::Node?, key: const u8[:], def: i64) -> i64 {
@@ -8274,7 +8367,13 @@ fn zw_import_binary(info: ZWordInfo&, path: const u8[:], ctx: ZCtx&) {
     }
     let st_a = zj_str(root, "status");
     let st_b: const u8[:] = if st_a.len > 0 { st_a } else { run.engine_status };
-    let st_c: const u8[:] = if st_b.len > 0 { st_b } else { "ok" };
+    let st_c: const u8[:] = if st_b.len > 0 && !graph_slice_eq(st_b, "unspecified") {
+        st_b
+    } else if zj_str(root, "binary_id").len > 0 {
+        "ok"
+    } else {
+        "ok"
+    };
     var st: u8[>..] = [];
     for b in st_c { st.push(b); }
     zset_str(ctx.import_status, st[0..st.len]);
@@ -8296,6 +8395,138 @@ fn zw_import_binary(info: ZWordInfo&, path: const u8[:], ctx: ZCtx&) {
     zset_str(ctx.retrieval_status, "ok");
 }
 
+fn zw_functions_finalize(ctx: ZCtx&, out: ZFnList&) {
+    if !out.complete { ctx.analysis_complete = false; }
+    ctx.functions_total = out.total;
+    ctx.functions_seen = out.fns.len;
+    ctx.functions_returned = out.fns.len;
+    ctx.next_offset = out.next_offset;
+    zset_str(ctx.sweep_status, out.sweep_status);
+    zset_str(ctx.sweep_id, out.sweep_id);
+    ctx.sweep_complete = out.complete;
+    if out.complete && ctx.analysis_complete {
+        zset_str(ctx.retrieval_status, "complete");
+    } else if graph_slice_eq(ctx.retrieval_status, "ok") ||
+              graph_slice_eq(ctx.retrieval_status, "complete") {
+        if out.status.len > 0 && !zw_text_complete(out.status) {
+            zset_str(ctx.retrieval_status, out.status);
+        } else if !out.complete {
+            zset_str(ctx.retrieval_status, "incomplete");
+        } else if out.sweep_status.len > 0 && !zw_text_complete(out.sweep_status) {
+            zset_str(ctx.retrieval_status, out.sweep_status);
+        } else {
+            zset_str(ctx.retrieval_status, "incomplete");
+        }
+    }
+}
+
+// zword 0.2.7 keeps function discovery behind a prepared sweep.  When a
+// fresh store has no sweep yet, fall back to the read-only, transient
+// preview-function-inventory command for positive function rows.  Preview is
+// always treated as incomplete: a missing row is not evidence of absence.
+fn zw_preview_functions(info: ZWordInfo&, ctx: ZCtx&, start_offset: i64,
+                        cap_fns: i64, out: ZFnList&) {
+    var offset = start_offset;
+    if offset < 0 { offset = 0; }
+    var pages: i64 = 0;
+    var total_known = false;
+    out.complete = false;
+    zset_str(out.sweep_status, "transient");
+    while pages < 8 && out.fns.len < cap_fns {
+        var c = ZWCmd { .. };
+        zw_cmd_start(c, "preview-function-inventory");
+        zw_cmd_push(c, ctx.binary_path);
+        zw_cmd_push(c, "--offset");
+        var tmp: u8[>..] = [];
+        append_dec(tmp, offset);
+        zw_cmd_push(c, tmp[0..tmp.len]);
+        var lim = cap_fns - out.fns.len;
+        if lim < 1 { lim = 1; }
+        if lim > ZWORD_DEFAULT_MAX_FUNCTIONS { lim = ZWORD_DEFAULT_MAX_FUNCTIONS; }
+        zw_cmd_push(c, "--limit");
+        tmp.clear(); append_dec(tmp, lim);
+        zw_cmd_push(c, tmp[0..tmp.len]);
+        var run = ZWordRun { .. };
+        if !zw_run_ctx(info, ctx, c, run) {
+            zset_str(out.status, run.status);
+            out.next_offset = offset;
+            return;
+        }
+        var doc: json::Node[>..] = [];
+        var dec: u8[>..] = [];
+        let root, perr = json::parse(run.stdout, doc, dec);
+        if !root {
+            zset_str(out.status, "zword_invalid_json");
+            out.next_offset = offset;
+            return;
+        }
+        let st_a = zj_str(root, "status");
+        let st_b: const u8[:] = if st_a.len > 0 { st_a } else { run.engine_status };
+        let st_c: const u8[:] = if st_b.len > 0 { st_b } else { "unspecified" };
+        zset_str(out.status, st_c);
+        let storage = zj_str(root, "storage");
+        if storage.len > 0 { zset_str(out.sweep_status, storage); }
+        let total = zj_i64_or(root, "total", -1);
+        if total >= 0 { out.total = total; total_known = true; }
+        let next_off = zj_opt_i64(root, "next_offset");
+        let arr = json::member(root, "functions");
+        var cnt: i64 = 0;
+        if arr {
+            json::each(arr) { item =>
+                if out.fns.len < cap_fns {
+                    var abuf: u8[>..] = [];
+                    let has_a = zj_addr_into(item, "address", abuf);
+                    let a: const u8[:] = if has_a { abuf[0..abuf.len] } else { "" };
+                    let n = zj_str(item, "name");
+                    let k = zj_str(item, "kind");
+                    let fs = zj_str(item, "status");
+                    if a.len > 0 || n.len > 0 {
+                        zfn_add(out, a, n, k, fs);
+                        cnt++;
+                    }
+                }
+            };
+        }
+        pages++;
+        let seen_abs = offset + cnt;
+        if next_off >= 0 {
+            if out.fns.len >= cap_fns {
+                out.next_offset = next_off;
+                return;
+            }
+            if next_off <= offset && cnt == 0 {
+                out.next_offset = next_off;
+                return;
+            }
+            offset = next_off;
+            continue;
+        }
+        if total_known && seen_abs < out.total {
+            if out.fns.len >= cap_fns {
+                out.next_offset = seen_abs;
+                return;
+            }
+            if cnt == 0 {
+                out.next_offset = seen_abs;
+                return;
+            }
+            offset = seen_abs;
+            continue;
+        }
+        if total_known && seen_abs >= out.total {
+            out.next_offset = -1;
+            return;
+        }
+        if !total_known && cnt == 0 {
+            out.next_offset = offset;
+            return;
+        }
+        out.next_offset = -1;
+        return;
+    }
+    if out.next_offset < 0 { out.next_offset = offset; }
+}
+
 fn zw_functions_load(info: ZWordInfo&, ctx: ZCtx&, start_offset: i64,
                      max_fns: i64, out: ZFnList&) {
     zfn_reset(out);
@@ -8308,6 +8539,7 @@ fn zw_functions_load(info: ZWordInfo&, ctx: ZCtx&, start_offset: i64,
     var saw_next = false;
     var pages: i64 = 0;
     var total_known = false;
+    var resp_complete = true;
     while pages < 8 && out.fns.len < cap_fns {
         var c = ZWCmd { .. };
         zw_cmd_start(c, "functions");
@@ -8345,6 +8577,13 @@ fn zw_functions_load(info: ZWordInfo&, ctx: ZCtx&, start_offset: i64,
         for b in st_c { stv.push(b); }
         zset_str(out.status, stv[0..stv.len]);
         let st: const u8[:] = stv[0..stv.len];
+        if graph_slice_eq(st, "sweep_not_prepared") &&
+           (info.caps & ZW_CAP_PREVIEW_FUNCTION_INVENTORY) != 0 &&
+           ctx.binary_path.len > 0 {
+            zw_preview_functions(info, ctx, start_offset, cap_fns, out);
+            zw_functions_finalize(ctx, out);
+            return;
+        }
         let sid = zj_str(root, "sweep_id");
         if sid.len > 0 { zset_str(out.sweep_id, sid); }
         let sw = json::member(root, "sweep");
@@ -8355,24 +8594,21 @@ fn zw_functions_load(info: ZWordInfo&, ctx: ZCtx&, start_offset: i64,
         let total = zj_i64_or(root, "total", -1);
         if total >= 0 { out.total = total; total_known = true; }
         let next_off = zj_opt_i64(root, "next_offset");
-        if !zw_text_complete(st) {
-            ctx.analysis_complete = false;
-            if next_off >= 0 { out.next_offset = next_off; }
-            else { out.next_offset = offset; }
-            break;
-        }
-        if out.sweep_status.len > 0 && !zw_text_complete(out.sweep_status) {
-            ctx.analysis_complete = false;
-            if next_off >= 0 { out.next_offset = next_off; }
-            else { out.next_offset = offset; }
-            break;
-        }
+        if !zw_text_complete(st) { resp_complete = false; }
+        if out.sweep_status.len > 0 &&
+           !zw_text_complete(out.sweep_status) { resp_complete = false; }
+        // zword 0.2.7 marks its function index "partial" whenever executable
+        // bytes were not reached, then still lists every indexed function.
+        // Those rows are positive evidence with an incomplete analysis; do
+        // not discard them, and keep paging while next_offset advances.
         let arr = json::member(root, "functions");
         var cnt: i64 = 0;
         if arr {
             json::each(arr) { item =>
                 if out.fns.len < cap_fns {
-                    let a = zj_str(item, "address");
+                    var abuf: u8[>..] = [];
+                    let has_a = zj_addr_into(item, "address", abuf);
+                    let a: const u8[:] = if has_a { abuf[0..abuf.len] } else { "" };
                     let n = zj_str(item, "name");
                     let k = zj_str(item, "kind");
                     let fs = zj_str(item, "status");
@@ -8406,46 +8642,37 @@ fn zw_functions_load(info: ZWordInfo&, ctx: ZCtx&, start_offset: i64,
                 saw_next = true;
                 break;
             }
-            if cnt == 0 { out.next_offset = seen_abs; ctx.analysis_complete = false; break; }
+            if cnt == 0 {
+                out.next_offset = seen_abs;
+                saw_next = true;
+                ctx.analysis_complete = false;
+                break;
+            }
             offset = seen_abs;
             continue;
         }
         if !total_known && cnt == 0 {
-            // An empty complete page terminates the sweep.
-            out.complete = true;
+            // Only a complete empty page terminates the sweep.
+            if resp_complete {
+                out.complete = true;
+            } else {
+                out.next_offset = offset;
+            }
             break;
         }
         if total_known && seen_abs >= out.total {
-            out.complete = true;
+            if resp_complete { out.complete = true; }
+            else { out.next_offset = -1; }
             offset = seen_abs;
             break;
         }
-        out.complete = true;
+        if resp_complete { out.complete = true; }
         break;
     }
     if out.fns.len >= cap_fns && !out.complete && !saw_next && out.next_offset < 0 {
         out.next_offset = start_offset + out.fns.len;
     }
-    if !out.complete { ctx.analysis_complete = false; }
-    ctx.functions_total = out.total;
-    ctx.functions_seen = out.fns.len;
-    ctx.functions_returned = out.fns.len;
-    ctx.next_offset = out.next_offset;
-    zset_str(ctx.sweep_status, out.sweep_status);
-    zset_str(ctx.sweep_id, out.sweep_id);
-    ctx.sweep_complete = out.complete;
-    if out.complete && ctx.analysis_complete {
-        zset_str(ctx.retrieval_status, "complete");
-    } else if graph_slice_eq(ctx.retrieval_status, "ok") ||
-              graph_slice_eq(ctx.retrieval_status, "complete") {
-        if out.status.len > 0 && !zw_text_complete(out.status) {
-            zset_str(ctx.retrieval_status, out.status);
-        } else if out.sweep_status.len > 0 && !zw_text_complete(out.sweep_status) {
-            zset_str(ctx.retrieval_status, out.sweep_status);
-        } else {
-            zset_str(ctx.retrieval_status, "incomplete");
-        }
-    }
+    zw_functions_finalize(ctx, out);
 }
 
 fn zw_decompile_fn(info: ZWordInfo&, ctx: ZCtx&, target: const u8[:],
@@ -8497,7 +8724,7 @@ fn zw_decompile_fn(info: ZWordInfo&, ctx: ZCtx&, target: const u8[:],
     let addr_s = zj_str(root, "address");
     for b in addr_s { v_addr.push(b); }
     var v_fn: u8[>..] = [];
-    let fn_s = zj_str(root, "function");
+    let fn_s = zj_fn_name_field(root, "function");
     for b in fn_s { v_fn.push(b); }
     var v_ia: u8[>..] = [];
     let ia_s = zj_str(root, "instruction_address");
@@ -8553,7 +8780,9 @@ fn zw_parse_fn_matches(root: json::Node?, out: ZFnList&) {
     let arr = json::member(root, "matches");
     if arr {
         json::each(arr) { item =>
-            let a = zj_str(item, "address");
+            var abuf: u8[>..] = [];
+            let has_a = zj_addr_into(item, "address", abuf);
+            let a: const u8[:] = if has_a { abuf[0..abuf.len] } else { "" };
             var n: const u8[:] = zj_str(item, "name");
             if n.len == 0 { n = zj_str(item, "function"); }
             if a.len > 0 || n.len > 0 {
@@ -8591,7 +8820,9 @@ fn zw_find_function(info: ZWordInfo&, ctx: ZCtx&, query: const u8[:],
 
 fn zfn_add_from_node(fnode: json::Node?, out: ZFnList&) {
     if fnode {
-        let a = zj_str(fnode, "address");
+        var abuf: u8[>..] = [];
+        let has_a = zj_addr_into(fnode, "address", abuf);
+        let a: const u8[:] = if has_a { abuf[0..abuf.len] } else { "" };
         let n = zj_str(fnode, "name");
         if a.len > 0 || n.len > 0 {
             zfn_add(out, a, n, zj_str(fnode, "kind"), zj_str(fnode, "status"));
@@ -8674,9 +8905,20 @@ fn zw_resolve_target(info: ZWordInfo&, ctx: ZCtx&, target: const u8[:],
 fn zg_ref_row_name(item: json::Node?) -> const u8[:] {
     let n = zj_str(item, "name");
     if n.len > 0 { return n; }
-    let n2 = zj_str(item, "function");
+    let n2 = zj_fn_name_field(item, "function");
     if n2.len > 0 { return n2; }
     return "";
+}
+
+fn zw_call_rows(root: json::Node?, cmdname: const u8[:]) -> json::Node? {
+    if graph_slice_eq(cmdname, "callers") {
+        let a = json::member(root, "callers");
+        if a { return a; }
+    } else if graph_slice_eq(cmdname, "callees") {
+        let a = json::member(root, "callees");
+        if a { return a; }
+    }
+    return json::member(root, "references");
 }
 
 fn zw_call_edges(info: ZWordInfo&, ctx: ZCtx&, g: Graph&,
@@ -8699,8 +8941,9 @@ fn zw_call_edges(info: ZWordInfo&, ctx: ZCtx&, g: Graph&,
     if !root { return; }
     let est = run.engine_status;
     if est.len > 0 && !zw_text_complete(est) && !graph_slice_eq(est, "unspecified") {
+        // A partial reference index still lists observed rows; keep them as
+        // positive evidence while marking the analysis incomplete.
         ctx.analysis_complete = false;
-        return;
     }
     var fkey: u8[>..] = [];
     fkey.append("bf:");
@@ -8714,13 +8957,20 @@ fn zw_call_edges(info: ZWordInfo&, ctx: ZCtx&, g: Graph&,
         flabel.append(faddr);
     }
     if flabel.len == 0 { flabel.append("function"); }
-    let arr = json::member(root, "references");
+    // zword 0.2.7 answers callers/callees under their own key; older
+    // contract responses used a generic "references" array.
+    let arr = zw_call_rows(root, cmdname);
     var count: i64 = 0;
     if arr {
         json::each(arr) { item =>
             if count < 6 {
                 let rname = zg_ref_row_name(item);
-                let raddr = zj_str(item, "address");
+                let raddr0 = zj_str(item, "address");
+                let raddr: const u8[:] = if raddr0.len > 0 {
+                    raddr0
+                } else {
+                    zj_str(item, "slot_address")
+                };
                 if raddr.len > 0 || rname.len > 0 {
                     var rkey: u8[>..] = [];
                     rkey.append("bf:");
@@ -8766,6 +9016,57 @@ fn zw_call_edges(info: ZWordInfo&, ctx: ZCtx&, g: Graph&,
     }
 }
 
+fn zw_string_edge(ctx: ZCtx&, g: Graph&, fname: const u8[:],
+                  faddr: const u8[:], art: const u8[:], evh: const u8[:],
+                  iaddr: const u8[:], ibytes: const u8[:],
+                  rstr: const u8[:]) {
+    var fkey: u8[>..] = [];
+    fkey.append("bf:");
+    fkey.append(ctx.binary_id);
+    fkey.push(':');
+    if faddr.len > 0 { fkey.append(faddr); } else { fkey.append(fname); }
+    var flabel: u8[>..] = [];
+    if fname.len > 0 { flabel.append(fname); }
+    if faddr.len > 0 {
+        if fname.len > 0 { flabel.push('@'); }
+        flabel.append(faddr);
+    }
+    if flabel.len == 0 { flabel.append("function"); }
+    var hb: u8[>..] = [];
+    append_hex64(hb, fnv64(rstr));
+    var akey: u8[>..] = [];
+    akey.append("string:");
+    akey.append(hb);
+    var alabel: u8[>..] = [];
+    alabel.append("string:");
+    alabel.append(rstr);
+    var inp = GInput { .. };
+    inp.rel.append("references_string");
+    zset_str(inp.subj, flabel[0..flabel.len]);
+    zset_str(inp.skey, fkey[0..fkey.len]);
+    inp.stype.append("binary_function");
+    zset_str(inp.obj, alabel[0..alabel.len]);
+    zset_str(inp.okey, akey[0..akey.len]);
+    inp.otype.append("artifact");
+    zset_str(inp.tool, "gprobe");
+    zset_str(inp.tool_version, GPROBE_VERSION);
+    zset_str(inp.engine, "zword");
+    zset_str(inp.engine_version, ctx.engine_version);
+    zset_str(inp.binary_id, ctx.binary_id);
+    zset_str(inp.binary_path, ctx.binary_path);
+    zset_str(inp.artifact_id, art);
+    zset_str(inp.function, fname);
+    zset_str(inp.address, faddr);
+    zset_str(inp.instruction_address, iaddr);
+    zset_str(inp.instruction_bytes, ibytes);
+    zset_str(inp.binary_file_hash, ctx.binary_file_hash);
+    zset_str(inp.evidence_hash, evh);
+    inp.status.append("observed");
+    inp.confidence.append("candidate");
+    inp.evidence_class.append("observed");
+    graph_add_event(g, inp);
+}
+
 fn zw_string_refs(info: ZWordInfo&, ctx: ZCtx&, g: Graph&,
                   fname: const u8[:], faddr: const u8[:],
                   art: const u8[:], evh: const u8[:],
@@ -8784,64 +9085,54 @@ fn zw_string_refs(info: ZWordInfo&, ctx: ZCtx&, g: Graph&,
     if !root { return; }
     let est = run.engine_status;
     if est.len > 0 && !zw_text_complete(est) && !graph_slice_eq(est, "unspecified") {
+        // A partial reference index still lists observed rows; keep them as
+        // positive evidence while marking the analysis incomplete.
         ctx.analysis_complete = false;
-        return;
     }
-    var fkey: u8[>..] = [];
-    fkey.append("bf:");
-    fkey.append(ctx.binary_id);
-    fkey.push(':');
-    if faddr.len > 0 { fkey.append(faddr); } else { fkey.append(fname); }
-    var flabel: u8[>..] = [];
-    if fname.len > 0 { flabel.append(fname); }
-    if faddr.len > 0 {
-        if fname.len > 0 { flabel.push('@'); }
-        flabel.append(faddr);
-    }
-    if flabel.len == 0 { flabel.append("function"); }
-    let arr = json::member(root, "references");
+    let sarr = json::member(root, "strings");
     var count: i64 = 0;
-    if arr {
-        json::each(arr) { item =>
+    if sarr {
+        json::each(sarr) { item =>
             if count < 4 {
-                let rstr0 = zj_str(item, "string");
-                let rstr: const u8[:] = if rstr0.len == 0 { needle } else { rstr0 };
-                var hb: u8[>..] = [];
-                append_hex64(hb, fnv64(rstr));
-                var akey: u8[>..] = [];
-                akey.append("string:");
-                akey.append(hb);
-                var alabel: u8[>..] = [];
-                alabel.append("string:");
-                alabel.append(rstr);
-                var inp = GInput { .. };
-                inp.rel.append("references_string");
-                zset_str(inp.subj, flabel[0..flabel.len]);
-                zset_str(inp.skey, fkey[0..fkey.len]);
-                inp.stype.append("binary_function");
-                zset_str(inp.obj, alabel[0..alabel.len]);
-                zset_str(inp.okey, akey[0..akey.len]);
-                inp.otype.append("artifact");
-                zset_str(inp.tool, "gprobe");
-                zset_str(inp.tool_version, GPROBE_VERSION);
-                zset_str(inp.engine, "zword");
-                zset_str(inp.engine_version, ctx.engine_version);
-                zset_str(inp.binary_id, ctx.binary_id);
-                zset_str(inp.binary_path, ctx.binary_path);
-                zset_str(inp.artifact_id, art);
-                zset_str(inp.function, fname);
-                zset_str(inp.address, faddr);
-                zset_str(inp.instruction_address, iaddr);
-                zset_str(inp.instruction_bytes, ibytes);
-                zset_str(inp.binary_file_hash, ctx.binary_file_hash);
-                zset_str(inp.evidence_hash, evh);
-                inp.status.append("observed");
-                inp.confidence.append("candidate");
-                inp.evidence_class.append("observed");
-                graph_add_event(g, inp);
-                count++;
+                let t0 = zj_str(item, "text");
+                let text: const u8[:] = if t0.len > 0 { t0 } else { needle };
+                var matched = fname.len == 0 && faddr.len == 0;
+                let fns = json::member(item, "functions");
+                if fns {
+                    json::each(fns) { fitem =>
+                        if !matched {
+                            let fa = zj_str(fitem, "address");
+                            let fnm = zj_str(fitem, "name");
+                            if (faddr.len > 0 && fa.len > 0 &&
+                                graph_slice_eq(fa, faddr)) ||
+                               (fname.len > 0 && fnm.len > 0 &&
+                                graph_slice_eq(fnm, fname)) {
+                                matched = true;
+                            }
+                        }
+                    };
+                }
+                if matched {
+                    zw_string_edge(ctx, g, fname, faddr, art, evh,
+                                   iaddr, ibytes, text);
+                    count++;
+                }
             }
         };
+    } else {
+        // Older contract replies used a generic references[].string array.
+        let arr = json::member(root, "references");
+        if arr {
+            json::each(arr) { item =>
+                if count < 4 {
+                    let rstr0 = zj_str(item, "string");
+                    let rstr: const u8[:] = if rstr0.len == 0 { needle } else { rstr0 };
+                    zw_string_edge(ctx, g, fname, faddr, art, evh,
+                                   iaddr, ibytes, rstr);
+                    count++;
+                }
+            };
+        }
     }
 }
 
@@ -8940,12 +9231,21 @@ fn zw_diff_load(info: ZWordInfo&, ctx_a: ZCtx&, ctx_b: ZCtx&,
         dl.cnt_identical = zj_i64_or(counts, "identical", dl.cnt_identical);
         dl.cnt_added = zj_i64_or(counts, "added", dl.cnt_added);
         dl.cnt_removed = zj_i64_or(counts, "removed", dl.cnt_removed);
-        dl.cnt_unmatched = zj_i64_or(counts, "unmatched", dl.cnt_unmatched);
-        dl.cnt_total = zj_i64_or(counts, "total", dl.cnt_total);
+        let um = zj_i64_or(counts, "unmatched", -1);
+        let uo = zj_i64_or(counts, "unmatched_old", 0);
+        let un = zj_i64_or(counts, "unmatched_new", 0);
+        if um >= 0 { dl.cnt_unmatched = um + uo + un; }
+        else { dl.cnt_unmatched = uo + un; }
+        dl.cnt_total = zj_i64_or(counts, "total",
+                                 zj_i64_or(counts, "matched", dl.cnt_total));
     }
     if !zw_text_complete(sst[0..sst.len]) {
         ctx_b.analysis_complete = false;
-        return;
+        // zword 0.2.7 reports the summary as "partial" when either function
+        // index is partial, yet still serves observed changed rows.  Keep
+        // fetching them as positive evidence marked incomplete; other
+        // non-complete states (preparing/busy/unsupported/failed) stop here.
+        if !graph_slice_eq(sst[0..sst.len], "partial") { return; }
     }
     var off = start_offset;
     if off < 0 { off = 0; }
@@ -8999,11 +9299,17 @@ fn zw_diff_load(info: ZWordInfo&, ctx_a: ZCtx&, ctx_b: ZCtx&,
                 if oa.len == 0 { oa = zj_str(old_obj, "address"); }
                 var na = zj_str(item, "new_address");
                 if na.len == 0 { na = zj_str(new_obj, "address"); }
+                if nm.len == 0 { nm = zj_str(old_obj, "name"); }
+                if nm.len == 0 { nm = zj_str(new_obj, "name"); }
                 if nm.len == 0 { nm = zj_str(old_obj, "function"); }
                 if nm.len == 0 { nm = zj_str(new_obj, "function"); }
                 var ch = zj_str(item, "change");
+                if ch.len == 0 { ch = zj_str(item, "class"); }
                 if ch.len == 0 { ch = zj_str(item, "status"); }
                 if ch.len == 0 { ch = zj_str(item, "kind"); }
+                // zword 0.2.7 names the diff row classification "changed";
+                // keep gprobe's public change label stable as "modified".
+                if graph_slice_eq(ch, "changed") { ch = "modified"; }
                 if nm.len > 0 || oa.len > 0 || na.len > 0 {
                     zdiff_add(dl, nm, oa, na, ch);
                     cnt++;
@@ -9094,7 +9400,12 @@ fn zg_link_scan(info: ZWordInfo&, ctx: ZCtx&, max_fns: i64,
             }
         }
         let sym = stem.len > 0 && zci_contains(fname, stem);
-        let fst: const u8[:] = if d.status.len > 0 { d.status } else { d.engine_status };
+        let dst0: const u8[:] = if d.status.len > 0 { d.status } else { d.engine_status };
+        let ast0: const u8[:] = d.analysis_status[0..d.analysis_status.len];
+        let ast_partial = ast0.len > 0 && !zw_text_complete(ast0);
+        let need_ast = !d.complete && zw_text_complete(dst0) && ast_partial;
+        let need_partial = !d.complete && zw_text_complete(dst0) && !ast_partial;
+        let fst: const u8[:] = if need_ast { ast0 } else if need_partial { "partial" } else { dst0 };
         zlink_add(links, fi, best_si, fname, faddr, d.artifact_id[0..d.artifact_id.len],
                   d.evidence_hash[0..d.evidence_hash.len],
                   d.instr_addr[0..d.instr_addr.len],
@@ -9829,11 +10140,16 @@ fn link_main(a: u8[:][>..]) {
                 }
                 let fname = fname_buf[0..fname_buf.len];
                 let faddr = faddr_buf[0..faddr_buf.len];
-                if dec.status.len > 0 {
-                    for b in dec.status { dstatus_buf.push(b); }
+                let dls0: const u8[:] = if dec.status.len > 0 { dec.status[0..dec.status.len] } else { dec.engine_status[0..dec.engine_status.len] };
+                let dlas: const u8[:] = dec.analysis_status[0..dec.analysis_status.len];
+                let dls_disp: const u8[:] = if dec.complete || !zw_text_complete(dls0) {
+                    dls0
+                } else if dlas.len > 0 && !zw_text_complete(dlas) {
+                    dlas
                 } else {
-                    for b in dec.engine_status { dstatus_buf.push(b); }
-                }
+                    "partial"
+                };
+                for b in dls_disp { dstatus_buf.push(b); }
                 zg_add_contained_fn(g, ctx, fname, faddr, dec.artifact_id[0..dec.artifact_id.len],
                                     dec.evidence_hash[0..dec.evidence_hash.len],
                                     dec.instr_addr[0..dec.instr_addr.len],
@@ -10145,9 +10461,25 @@ fn zg_graph_diff_impact(space: const u8[:], root: const u8[:],
             let new_ok = zw_text_complete(dec_new.status[0..dec_new.status.len]) &&
                          dec_new.complete;
             if !old_ok || !new_ok { all_decomp_complete = false; }
-            zimp_fn_set_decomp(fl, fi,
-                               if dec_old.status.len > 0 { dec_old.status[0..dec_old.status.len] } else { "incomplete" },
-                               if dec_new.status.len > 0 { dec_new.status[0..dec_new.status.len] } else { "incomplete" });
+            let dlo0: const u8[:] = if dec_old.status.len > 0 { dec_old.status[0..dec_old.status.len] } else { "incomplete" };
+            let dloa: const u8[:] = dec_old.analysis_status[0..dec_old.analysis_status.len];
+            let dlo_disp: const u8[:] = if old_ok || !zw_text_complete(dlo0) {
+                dlo0
+            } else if dloa.len > 0 && !zw_text_complete(dloa) {
+                dloa
+            } else {
+                "partial"
+            };
+            let dln0: const u8[:] = if dec_new.status.len > 0 { dec_new.status[0..dec_new.status.len] } else { "incomplete" };
+            let dlna: const u8[:] = dec_new.analysis_status[0..dec_new.analysis_status.len];
+            let dln_disp: const u8[:] = if new_ok || !zw_text_complete(dln0) {
+                dln0
+            } else if dlna.len > 0 && !zw_text_complete(dlna) {
+                dlna
+            } else {
+                "partial"
+            };
+            zimp_fn_set_decomp(fl, fi, dlo_disp, dln_disp);
             let ptext_for_source: const u8[:] = if dec_old.pseudocode.len > 0 {
                 dec_old.pseudocode[0..dec_old.pseudocode.len]
             } else {

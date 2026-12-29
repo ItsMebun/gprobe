@@ -4,7 +4,7 @@
 **Date:** 2026-12-29 (30,000-file fixture benchmark captures in §5.2 are from the earlier 2026-12-22 build; §5.4 adds a v1.4 real-repository comparison, §5.5 the v1.8 scaling regression-gate run, and §5.6 the Phase 4 HGC benchmark run)
 **Source tree:** repository root (this report is `docs/REPORT.md`)
 **Installed artifacts:** `~/.local/bin/gprobe`, `~/.config/opencode/plugins/gprobe.ts`
-**Verdict:** **SHIP** — correctness gate **60/60** on the current v1.10 build (Goose v2026.6, Linux aarch64), with all Phase 4 HGC benchmark gates passing against the deterministic zword contract test double (§5.6). The §5.2 synthetic-fixture numbers are historical pre-upgrade captures and were not re-run; §5.4 reports the v1.4 vs v1.3 real-repository comparison, §5.5 reports the v1.8 pinned-repository scaling run, and §5.6 reports the HGC flat-vs-graph-replay benchmark. Live zword validation remains a deployment-time step because no real zword binary was available in this environment.
+**Verdict:** **SHIP** — correctness gate **60/60** on the current v1.10 build (Goose v2026.6, Linux aarch64), with all Phase 4 HGC benchmark gates passing against the deterministic zword 0.2.7 contract test double (§5.6), plus live smoke validation against the official prebuilt `zword 0.2.7` binary on fresh and prepared-sweep stores. The §5.2 synthetic-fixture numbers are historical pre-upgrade captures and were not re-run; §5.4 reports the v1.4 vs v1.3 real-repository comparison, §5.5 reports the v1.8 pinned-repository scaling run, and §5.6 reports the HGC flat-vs-graph-replay benchmark.
 
 ---
 
@@ -27,8 +27,8 @@ exposed to OpenCode v2.6.6 as a first-class typed tool `gprobe_search` in the
 Current implementation changes in this revision:
 
 - **Headless proof-carrying evidence graph (v1.10 HGC Phase 1):** opt-in via `query`/`patch --graph on --graph-space S` or `GPROBE_GRAPH=on`/`GPROBE_GRAPH_SPACE`; append-only locked JSONL at `$GPROBE_CACHE_DIR/graph/<space>/events.jsonl` with size/event caps and in-place compaction. Every edge stores one receipt (exact `tool,tool_version,engine,engine_version,status,confidence,evidence_class,source,binary,scores,timestamp` key set, source and binary provenance fields); source observations are `observed`, query/clone links are candidate/heuristic, and source↔binary links are always `candidate`/`inferred`. CLI actions cover `stats`, `entities`/`nodes`, `expand`, `path`, `connect` (local-first, zero engine calls on hit), `explain`, `contradictions`, `diff`, `export`, and `forget`; staleness tracks source/binary content hashes; `no_evidence` requires explicit complete analysis, expires by TTL, and is never inferred from incomplete/uncertain states. Default source-search JSON (`gprobe.result.v1`/`gprobe.index.v1`) is unchanged when graph mode is off.
-- **Optional external zword bridge (v1.10 HGC Phase 2):** `gprobe zword status` and `gprobe zword call` discover an external `zword` via `ZWORD_BIN`/`PATH`, enforce `0.2.x >= 0.2.6` plus required CLI capabilities, use an isolated `$GPROBE_CACHE_DIR/zword` store, deny caller-supplied stores, and invoke only an allowlisted read/analysis command set plus optional `source-*` commands through an argv-only bounded process adapter (no shell, timeout process-group kill, 256 KiB stdout / 8 KiB stderr caps). Uncertain engine states (`preparing`, `partial`, `unsupported`, `failed`, `busy`, `dirty`) never become negative evidence; the bridge itself writes no graph edges, and gprobe works without zword with typed `zword_unavailable`/`zword_incompatible` results.
-- **Cross-domain HGC retrieval (v1.10 HGC Phase 3):** `query`/`patch --binary` add an additive `binary_lens` (`gprobe.binary_lens.v1`) with bounded/resumable zword sweeps (`--bounded-engine`, `--max-functions 1..256`, `--offset`); explicit `gprobe link --root --binary (--query | --function)` emits candidate source↔binary links with one receipt per edge; local-first `graph connect --binary` retrieves and ingests on cache miss; `graph diff --binary-old/--binary-new` maps changed binary functions to candidate source regions and fix-sibling patch impact with paging/partial states; source/binary hash changes invalidate stale edges; MCP and OpenCode plugin expose graph/binary search options and a typed `gprobe_graph` tool capped at 25 nodes, 50 edges and 16 KiB with explicit truncation markers and Markdown rendering.
+- **Optional external zword bridge (v1.10 HGC Phase 2):** `gprobe zword status` and `gprobe zword call` discover an external `zword` via `ZWORD_BIN`/`PATH`, enforce `0.2.x >= 0.2.6` plus required CLI capabilities, use an isolated `$GPROBE_CACHE_DIR/zword` store, deny caller-supplied stores, and invoke only an allowlisted read/analysis command set (including the optional `preview-function-inventory` fresh-store fallback) plus optional `source-*` commands through an argv-only bounded process adapter (no shell, timeout process-group kill, 256 KiB stdout / 8 KiB stderr caps). The bridge accepts the real 0.2.7 version build-detail suffix, import JSON without a `status` field, numeric/hex addresses, object function names, callers/callees/xrefs row shapes, strings[] find-string rows and diff class/count rows. Completeness requires complete top-level and nested statuses (`analysis_status`, `decompilation.status`, `sweep.status`, `index.status`); uncertain engine states (`preparing`, `partial`, `unsupported`, `failed`, `busy`, `dirty`) never become negative evidence. The bridge itself writes no graph edges, and gprobe works without zword with typed `zword_unavailable`/`zword_incompatible` results. Live-validated against official prebuilt zword `0.2.7` (commit `9b04013f2ab5`, aarch64-unknown-linux-gnu).
+- **Cross-domain HGC retrieval (v1.10 HGC Phase 3):** `query`/`patch --binary` add an additive `binary_lens` (`gprobe.binary_lens.v1`) with bounded/resumable zword sweeps (`--bounded-engine`, `--max-functions 1..256`, `--offset`); when a fresh store answers `sweep_not_prepared`, the read-only `preview-function-inventory` fallback supplies transient positive rows marked partial/incomplete (never absence). Explicit `gprobe link --root --binary (--query | --function)` emits candidate source↔binary links with one receipt per edge; local-first `graph connect --binary` retrieves and ingests on cache miss; `graph diff --binary-old/--binary-new` maps changed binary functions to candidate source regions and fix-sibling patch impact with paging/partial states and partial decompile statuses; source/binary hash changes invalidate stale edges; MCP and OpenCode plugin expose graph/binary search options and a typed `gprobe_graph` tool capped at 25 nodes, 50 edges and 16 KiB with explicit truncation markers and Markdown rendering.
 - **HGC benchmark gates (v1.10 HGC Phase 4):** `bench/hgc_bench.py` + `bench/hgc_gates.json` compare repeated flat `query --binary` calls against local-first `graph connect` replay, checking zero replay engine/zword calls, receipt completeness (exact key sets and evidence classes), stale-edge detection, negative-evidence conflict/TTL expiry, binary-diff→source/fix-sibling impact, and replay speedup. Results are reported in §5.6.
 
 - **Agent context and receipts (v1.8):** structural queries can add `--context 0..20` (plugin/MCP `context`) to include each match's `span: {start_line, end_line}` and `context: {start_line, end_line, lines: [{line, text, matched}]}` with lines truncated to ~240 bytes and non-UTF-8 bytes replaced; query/patch can add `--receipt` to include a deterministic `receipt` (`deterministic`, `ordering`, index format/version/snapshot/bytes/files/dirs, prefilter strategy/candidates/verified/skipped). Receipts combine the base index hash with the delta hash when a delta sidecar is active. Both are additive/gated, require JSON output (rejected with ANSI), and leave default JSON key sets unchanged.
@@ -110,8 +110,13 @@ Correctness on the current build: `python3 tests/run_tests.py` reports
 against `tests/ref_impl.py`, which mirrors the language-aware lexer, adaptive
 partial floor, deterministic semantic search, and relational pattern
 compilation/matching. HGC/zword contract tests use the deterministic test-only
-`tests/zword_contract_double.py` because no live zword binary is installed in
-the test environment; the Phase 4 benchmark (§5.6) is run separately.
+`tests/zword_contract_double.py`, which mirrors the zword 0.2.7 CLI/JSON
+contract; the Phase 4 benchmark (§5.6) is run separately. Live smoke validation
+against the official prebuilt `zword 0.2.7` aarch64 binary was also run in this
+environment (no Rust toolchain was available, so the official binary was used)
+against fresh and prepared-sweep stores, confirming preview fallback, partial
+decompile/link/diff behavior and that partial states never become negative
+evidence.
 
 Historical benchmark results below (from the pre-upgrade 2026-12-22 `GPIDX001`
 build; **not re-measured for this revision**) had 8 exact and 17 renamed
@@ -775,7 +780,7 @@ Fresh captures and full compact examples are in `README.md`.
 | `opencode-plugin/index.ts` | OpenCode V2 server plugin registering `gprobe_search` with typed input schema/argv mapping, drift/cross-language/context/receipt interfaces and validation, and `renderMarkdown`. |
 | `mcp/gprobe_mcp.py` | Thin stdio MCP JSON-RPC adapter exposing `gprobe_search` (same schema/validation/Markdown) via subprocess argv to the Goose binary. |
 
-`gprobe.goose` is currently about 13,150 lines including the v1.10 HGC graph/zword bridge and binary-lens/diff-impact workflows, v1.8 delta sidecar/context/receipts and 20-profile lexer, v1.7 cross-language role shapes, v1.6 drift/blocks/multi-match, v1.5 patch mode, and the v1.4 bloom sidecar/preflights; `sys.c` is a 512-line POSIX adapter providing locked graph append and the bounded argv-only process adapter (its `gs_lstat` also returns `st_ctim`).
+`gprobe.goose` is currently about 13,480 lines including the v1.10 HGC graph/zword bridge and binary-lens/diff-impact workflows, v1.8 delta sidecar/context/receipts and 20-profile lexer, v1.7 cross-language role shapes, v1.6 drift/blocks/multi-match, v1.5 patch mode, and the v1.4 bloom sidecar/preflights; `sys.c` is a 512-line POSIX adapter providing locked graph append and the bounded argv-only process adapter (its `gs_lstat` also returns `st_ctim`).
 
 ### 3.4 Feasibility against constraints
 
@@ -919,10 +924,11 @@ Fresh captures and full compact examples are in `README.md`.
   reject future incompatible contracts; the compiled graph core works without
   it and reports typed `zword_unavailable`. Changes to zword's CLI or JSON
   contract must be verified against the capability/version gate rather than
-  silently assumed. The local test environment had no live zword binary, so
-  Phase 3 contract coverage uses the deterministic test-only
-  `tests/zword_contract_double.py`; live zword integration remains a
-  deployment-time verification step.
+  silently assumed. Phase 3 contract coverage uses the deterministic test-only
+  `tests/zword_contract_double.py` (now modeled on zword 0.2.7), and the
+  official prebuilt zword 0.2.7 binary was also smoke-tested live on fresh and
+  prepared-sweep stores; broader real-binary integration across other
+  platforms/binaries remains a deployment-time verification step.
 - **Advisory bloom sidecar caveats.** The sidecar is optional and advisory;
   missing/unreadable/corrupt/old/stale sidecars fall back to live scans. Its
   FNV-1a 64-bit checksum detects accidental corruption only; it is not
@@ -1042,14 +1048,14 @@ Fresh captures and full compact examples are in `README.md`.
 | 55 | `test_phase2_zword_status_discovery_compat_and_isolation` | `ZWORD_BIN`/PATH discovery, `0.2.x >= 0.2.6` version and capability probing, missing/incompatible/malformed statuses, isolated store path, no store creation on status, status schema flags. |
 | 56 | `test_phase2_zword_call_allowlist_store_and_status_mapping` | Read/analysis allowlist forwarding, denial of debugger/patch_write/emulation/execution and caller `--store`, isolated `--store` injection, engine-state mapping (`preparing`/`partial`/`unsupported`/`failed`/`busy`), no graph writes from `zword call`, error codes. |
 | 57 | `test_phase2_zword_bounds_timeout_output_and_process_cleanup` | Bounded argv-only proc adapter: timeout process-group kill (including grandchild cleanup), stdout/stderr caps, invalid JSON/command failure/exit 127 mapping, stdin EOF, no shell invocation. |
-| 58 | `test_phase3_binary_lens_and_link_workflows` | Query/patch `binary_lens` with bounded/resumable sweeps and complete sweeps, candidate source↔binary links and exact receipts, `link --query` and `link --function`, argv allowlist/isolated store, local replay zero calls; default result schema preserved when unflagged. |
+| 58 | `test_phase3_binary_lens_and_link_workflows` | Query/patch `binary_lens` with bounded/resumable sweeps and complete sweeps, fresh-store preview fallback (`sweep_not_prepared` → partial positive rows; no-preview capability stops typed), candidate source↔binary links and exact receipts, `link --query` and `link --function`, argv allowlist/isolated store, local replay zero calls; default result schema preserved when unflagged. |
 | 59 | `test_phase3_graph_connect_binary_diff_replay_staleness_and_contradictions` | `graph connect` cache-miss source-query and function→source retrieval, sweep-only mode, `--cache-dir`/env space handling, analysis-incomplete and uncertain-state negative gating, TTL negative conflict/expiry, binary diff→changed function→source candidate→fix-sibling impact with paging/partial states, and stale source/binary invalidation. |
 | 60 | `test_phase3_mcp_graph_tools_caps_and_plugin_contract` | MCP `gprobe_graph` actions (`stats`/`nodes`/`connect`/`diff`/`expand`/`export`/validation), 25-node/50-edge/16 KiB caps with truncation markers and compact Markdown, MCP `gprobe_search` graph/binary options, argv/cache-dir routing, and OpenCode plugin contract needles. |
 
 Reproduce with `python3 tests/run_tests.py` after building; the current run
 reported 60 PASS, 0 FAIL. The Phase 4 HGC benchmark (§5.6) has separate gate
 checks and uses `tests/zword_contract_double.py` for deterministic offline
-contract validation (no live zword binary in this environment).
+contract validation, supplemented by live smoke tests against the official prebuilt zword 0.2.7 binary.
 
 ---
 
@@ -1254,24 +1260,24 @@ source-edit staleness, TTL-expiring negative evidence and contradiction expiry,
 and binary-diff → changed function → source candidate → fix-sibling impact.
 The final local run used `--runs 5 --warmup 1 --space bench` with
 `tests/zword_contract_double.py` as the engine (the deterministic test-only
-zword 0.2.6 CLI contract double; a live zword binary/rustc was unavailable in
-this environment, so these numbers validate the gprobe workflows and gates,
-not zword's own runtime performance):
+zword 0.2.7 CLI contract double, now matching the real 0.2.7 response shapes;
+these numbers validate the gprobe workflows and gates, not zword's own runtime
+performance):
 
 | Path | Median (ms) | p95 (ms) | Engine calls/call | zword processes/call |
 | --- | ---: | ---: | ---: | ---: |
-| Flat `query --binary` | 3,947.772 | 4,135.136 | 5 | 7 |
-| Graph `connect` replay | 67.179 | 97.932 | 0 | 0 |
+| Flat `query --binary` | 3,096.036 | 3,628.199 | 5 | 7 |
+| Graph `connect` replay | 49.095 | 55.157 | 0 | 0 |
 
-Graph ingestion recorded 6 events / 2 candidate links in 5,073.989 ms. Graph
+Graph ingestion recorded 6 events / 2 candidate links in 2,513.906 ms. Graph
 replay was local-first, returned `evidence_found`, and made zero engine calls
-and zero zword process invocations, for a median speedup of **58.765×** on
+and zero zword process invocations, for a median speedup of **63.062×** on
 this fixture. Evidence invariants all passed: receipt completeness **1.0**
 (6/6 events; 4 observed `contained_in`, 2 inferred `corresponds_to`), stale
 edges after editing `src/a.ts` went **0 → 2 / 6** (0.3333), a TTL=1
 `no_evidence` record produced 1 contradiction before expiry and 0 after, with
 1 expired / 0 active, and binary diff found 2 changed functions, 5 source
-candidates and 5 fix siblings in 8,423.605 ms with `complete: true`. All
+candidates and 5 fix siblings in 3,783.234 ms with `complete: true`. All
 **6/6 gates** in `bench/hgc_gates.json` passed (`receipt_completeness`,
 `zero_engine_calls_on_replay`, `replay_faster_than_flat`, `stale_detection`,
 `negative_ttl_conflict_expiry`, `diff_impact`). As with §5.4–§5.5, timings are
@@ -1463,12 +1469,12 @@ desired.
 
 ## 8. Artifacts
 
-- `gprobe.goose` — implementation (13,149 lines of Goose)
+- `gprobe.goose` — implementation (13,481 lines of Goose)
 - `sys.c` — POSIX adapter, locked graph append, bounded argv-only process adapter (512 lines)
 - `gprobe.build` — build manifest
-- `tests/run_tests.py` — 60-test suite (4,767 lines)
+- `tests/run_tests.py` — 60-test suite (4,806 lines)
 - `tests/ref_impl.py` — independent structural + pattern + semantic reference (617 lines)
-- `tests/zword_contract_double.py` — deterministic test-only zword CLI contract double (380 lines)
+- `tests/zword_contract_double.py` — deterministic test-only zword 0.2.7 CLI contract double (482 lines)
 - `opencode-plugin/index.ts` — OpenCode V2 plugin with `gprobe_search` and `gprobe_graph` (1,203 lines)
 - `mcp/gprobe_mcp.py` — thin MCP stdio JSON-RPC wrapper (973 lines)
 - `bench/gen_fixture.py`, `query.ts`, `query_renamed.ts`, `oracle_names.txt`, `run_bench.sh`, `summarize.py`, `bench/results/res-*.json` (pre-upgrade benchmark captures)

@@ -3406,7 +3406,7 @@ def test_phase2_zword_status_discovery_compat_and_isolation():
     assert doc["status"] == "ready" and doc["ready"] is True
     assert doc["available"] is True and doc["compatible"] is True
     assert doc["binary"] == ZWORD_DOUBLE and doc["discovered_via"] == "ZWORD_BIN"
-    assert doc["version"] == "0.2.6" and doc["min_version"] == "0.2.6"
+    assert doc["version"] == "0.2.7" and doc["min_version"] == "0.2.6"
     assert doc["version_range"] == "0.2.x >= 0.2.6"
     assert doc["store"] == store and doc["isolated_store"] is True
     assert doc["store_exists"] is False
@@ -3414,10 +3414,11 @@ def test_phase2_zword_status_discovery_compat_and_isolation():
     assert isinstance(doc["probe_ms"], (int, float)) and doc["probe_ms"] >= 0
     assert doc["capabilities_probed"] is True
     caps = doc["capabilities"]
-    assert set(caps) == {"import", "functions", "decompile", "callers",
-                         "callees", "xrefs", "find-string", "find-function",
-                         "function-at", "diff", "source-import",
-                         "source-inventory", "source-search", "source-read",
+    assert set(caps) == {"import", "functions", "preview-function-inventory",
+                         "decompile", "callers", "callees", "xrefs",
+                         "find-string", "find-function", "function-at",
+                         "diff", "source-import", "source-inventory",
+                         "source-search", "source-read",
                          "source-build-symbols", "source-symbols"}
     assert all(caps.values())
     assert doc["required_capabilities"] == [
@@ -3425,17 +3426,24 @@ def test_phase2_zword_status_discovery_compat_and_isolation():
         "find-string", "find-function", "function-at", "diff"]
     assert doc["missing_capabilities"] == []
     assert doc["allowed_commands"] == [
-        "import", "functions", "decompile", "callers", "callees", "xrefs",
-        "find-string", "find-function", "function-at", "diff",
-        "source-import", "source-inventory", "source-search", "source-read",
-        "source-build-symbols", "source-symbols"]
+        "import", "functions", "preview-function-inventory", "decompile",
+        "callers", "callees", "xrefs", "find-string", "find-function",
+        "function-at", "diff", "source-import", "source-inventory",
+        "source-search", "source-read", "source-build-symbols",
+        "source-symbols"]
     denied = set(doc["denied_command_classes"])
     assert {"debugger", "emulation", "patch_write"} <= denied
     assert "no_evidence" in doc["negative_evidence_policy"] and \
         "non-negative" in doc["negative_evidence_policy"]
     assert not os.path.exists(store) and not os.path.exists(graph_dir)
 
-    # Version window: patch >= 6 within 0.2.x is accepted.
+    # Version window: patch >= 6 within 0.2.x is accepted, and the real
+    # 0.2.7 build-detail suffix is parsed down to the base version.
+    doc, rc = zword_invoke(["status"], cache_dir, "good",
+                           extra_env={"ZWORD_DOUBLE_VERSION":
+                                      "zword 0.2.7 (commit 9b04013f2ab5, aarch64-unknown-linux-gnu)"})
+    assert rc == 0 and doc["status"] == "ready" and doc["compatible"] is True
+    assert doc["version"] == "0.2.7"
     doc, rc = zword_invoke(["status"], cache_dir, "good",
                            extra_env={"ZWORD_DOUBLE_VERSION": "zword 0.2.10"})
     assert rc == 0 and doc["status"] == "ready" and doc["compatible"] is True
@@ -3539,14 +3547,15 @@ def test_phase2_zword_call_allowlist_store_and_status_mapping():
                         "negative_evidence_eligible", "negative_evidence_recorded",
                         "exit_code", "response"}, doc
     assert doc["schema"] == "gprobe.zword.v1" and doc["action"] == "call"
-    assert doc["engine"] == "zword" and doc["engine_version"] == "0.2.6"
+    assert doc["engine"] == "zword" and doc["engine_version"] == "0.2.7"
     assert doc["command"] == "import" and doc["store"] == store
     assert doc["transport_status"] == "ok" and doc["engine_status"] == "ok"
     assert doc["retryable"] is False and doc["analysis_complete"] is True
     assert doc["negative_evidence_eligible"] is False
     assert doc["negative_evidence_recorded"] is False and doc["exit_code"] == 0
-    assert doc["response"] == {"status": "ok", "binary_id": "bin-demo",
-                               "path": "/tmp/sample;name.bin"}
+    assert doc["response"] == {"source": "/tmp/sample;name.bin",
+                               "path": "/tmp/sample;name.bin",
+                               "binary_id": "bin-demo", "size": 0}
     assert os.path.isdir(store)
     assert not os.path.exists(graph_dir)
 
@@ -3563,11 +3572,20 @@ def test_phase2_zword_call_allowlist_store_and_status_mapping():
     assert rc == 0 and doc["ok"] is True and doc["command"] == "decompile"
     assert doc["engine_status"] == "complete"
     assert doc["analysis_complete"] is True and doc["retryable"] is False
-    assert doc["response"]["function"] == "check"
-    assert doc["response"]["lines"] == []
+    assert doc["response"]["function"] == {"name": "check",
+                                           "named_by": ["symbol"]}
+    assert doc["response"]["complete_text"] is True
     last = [e for e in zword_log_read(log) if e["argv"][0] == "decompile"][-1]
     assert last["argv"] == ["decompile", "bin-demo", "check", "--store", store]
     assert "--timeout-ms" not in last["argv"]
+
+    # Real zword 0.2.7 reports decompile status "complete" while analysis is
+    # partial; the wrapper must not claim complete analysis in that case.
+    doc, rc = zword_invoke(["call", "decompile", "bin-demo", "check_token"],
+                           cache_dir, mode="sweep_not_prepared")
+    assert rc == 0 and doc["ok"] is True
+    assert doc["engine_status"] == "complete"
+    assert doc["analysis_complete"] is False
 
     # Non-complete engine states are surfaced verbatim and never become
     # negative evidence or graph events.
@@ -3840,7 +3858,7 @@ def p3_assert_receipt(r, candidate=False, observed=False):
     assert r["tool"] == "gprobe" and r["tool_version"] == "1.10"
     assert r["engine"] in ("gprobe", "zword"), r
     if r["engine"] == "zword":
-        assert r["engine_version"] == "0.2.6", r
+        assert r["engine_version"] == "0.2.7", r
     else:
         assert r["engine_version"] == "1.10", r
     assert r["timestamp"] > 0
@@ -3899,7 +3917,7 @@ def test_phase3_binary_lens_and_link_workflows():
     assert lens["negative_evidence_recorded"] is False
     assert lens["negative_evidence_eligible"] is False
     assert lens["bounded"] is True and lens["max_functions"] == 2 and lens["offset"] == 0
-    assert lens["engine_version"] == "0.2.6" and lens["engine_calls"] > 0
+    assert lens["engine_version"] == "0.2.7" and lens["engine_calls"] > 0
     assert lens["binary"]["binary_id"] == "bin-demo"
     assert lens["binary"]["file_hash"].startswith("fnv64:")
     assert lens["binary"]["import_status"] == "ok"
@@ -3969,11 +3987,11 @@ def test_phase3_binary_lens_and_link_workflows():
     entries = zword_log_read(log)
     cmds = [e["argv"][0] for e in entries]
     assert "--version" in cmds and "--help" in cmds
-    allowed = {"--version", "--help", "import", "functions", "decompile",
-               "callers", "callees", "xrefs", "find-string", "find-function",
-               "function-at", "diff", "source-import", "source-inventory",
-               "source-search", "source-read", "source-build-symbols",
-               "source-symbols"}
+    allowed = {"--version", "--help", "import", "functions",
+               "preview-function-inventory", "decompile", "callers", "callees",
+               "xrefs", "find-string", "find-function", "function-at", "diff",
+               "source-import", "source-inventory", "source-search",
+               "source-read", "source-build-symbols", "source-symbols"}
     assert set(cmds) <= allowed, set(cmds) - allowed
     for e in entries:
         av = e["argv"]
@@ -4106,12 +4124,17 @@ def test_phase3_binary_lens_and_link_workflows():
         assert err["ok"] is False and err["error"]["code"] == code, err
 
     # Uncertainty states never become negative evidence or correspondences.
-    for mode, want_status, expect_links in [
-            ("unavailable", "zword_unavailable", False),
-            ("preparing", "preparing", False),
-            ("sweep_not_prepared", "sweep_not_prepared", False),
-            ("decompile_partial", "incomplete", True)]:
-        sp = "unc_" + mode
+    # When a fresh store answers sweep_not_prepared, gprobe falls back to the
+    # read-only transient preview-function-inventory; positive rows are kept
+    # as partial evidence.  Without that optional capability it stops typed.
+    for mode, want_status, expect_links, prefix in [
+            ("unavailable", "zword_unavailable", False, ""),
+            ("preparing", "preparing", False, ""),
+            ("sweep_not_prepared", "partial", True, "partial"),
+            ("sweep_not_prepared_no_preview", "sweep_not_prepared", False, ""),
+            ("decompile_partial", "incomplete", True, "incomplete")]:
+        sp = "unc_sweep_nopreview" if mode == "sweep_not_prepared_no_preview" \
+            else "unc_" + mode
         udoc, _ = p3_run(["query", root, "--query", q, "--cache", idx, "--top", "20",
                           "--binary", old_bin, "--graph", "on", "--graph-space", sp],
                          cache_dir, mode=mode)
@@ -4124,6 +4147,14 @@ def test_phase3_binary_lens_and_link_workflows():
         if mode == "unavailable":
             assert ul["available"] is False and ul["ready"] is False
             assert ul["engine_calls"] == 0 and ul["links"] == []
+        if mode == "sweep_not_prepared":
+            assert ul["functions"]["total"] == 3
+            assert ul["functions"]["returned"] == 3
+            assert ul["functions"]["sweep_status"] == "transient"
+            assert ul["functions"]["complete"] is False
+        if mode == "sweep_not_prepared_no_preview":
+            assert ul["functions"]["returned"] == 0
+            assert ul["functions"]["complete"] is False
         if not expect_links:
             assert ul["links"] == []
         else:
@@ -4133,8 +4164,10 @@ def test_phase3_binary_lens_and_link_workflows():
                 assert l["candidate"] is True and l["evidence_class"] == "inferred"
         uevents = p3_events(cache_dir, sp)
         assert all(e["kind"] != "no_evidence" for e in uevents)
-        if mode != "decompile_partial":
+        if not expect_links:
             assert all(e["relation"] != "corresponds_to" for e in uevents)
+        else:
+            assert any(e["relation"] == "corresponds_to" for e in uevents)
 
         lk_u, _ = p3_run(["link", "--root", root, "--binary", old_bin,
                           "--query", q, "--space", sp, "--cache", idx],
@@ -4151,6 +4184,12 @@ def test_phase3_binary_lens_and_link_workflows():
         if mode == "preparing":
             assert lk_u["retrieval"]["status"] == "preparing"
             assert lk_u["links"] == []
+        if mode == "sweep_not_prepared_no_preview":
+            assert lk_u["retrieval"]["status"] == "sweep_not_prepared"
+            assert lk_u["links"] == []
+        if prefix:
+            assert lk_u["retrieval"]["status"] == prefix
+            assert lk_u["links"]
         assert all(e["kind"] != "no_evidence" for e in p3_events(cache_dir, sp))
     return "binary lens bounds/paging, patch lens, link source/function, receipts, zword gating and uncertainty"
 
@@ -4230,7 +4269,7 @@ def test_phase3_graph_connect_binary_diff_replay_staleness_and_contradictions():
     assert miss["retrieval"]["analysis_complete"] is True
     assert miss["retrieval"]["negative_evidence_recorded"] is False
     assert miss["retrieval"]["binary_id"] == "bin-demo"
-    assert miss["retrieval"]["engine_version"] == "0.2.6"
+    assert miss["retrieval"]["engine_version"] == "0.2.7"
     assert miss["links"] and all(l["candidate"] is True and l["evidence_class"] == "inferred"
                                  for l in miss["links"])
     assert miss["graph"]["space"] == "miss" and miss["graph"]["events_added"] > 0
@@ -4364,7 +4403,7 @@ def test_phase3_graph_connect_binary_diff_replay_staleness_and_contradictions():
     assert dr["ready"] is True and dr["analysis_complete"] is True
     assert dr["engine_calls"] > 0 and dr["negative_evidence_recorded"] is False
     assert dr["negative_evidence_eligible"] is False
-    assert dr["engine_version"] == "0.2.6"
+    assert dr["engine_version"] == "0.2.7"
     assert ddiff["old"]["path"] == old_bin and ddiff["new"]["path"] == new_bin
     assert ddiff["old"]["binary_id"] == "bin-demo" and ddiff["new"]["binary_id"] == "bin-demo"
     assert ddiff["old"]["file_hash"].startswith("fnv64:")
