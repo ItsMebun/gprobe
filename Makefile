@@ -2,7 +2,7 @@ GOOSE ?= goose
 PREFIX ?= $(HOME)/.local
 PLUGIN_DIR ?= $(HOME)/.config/opencode/plugins
 
-.PHONY: check build test install uninstall clean bench
+.PHONY: check build test install uninstall clean bench site
 
 check:
 	$(GOOSE) check gprobe.goose
@@ -28,3 +28,6 @@ clean:
 bench: build
 	bench/run_bench.sh
 	python3 bench/summarize.py
+
+site:
+	python3 tools/build_site.py
